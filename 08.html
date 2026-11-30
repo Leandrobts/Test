@@ -1,85 +1,200 @@
 <!DOCTYPE html>
 <html>
 <head>
-<title>FullscreenManager UAF — PS4</title>
+<meta charset="utf-8">
+<title>Diagnostico Permissions &amp; Worker APIs (PS4)</title>
 </head>
 <body>
-
-<p>webkit.org/b/263140 — FullscreenManager::requestFullscreenForElement UAF</p>
-<button id="btn">Run (user gesture required)</button>
-<pre id="log"></pre>
+<h3>Diagnostico: Permissions API &amp; Worker Context</h3>
+<button id="btnWindow" onclick="runWindowCheck()">1. Testar Main Thread (Window)</button>
+<button id="btnWorker" onclick="runWorkerCheck()">2. Testar Dedicated Worker</button>
+<button id="btnSharedWorker" onclick="runSharedWorkerCheck()">3. Testar SharedWorker</button>
+<button id="btnRace" onclick="runMiniTerminateTest()">4. Teste Rapido query() + terminate()</button>
+<pre id="out"></pre>
 
 <script>
-function log(s) {
-    document.getElementById('log').textContent += s + '\n';
+const out = document.getElementById("out");
+function log(msg) {
+    out.textContent += msg + "\n";
 }
 
-// GC sem GCController
-// GC mais eficaz para coletar JSDOMWindow de iframe detachado
+// Todos os PermissionName definidos em Permissions.cpp + candidatos extras do WebKit
+const PERMISSION_NAMES = [
+    "camera",
+    "geolocation",
+    "microphone",
+    "notifications",
+    "push",
+    // Extras que podem existir ou rejeitar com TypeError/NotSupportedError
+    "midi",
+    "persistent-storage",
+    "background-sync",
+    "ambient-light-sensor",
+    "accelerometer",
+    "gyroscope",
+    "magnetometer",
+    "clipboard-read",
+    "clipboard-write",
+    "screen-wake-lock",
+    "storage-access"
+];
 
-function gc() {
-    // 1. Iframes — alvo direto: cria novos JSGlobalObjects, força o JSC
-    //    a sweepear os antigos (incluindo o JSDOMWindow do nosso iframe).
-    //    É o único método que pressiona especificamente a lista de
-    //    JSGlobalObjects do VM — exatamente o que precisamos coletar.
-    for (var i = 0; i < 10; i++) {
+async function probeContext(ctxLabel, navObj, scopeObj) {
+    const lines = [];
+    lines.push("=== " + ctxLabel + " ===");
+    lines.push("isSecureContext: " + (typeof scopeObj.isSecureContext !== "undefined" ? scopeObj.isSecureContext : "undef"));
+    lines.push("location.protocol: " + (scopeObj.location ? scopeObj.location.protocol : "undef"));
+    lines.push("navigator: " + typeof navObj);
+    lines.push("navigator.permissions: " + typeof (navObj && navObj.permissions));
+    lines.push("navigator.permissions.query: " + typeof (navObj && navObj.permissions && navObj.permissions.query));
+    lines.push("PermissionStatus: " + typeof scopeObj.PermissionStatus);
+
+    if (!navObj || !navObj.permissions || typeof navObj.permissions.query !== "function") {
+        lines.push("ABORT: navigator.permissions.query indisponivel neste contexto.");
+        return lines.join("\n");
+    }
+
+    for (let i = 0; i < PERMISSION_NAMES.length; i++) {
+        const name = PERMISSION_NAMES[i];
         try {
-            var f = document.createElement('iframe');
-            document.body.appendChild(f);
-            document.body.removeChild(f);
-        } catch(e) {}
+            const status = await navObj.permissions.query({ name: name });
+            lines.push("[OK] " + name + " -> state=" + status.state + " (name=" + status.name + ")");
+        } catch (e) {
+            lines.push("[ERR] " + name + " -> " + e.name + ": " + e.message);
+        }
     }
-
-    // 2. ArrayBuffers grandes — memória externa ao heap JSC.
-    //    O GC é forçado a rodar uma coleta Full (não só nursery)
-    //    quando a memória externa acumulada passa de um threshold.
-    //    É o método mais confiável para triggerar CollectionScope::Full.
-    var bufs = [];
-    for (var i = 0; i < 30; i++) {
-        try { bufs.push(new ArrayBuffer(1024 * 1024 * 2)); } // 2MB cada
-        catch(e) { break; }
-    }
-    bufs = null;
-
-    // 3. Pressão de pequenos objetos — flush do nursery (Eden space).
-    //    Garante que objetos jovens sejam promovidos ou coletados,
-    //    abrindo espaço para a coleta Full chegar nos objetos velhos.
-    (function nurseryFlush() {
-        var a = [];
-        for (var i = 0; i < 50000; i++) a.push({});
-    })();
+    return lines.join("\n");
 }
 
-// Substitui runWithKeyDown do teste original — botão provê o gesto de usuário
-// necessário para consumeTransientActivation() em requestFullscreenForElement L113
-document.getElementById('btn').onclick = function() {
-    log('--- run ---');
+async function runWindowCheck() {
+    out.textContent = "";
+    log("Verificando ambiente Window...");
+    log("Worker: " + typeof Worker);
+    log("SharedWorker: " + typeof SharedWorker);
+    log("Blob: " + typeof Blob);
+    log("URL.createObjectURL: " + typeof (window.URL && URL.createObjectURL));
+    log("");
+    const res = await probeContext("WINDOW (Main Thread)", navigator, self);
+    log(res);
+}
 
-    var iframe = document.body.appendChild(document.createElement('iframe'));
-    var div = iframe.contentDocument.body.appendChild(document.createElement('div'));
+function buildWorkerSource(mode) {
+    return `
+const PERMISSION_NAMES = ${JSON.stringify(PERMISSION_NAMES)};
 
-    // requestFullscreen() enfileira Task-A com DeferredPromise no contentDoc.eventLoop()
-    div.requestFullscreen().catch(function(error) {
-        // Roda após promise->reject() em failedPreflights L91
-        log('catch: ' + error);
-    });
+${probeContext.toString()}
 
-    var contentDocument = iframe.contentDocument;
-
-    // Desconecta div → Task-A vai encontrar isConnected()==false → failedPreflights()
-    document.body.removeChild(iframe);
-
-    setTimeout(function() {
-        // webkitCancelFullScreen: zera m_pendingFullscreenElement / m_pendingPromise
-        contentDocument.webkitCancelFullScreen();
-
-        // Substitui GCController.collect() do teste original
-        gc();
-
-        log('done');
-    }, 0);
+${mode === "dedicated" ? `
+self.onmessage = async function() {
+    const report = await probeContext("DEDICATED WORKER", self.navigator, self);
+    self.postMessage(report);
 };
-</script>
+` : `
+self.onconnect = async function(ev) {
+    const port = ev.ports[0];
+    const report = await probeContext("SHARED WORKER", self.navigator, self);
+    port.postMessage(report);
+};
+`}
+`;
+}
 
+function runWorkerCheck() {
+    out.textContent = "";
+    if (typeof Worker === "undefined") {
+        log("Worker indisponivel.");
+        return;
+    }
+    try {
+        const blob = new Blob([buildWorkerSource("dedicated")], { type: "application/javascript" });
+        const url = URL.createObjectURL(blob);
+        const w = new Worker(url);
+        w.onmessage = function(e) {
+            log(e.data);
+            w.terminate();
+            URL.revokeObjectURL(url);
+        };
+        w.onerror = function(e) {
+            log("Worker onerror: " + e.message + " (line " + e.lineno + ")");
+            w.terminate();
+            URL.revokeObjectURL(url);
+        };
+        w.postMessage("start");
+    } catch (e) {
+        log("Excecao criando Worker: " + e.name + ": " + e.message);
+    }
+}
+
+function runSharedWorkerCheck() {
+    out.textContent = "";
+    if (typeof SharedWorker === "undefined") {
+        log("SharedWorker indisponivel.");
+        return;
+    }
+    try {
+        const blob = new Blob([buildWorkerSource("shared")], { type: "application/javascript" });
+        const url = URL.createObjectURL(blob);
+        const sw = new SharedWorker(url);
+        sw.port.onmessage = function(e) {
+            log(e.data);
+            sw.port.close();
+            URL.revokeObjectURL(url);
+        };
+        sw.onerror = function(e) {
+            log("SharedWorker onerror: " + (e.message || e));
+            URL.revokeObjectURL(url);
+        };
+        sw.port.start();
+    } catch (e) {
+        log("Excecao criando SharedWorker: " + e.name + ": " + e.message);
+    }
+}
+
+function runMiniTerminateTest() {
+    out.textContent = "";
+    if (typeof Worker === "undefined") {
+        log("Worker indisponivel.");
+        return;
+    }
+    const code = `
+self.onmessage = function() {
+    if (!navigator.permissions || !navigator.permissions.query) {
+        postMessage("NO_PERMISSIONS_IN_WORKER");
+        return;
+    }
+    for (let i = 0; i < 10; i++) {
+        navigator.permissions.query({ name: i % 2 === 0 ? "geolocation" : "notifications" }).catch(() => {});
+    }
+    postMessage("DISPATCHED");
+};
+`;
+    const blob = new Blob([code], { type: "application/javascript" });
+    const url = URL.createObjectURL(blob);
+    let count = 0;
+    const max = 5;
+
+    function step() {
+        count++;
+        if (count > max) {
+            URL.revokeObjectURL(url);
+            log("Concluido (" + max + " iteracoes sem crash).");
+            return;
+        }
+        const w = new Worker(url);
+        w.onmessage = function(e) {
+            log("Iter " + count + ": " + e.data);
+            w.terminate();
+            setTimeout(step, 0);
+        };
+        w.onerror = function(e) {
+            log("Iter " + count + " erro: " + e.message);
+            w.terminate();
+            URL.revokeObjectURL(url);
+        };
+        w.postMessage(0);
+    }
+    step();
+}
+</script>
 </body>
 </html>
