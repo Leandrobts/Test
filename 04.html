@@ -1,54 +1,160 @@
 <!DOCTYPE html>
-<html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Teste WebLockManager Query Lifecycle (PS4)</title>
+<style>
+  body { font-family: monospace; background: #111827; color: #f3f4f6; padding: 20px; line-height: 1.5; }
+  pre { background: #030712; padding: 12px; border-radius: 6px; white-space: pre-wrap; }
+  button { background: #2563eb; color: #fff; border: none; padding: 10px 16px; border-radius: 4px; cursor: pointer; font-family: monospace; margin-right: 8px; }
+  button:disabled { background: #4b5563; cursor: not-allowed; }
+  label { margin-right: 12px; }
+  input { width: 64px; background: #1f2937; color: #f3f4f6; border: 1px solid #374151; padding: 4px 6px; font-family: monospace; }
+</style>
+</head>
 <body>
-<script>
+  <h3>Teste de Ciclo de Vida — WebLockManager::query()</h3>
+  <p>This test passes if it doesn't crash.</p>
 
-function gc() {
-    function gcRec(n) {
-          if (n < 1)
-              return {};
-          var temp = {i: "ab" + i + (i / 100000)};
-          temp += "foo";
-          gcRec(n-1);
-    }
-    for (var i = 0; i < 10000; i++)
-    gcRec(10);
+  <div>
+    <label>Iterações: <input id="maxIter" type="number" value="100" min="1" max="2000"></label>
+    <label>Spin (ms): <input id="spinMs" type="number" value="5" min="0" max="50"></label>
+    <label>GC carga: <input id="gcLoad" type="number" value="40" min="0" max="200"></label>
+    <button id="btnStart" onclick="startTest()">Iniciar</button>
+    <button id="btnStop" onclick="stopTest()" disabled>Parar</button>
+  </div>
+
+  <pre id="status">Pronto.</pre>
+
+<script>
+const statusEl = document.getElementById("status");
+let running = false;
+let timerId = null;
+let blobUrl = null;
+
+function setStatus(msg) {
+  statusEl.textContent = msg;
 }
 
-let survivor, child, list;
-let result = 'PASS if no crash.';
+if (typeof navigator === "undefined" || !navigator.locks || typeof navigator.locks.query !== "function") {
+  setStatus("navigator.locks.query indisponível neste contexto.");
+}
 
-// The setup runs inside a function so the secondary document is not reachable from a
-// global once it returns, and can therefore be collected below.
-(function setup() {
-    let secondaryDocument = document.implementation.createHTMLDocument();
-    secondaryDocument.body.innerHTML = '<input id="i"><label for="i"></label>';
+const workerSrc = `
+  if (!self.navigator || !self.navigator.locks || typeof self.navigator.locks.query !== "function") {
+    self.postMessage("no-locks");
+    self.close();
+  } else {
+    for (let i = 0; i < 500; i++) self.navigator.locks.query();
+    self.postMessage("ready");
+    for (let i = 0; i < 500; i++) self.navigator.locks.query();
+    self.close();
+  }
+`;
 
-    // One successful lookup registers the list for invalidation at the secondary document
-    // and leaves the index cache's WeakPtr to the <label> as its only valid state.
-    list = secondaryDocument.getElementById('i').labels;
-    if (!list[0])
-        result = 'FAIL: expected the labels list to find the <label>.';
+function createWorkerSourceUrl() {
+  try {
+    const blob = new Blob([workerSrc], { type: "application/javascript" });
+    return URL.createObjectURL(blob);
+  } catch (_) {
+    return "data:application/javascript," + encodeURIComponent(workerSrc);
+  }
+}
 
-    // Disconnected elements keep the secondary document alive via its referencing node
-    // count, without keeping its JS wrapper reachable.
-    survivor = secondaryDocument.createElement('div');
-    child = secondaryDocument.createElement('span');
-})();
+function runGC(load) {
+  if (!load || load <= 0) return;
+  let sink = [];
+  for (let i = 0; i < load; i++) {
+    sink.push(new Float64Array(64 * 1024));
+  }
+  sink = null;
+}
 
-// Destroys the <label>, so the index cache's WeakPtr nulls itself with no code running on
-// the node list. The list must still be considered registered at the document. This has to
-// happen in an earlier collection than the one that destroys the node list below.
-gc(); gc(); gc();
+function spinWait(ms) {
+  if (!ms || ms <= 0) return;
+  const target = Date.now() + ms;
+  while (Date.now() < target) {}
+}
 
-// Destroys the node list, which has to unregister itself from the document here.
-list = null;
-gc(); gc(); gc();
+function stopTest() {
+  running = false;
+  if (timerId !== null) {
+    clearTimeout(timerId);
+    timerId = null;
+  }
+  document.getElementById("btnStart").disabled = false;
+  document.getElementById("btnStop").disabled = true;
+  setStatus(statusEl.textContent + "\nInterrompido pelo usuário.");
+}
 
-// Walks the document's node list registry. Used to dereference the freed node list.
-survivor.appendChild(child);
+function startTest() {
+  if (running) return;
+  if (typeof Worker !== "function") {
+    setStatus("Worker não suportado.");
+    return;
+  }
 
-document.body.textContent = result;
+  const maxIter = parseInt(document.getElementById("maxIter").value, 10) || 100;
+  const spinMs = parseInt(document.getElementById("spinMs").value, 10) || 0;
+  const gcLoad = parseInt(document.getElementById("gcLoad").value, 10) || 0;
+
+  if (!blobUrl) {
+    blobUrl = createWorkerSourceUrl();
+  }
+
+  running = true;
+  document.getElementById("btnStart").disabled = true;
+  document.getElementById("btnStop").disabled = false;
+
+  let iter = 0;
+
+  function step() {
+    if (!running) return;
+    if (iter >= maxIter) {
+      running = false;
+      document.getElementById("btnStart").disabled = false;
+      document.getElementById("btnStop").disabled = true;
+      setStatus(`Concluído sem crash: ${iter}/${maxIter} iterações (spin=${spinMs}ms, gc=${gcLoad}).`);
+      return;
+    }
+
+    iter++;
+    setStatus(`Rodando iteração ${iter}/${maxIter}...`);
+
+    let w = new Worker(blobUrl);
+
+    w.onmessage = function (ev) {
+      w.terminate();
+      w = null;
+
+      if (ev.data === "no-locks") {
+        running = false;
+        document.getElementById("btnStart").disabled = false;
+        document.getElementById("btnStop").disabled = true;
+        setStatus("self.navigator.locks.query indisponível dentro do Worker.");
+        return;
+      }
+
+      spinWait(spinMs);
+      runGC(gcLoad);
+
+      if (running) {
+        timerId = setTimeout(step, 0);
+      }
+    };
+
+    w.onerror = function (err) {
+      setStatus(`Iteração ${iter}: onerror -> ${err && err.message ? err.message : "erro"}`);
+      try { w.terminate(); } catch (_) {}
+      w = null;
+      if (running) {
+        timerId = setTimeout(step, 0);
+      }
+    };
+  }
+
+  step();
+}
 </script>
 </body>
 </html>
