@@ -1,62 +1,52 @@
 <!DOCTYPE html>
 <html>
-<head>
-<meta charset="utf-8">
-<title>WebLockManager Query Lifecycle Test</title>
 <script>
-const workerSrc = `
-  for (let i = 0; i < 500; i++) self.navigator.locks.query();
-  self.postMessage("ready");
-  for (let i = 0; i < 500; i++) self.navigator.locks.query();
-`;
+// Verificar se appendAuthorStyleSheets re-registrando @font-face
+// durante construção de resolver settle document.fonts.ready
 
-const blob = new Blob([workerSrc], { type: "text/javascript" });
-const url = URL.createObjectURL(blob);
-const statusEl = document.getElementById("status");
+const stallURL = "/stall.py?rand=" + Math.random();
+const family = "TestFont";
 
-function log(msg) {
-  if (typeof window.$vm !== "undefined" && window.$vm.print) {
-    window.$vm.print(msg);
-  }
-  console.log(msg);
-  const el = document.getElementById("status");
-  if (el) {
-    el.textContent = msg;
-  }
-}
+// Fase 1: registrar a fonte carregando via rootA
+const sheetA = new CSSStyleSheet();
+sheetA.replaceSync(`@font-face { font-family: ${family}; src: url("${stallURL}"); }`);
+const hostA = document.createElement("div");
+document.body.appendChild(hostA);
+const rootA = hostA.attachShadow({ mode: "open" });
+rootA.adoptedStyleSheets = [sheetA];
+document.body.offsetHeight;  // força build do resolver de rootA
 
-let iterations = 0;
-const maxIterations = 50;
+document.fonts.load(`24px ${family}`, "A");
 
-function spawn() {
-  if (iterations++ > maxIterations) {
-    log("Concluído (" + maxIterations + " iterações) sem crash.");
-    URL.revokeObjectURL(url);
-    return;
-  }
+console.log("status após load:", document.fonts.status); // deve ser "loading"
 
-  log("Iteração " + iterations + "/" + maxIterations);
-  let w = new Worker(url);
-
-  w.onmessage = function () {
-    w.terminate();
-    w = null;
-    if (typeof window.$vm !== "undefined" && window.$vm.gc) {
-      window.$vm.gc();
+// Fase 2: definir getter de then para detectar se dispara
+let thenFired = false;
+const orig = Object.getOwnPropertyDescriptor(FontFaceSet.prototype, "then");
+Object.defineProperty(FontFaceSet.prototype, "then", {
+    configurable: true,
+    get() {
+        thenFired = true;
+        console.log("THEN GETTER DISPAROU — pivot confirmado");
+        if (orig) Object.defineProperty(FontFaceSet.prototype, "then", orig);
+        else delete FontFaceSet.prototype.then;
+        return undefined;
     }
-    setTimeout(spawn, 0);
-  };
+});
 
-  w.onerror = function (err) {
-    log("Erro no Worker na iteração " + iterations + ": " + (err && err.message ? err.message : err));
-  };
-}
+// Fase 3: forçar construção de novo resolver com a mesma @font-face
+// (simula o que createOrFindSharedShadowTreeResolver faz internamente)
+const hostB = document.createElement("div");
+document.body.appendChild(hostB);
+const rootB = hostB.attachShadow({ mode: "open" });
+rootB.adoptedStyleSheets = [sheetA];  // mesma sheet → re-registro da fonte
+const span = document.createElement("span");
+span.textContent = "B";
+rootB.appendChild(span);
+span.id = "trigger";  // força style invalidation → createOrFindSharedShadowTreeResolver
 
-window.onload = spawn;
+setTimeout(() => {
+    console.log("thenFired:", thenFired);
+}, 100);
 </script>
-</head>
-<body>
-  <p>This test passes if it doesn't crash.</p>
-  <pre id="status">Aguardando início...</pre>
-</body>
 </html>
