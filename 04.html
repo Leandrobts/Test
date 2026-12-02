@@ -459,7 +459,6 @@ function runS3() {
   }
   nextBatch();
 }
-
 // ─── S4: ABORT LOCK REQUEST PATH ─────────────────────────────────────────────
 let s4Stop = false;
 function stopS4() { s4Stop = true; }
@@ -495,4 +494,155 @@ function runS4() {
   `);
 
   let iter = 0;
-  funct
+  function next() {
+    if (s4Stop || iter >= maxN) {
+      log(`S4 fim: ${iter} iterações (abort path)`, iter >= maxN ? 'ok' : 'warn');
+      setStatus('s4', iter >= maxN ? `✓ ${iter}/${maxN}` : `Parado`, iter >= maxN ? 'ok' : 'warn');
+      lockBtn('s4', false);
+      clearState();
+      return;
+    }
+    iter++;
+    setStatus('s4', `iter ${iter}/${maxN}`, 'inf');
+    saveState('S4', iter);
+
+    const w = new Worker(src);
+    w.onerror = () => setTimeout(next, 0);
+    w.onmessage = () => {
+      busywait(delay);
+      forceGC(60);
+      setTimeout(next, 0);
+    };
+    w.postMessage('go');
+  }
+  next();
+}
+
+// ─── S5: NATURAL EXIT (sem close explícito) ───────────────────────────────────
+let s5Stop = false;
+function stopS5() { s5Stop = true; }
+
+function runS5() {
+  s5Stop = false;
+  lockBtn('s5', true);
+  const nQ    = parseInt(document.getElementById('s5-q').value);
+  const maxN  = parseInt(document.getElementById('s5-n').value);
+  const delay = parseInt(document.getElementById('s5-delay').value);
+  log(`S5 start: natural exit, queries=${nQ}, iter=${maxN}, delay=${delay}ms`, 'warn');
+
+  // SEM self.close() — o script simplesmente termina.
+  // O WebKit detecta que o worker não tem mais tarefas e inicia cleanup.
+  // O path de cleanup por "script ended" pode remover o context do mapa
+  // em timing diferente do close() explícito.
+  // O postMessage('ready') é enviado ANTES das queries para garantir
+  // que o busy-wait ocorre enquanto as queries são postadas.
+  const src = mkWorkerURL(`
+    self.onmessage = function() {
+      self.postMessage('ready');
+      for (var i = 0; i < ${nQ}; i++) self.navigator.locks.query();
+      // FIM DO SCRIPT — sem close() ou terminate()
+    };
+  `);
+
+  let iter = 0;
+  function next() {
+    if (s5Stop || iter >= maxN) {
+      log(`S5 fim: ${iter} iterações (natural exit)`, iter >= maxN ? 'ok' : 'warn');
+      setStatus('s5', iter >= maxN ? `✓ ${iter}/${maxN}` : `Parado`, iter >= maxN ? 'ok' : 'warn');
+      lockBtn('s5', false);
+      clearState();
+      return;
+    }
+    iter++;
+    setStatus('s5', `iter ${iter}/${maxN}`, 'inf');
+    saveState('S5', iter);
+
+    const w = new Worker(src);
+    w.onerror = () => setTimeout(next, 0);
+    w.onmessage = () => {
+      busywait(delay);
+      forceGC(60);
+      setTimeout(next, 0);
+    };
+    w.postMessage('go');
+  }
+  next();
+}
+
+// ─── S6: LOCK CONTENTION ─────────────────────────────────────────────────────
+let s6Stop = false;
+let s6LockReleases = [];
+let s6LocksAcquired = false;
+
+function stopS6() { s6Stop = true; }
+
+function runS6() {
+  s6Stop = false;
+  lockBtn('s6', true);
+  const nL    = parseInt(document.getElementById('s6-l').value);
+  const nQ    = parseInt(document.getElementById('s6-q').value);
+  const maxN  = parseInt(document.getElementById('s6-n').value);
+  const delay = parseInt(document.getElementById('s6-delay').value);
+  log(`S6 start: ${nL} locks ativos, queries=${nQ}, iter=${maxN}, delay=${delay}ms`, 'warn');
+
+  const src = mkWorkerURL(`
+    self.onmessage = function() {
+      self.postMessage('ready');
+      for (var i = 0; i < ${nQ}; i++) self.navigator.locks.query();
+      self.close();
+    };
+  `);
+
+  // Adquirir locks na main page para tornar snapshot mais caro
+  function acquireLocksAndRun() {
+    if (s6LocksAcquired) { runS6iter(src, nQ, maxN, delay); return; }
+    let acquired = 0;
+    s6LockReleases = [];
+    for (let i = 0; i < nL; i++) {
+      navigator.locks.request(`s6-lock-${i}`, {}, () => {
+        return new Promise(resolve => { s6LockReleases.push(resolve); });
+      });
+    }
+    // Verificar aquisição via snapshot
+    setTimeout(() => {
+      s6LocksAcquired = true;
+      log(`S6: ${nL} locks ativos adquiridos`, 'ok');
+      runS6iter(src, nQ, maxN, delay);
+    }, 500);
+  }
+
+  function runS6iter(src, nQ, maxN, delay) {
+    let iter = 0;
+    function next() {
+      if (s6Stop || iter >= maxN) {
+        // Liberar locks
+        s6LockReleases.forEach(r => r());
+        s6LockReleases = [];
+        s6LocksAcquired = false;
+        log(`S6 fim: ${iter} iterações (lock contention)`, iter >= maxN ? 'ok' : 'warn');
+        setStatus('s6', iter >= maxN ? `✓ ${iter}/${maxN}` : `Parado`, iter >= maxN ? 'ok' : 'warn');
+        lockBtn('s6', false);
+        clearState();
+        return;
+      }
+      iter++;
+      setStatus('s6', `iter ${iter}/${maxN} (${nL} locks ativos)`, 'inf');
+      saveState('S6', iter);
+
+      const w = new Worker(src);
+      w.onerror = () => setTimeout(next, 0);
+      w.onmessage = () => {
+        busywait(delay);
+        forceGC(60);
+        setTimeout(next, 0);
+      };
+      w.postMessage('go');
+    }
+    next();
+  }
+
+  acquireLocksAndRun();
+}
+</script>
+</body>
+</html>
