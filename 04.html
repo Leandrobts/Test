@@ -1,53 +1,95 @@
 <!DOCTYPE html>
-<html>
 <body>
-<div id="result">Running</div>
 <script>
-function gc() {
-    function gcRec(n) {
-        if (n < 1)
-            return {};
-        var temp = { i: "ab" + i + (i / 100000) };
-        temp += "foo";
-        gcRec(n - 1);
-    }
-    for (var i = 0; i < 10000; i++)
-        gcRec(10);  
+/* ── gc.js (WebKit/LayoutTests/resources/gc.js) ───────────────────── */
+if (!window.gc) {
+    window.gc = function() {
+        if (window.GCController) return GCController.collect();
+        function gcRec(n) {
+            if (n < 1) return {};
+            var temp = { i: "ab" + i + (i / 100000) };
+            temp += "foo";
+            gcRec(n-1);
+        }
+        for (var i = 0; i < 10000; i++) gcRec(10);
+    };
 }
-    
-const frameCount = 15;
-const batchCount = 3;
-let remainingBatches = batchCount;
+function turnEventLoop() { return new Promise(r => setTimeout(r, 0)); }
+function anyCollected(weakRefs) { return weakRefs.some(wr => !wr.deref()); }
+async function gcUntil(predicate, options = {}) {
+    const gcCount = options.gcCount ?? 20;
+    for (let i = 0; i < gcCount; i++) {
+        await turnEventLoop();
+        gc();
+        if (predicate()) return true;
+    }
+    return false;
+}
 
-function runNextBatch() {
-    Array.from(document.querySelectorAll('iframe')).forEach((iframe) => iframe.remove());
-    gc();
+/* ── Idêntico ao commit — única mudança: listeners antes do ghost loop
+   para garantir shouldFireSlotchangeEvent() = true, que é necessário
+   para que addSlotElementByName() chame m_slots.ensure() e os ghost
+   slots entrem no WeakHashMap.                                         */
+function setup(ghosts, pumps) {
+    const host = document.body.appendChild(document.createElement('div'));
+    const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
 
-    let remainingFrames = frameCount;
-    window.onmessage = () => {
-        --remainingFrames;
-        result.textContent = `${remainingFrames} frames / ${remainingBatches} batches`;
-        if (remainingFrames)
-            return;
+    const targetSlot = shadowRoot.appendChild(document.createElement('slot'));
+    const otherSlot  = shadowRoot.appendChild(document.createElement('slot'));
 
-        if (!--remainingBatches) {
-            result.textContent = 'PASS';
+    // PS4: shouldFireSlotchangeEvent() precisa ser true antes dos ghosts
+    targetSlot.addEventListener('slotchange', () => {});
+    otherSlot.addEventListener('slotchange',  () => {});
+
+    const childA = host.appendChild(document.createElement('span'));
+    const childB = host.appendChild(document.createElement('span'));
+    targetSlot.assign(childA);
+    otherSlot.assign(childB);
+
+    // Ghost slots + WeakRefs para gcUntil/anyCollected confirmar coleta
+    const ghostWeakRefs = [];
+    for (let i = 0; i < ghosts; ++i) {
+        ghostWeakRefs.push((() => {
+            const ghost = document.createElement('slot');
+            shadowRoot.appendChild(ghost);
+            ghost.remove();
+            return new WeakRef(ghost);
+        })());
+    }
+
+    return { host, targetSlot, pumps, ghostWeakRefs };
+}
+
+function trigger({ host, targetSlot, pumps }) {
+    for (let i = 0; i < pumps; ++i)
+        targetSlot.assignedNodes();
+
+    targetSlot.assign(host.appendChild(document.createElement('span')));
+    host.remove();
+}
+
+/* ── Fluxo idêntico ao commit, com gcUntil no lugar de GCController ── */
+(async () => {
+    const cases = [];
+    const allGhostRefs = [];
+
+    for (let ghosts = 20; ghosts <= 100; ghosts += 10)
+        for (let pumps = ghosts; pumps <= ghosts * 3; ++pumps) {
+            const c = setup(ghosts, pumps);
+            cases.push(c);
+            allGhostRefs.push(...c.ghostWeakRefs);
         }
 
-        runNextBatch();
-    }
+    // Substitui GCController.collect() — turnEventLoop() antes de gc()
+    // é obrigatório: WeakRef mantém objeto vivo até fim da turn atual
+    await gcUntil(() => anyCollected(allGhostRefs), { gcCount: 30 });
 
-    for (let i = 0; i < frameCount; ++i) {
-        const iframe = document.createElement('iframe');
-        iframe.src = 'resources/resize-observer-target-refcount-crash-child.html';
-        iframe.style.width = '80px';
-        iframe.style.height = '80px';
-        document.body.appendChild(iframe);
-    }
-}
+    document.body.offsetHeight;
 
-runNextBatch();
+    for (const testCase of cases)
+        trigger(testCase);
 
+    document.body.textContent = 'This test passes if it does not crash.';
+})();
 </script>
 </body>
-</html>
