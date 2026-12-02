@@ -1,359 +1,46 @@
 <!DOCTYPE html>
 <html>
-<head>
-<meta charset="utf-8">
-<title>DIAG 34f6384 — GC-thread UAF CSSRule</title>
-</head>
 <body>
-<pre id="log"></pre>
 <script>
-(function () {
+// Substitui gc() recursivo pelo Float64Array approach
+function forceGC() {
+    return new Promise(resolve => {
+        // Canary para confirmar coleta
+        let canary = {};
+        const wr = new WeakRef(canary);
+        canary = null;
 
-    var L = document.getElementById('log');
-    function w(s)             { L.textContent += s + '\n'; }
-    function ok(lbl, val)     { w('[OK]   ' + lbl + (val !== undefined ? '  ->  ' + val : '')); }
-    function fail(lbl, val)   { w('[FAIL] ' + lbl + (val !== undefined ? '  ->  ' + val : '')); }
-    function info(lbl, val)   { w('[INFO] ' + lbl + '  ->  ' + val); }
-    function skip(lbl)        { w('[SKIP] ' + lbl); }
-    function sec(title)       { w('\n--- ' + title + ' ---'); }
+        // Pressão de memória via Float64Array (~16.8MB)
+        const pressure = [];
+        const THRESHOLD = 220; // arrays de 64KB cada
+        for (let i = 0; i < THRESHOLD; i++)
+            pressure.push(new Float64Array(8192));
 
-    /* gc() canonico de WebKit/Tools/Scripts/webkitpy/layout_tests/gc.js */
-    function gc() {
-        function gcRec(n) {
-            if (n < 1) return {};
-            var temp = { i: 'ab' + i + (i / 100000) };
-            temp += 'foo';
-            gcRec(n - 1);
-        }
-        for (var i = 0; i < 10000; i++) gcRec(10);
-    }
-
-    w('=== DIAGNOSTICO: commit 34f6384 (GC-thread UAF CSSRule parent-pointer) ===');
-    w('Data: ' + new Date().toISOString());
-
-    /* =========================================================
-       S1 — Infraestrutura CSSOM base
-       Verifica os primitivos usados pelo layout test antes de
-       qualquer logica de nesting.
-    ========================================================= */
-    sec('S1: Infraestrutura CSSOM base');
-
-    var styleEl, sheet;
-
-    try {
-        styleEl = document.createElement('style');
-        ok('document.createElement(\'style\')');
-    } catch (e) { fail('createElement', e.message); }
-
-    try {
-        document.head.appendChild(styleEl);
-        ok('document.head.appendChild');
-    } catch (e) { fail('appendChild', e.message); }
-
-    try {
-        sheet = styleEl.sheet;
-        sheet ? ok('style.sheet', sheet.constructor.name)
-              : fail('style.sheet', 'null — sheet nao disponivel');
-    } catch (e) { fail('style.sheet', e.message); }
-
-    if (sheet) {
-        try { ok('sheet.insertRule',  typeof sheet.insertRule  === 'function' ? 'function' : 'AUSENTE'); }
-        catch (e) { fail('sheet.insertRule', e.message); }
-
-        try { ok('sheet.deleteRule',  typeof sheet.deleteRule  === 'function' ? 'function' : 'AUSENTE'); }
-        catch (e) { fail('sheet.deleteRule', e.message); }
-
-        try { ok('sheet.cssRules',    sheet.cssRules.constructor.name); }
-        catch (e) { fail('sheet.cssRules', e.message); }
-    }
-
-    /* =========================================================
-       S2 — CSS Nesting: parsing via insertRule
-       Replicacao exata da linha 11 do layout test:
-         sheet.insertRule(".outer { color:red; & .nested { color:blue; } }", 0)
-    ========================================================= */
-    sec('S2: CSS Nesting — insertRule');
-
-    var insertNestingOk = false;
-    if (sheet) {
-        try {
-            sheet.insertRule('.outer { color: red; & .nested { color: blue; } }', 0);
-            insertNestingOk = true;
-            ok('insertRule(".outer { & .nested {} }")');
-        } catch (e) {
-            fail('insertRule(".outer { & .nested {} }")', e.toString());
-        }
-
-        /* Controle: insertRule simples deve sempre funcionar */
-        if (!insertNestingOk) {
-            try {
-                sheet.insertRule('.ctrl { color: green; }', 0);
-                ok('insertRule simples (controle)', 'SEM nesting — insertRule base funciona');
-                sheet.deleteRule(0);
-            } catch (e) {
-                fail('insertRule simples (controle)', e.message);
+        const check = () => {
+            if (wr.deref() === undefined) {
+                resolve(true); // GC confirmado via WeakRef
+            } else {
+                pressure.push(new Float64Array(8192));
+                setTimeout(check, 20);
             }
-        }
-
-        try { info('cssRules.length apos insert', sheet.cssRules.length); } catch (e) {}
-
-        var outerRuleS2;
-        try { outerRuleS2 = sheet.cssRules[0]; } catch (e) {}
-
-        if (outerRuleS2) {
-            try { info('outerRule.constructor', outerRuleS2.constructor.name); } catch (e) {}
-            try { info('outerRule.type (1=CSSStyleRule)', outerRuleS2.type); } catch (e) {}
-            try {
-                var ct = outerRuleS2.cssText;
-                info('outerRule.cssText', '"' + (ct.length > 150 ? ct.slice(0,150) + '...' : ct) + '"');
-            } catch (e) {}
-        } else {
-            fail('sheet.cssRules[0]', 'undefined — regra nao inserida');
-        }
-
-        /* Alternativa: CSS nesting via textContent de tag <style>
-           Distingue falha de insertRule de falha de parser geral */
-        var stag2 = document.createElement('style');
-        document.head.appendChild(stag2);
-        stag2.textContent = '.tagtest { color: red; & .inner { color: blue; } }';
-        try {
-            var sheet2 = stag2.sheet;
-            var rule2  = sheet2 && sheet2.cssRules[0];
-            info('CSS nesting via <style> tag: cssRules.length', sheet2 ? sheet2.cssRules.length : 'sheet nulo');
-            if (rule2) {
-                info('CSS nesting via <style> tag: outerRule.type', rule2.type);
-                try {
-                    var nr2 = rule2.cssRules;
-                    info('CSS nesting via <style> tag: outerRule.cssRules',
-                         nr2 !== undefined ? 'CSSRuleList len=' + nr2.length
-                                           : 'undefined (propriedade ausente em CSSStyleRule)');
-                } catch (e2) { info('CSS nesting via <style> tag: outerRule.cssRules', 'EXCECAO: ' + e2.message); }
-            }
-        } catch (e) { fail('CSS nesting via <style> tag', e.message); }
-    }
-
-    /* =========================================================
-       S3 — CSSStyleRule.prototype: APIs de CSS Nesting
-       cssRules/insertRule/deleteRule em CSSStyleRule foram
-       adicionadas especificamente para suporte a nesting.
-       Ausencia indica WebKit pre-nesting.
-    ========================================================= */
-    sec('S3: CSSStyleRule.prototype — APIs de CSS Nesting');
-
-    ['cssRules', 'insertRule', 'deleteRule'].forEach(function (p) {
-        try {
-            info('"' + p + '" in CSSStyleRule.prototype',
-                 (p in CSSStyleRule.prototype) ? 'SIM' : 'NAO');
-        } catch (e) { fail('"' + p + '" in CSSStyleRule.prototype', e.message); }
+        };
+        setTimeout(check, 50);
     });
+}
 
-    /* Acesso a nested rules no outerRule inserido em S2 */
-    var outerRule = null, nestedRules = null, nestedRule = null;
-    if (sheet) {
-        try { outerRule = sheet.cssRules[0]; } catch (e) {}
-    }
+const style = document.createElement("style");
+document.head.appendChild(style);
+const sheet = style.sheet;
+sheet.insertRule(".outer { color: red; & .nested { color: blue; } }", 0);
 
-    if (outerRule) {
-        var nr;
-        try {
-            nr = outerRule.cssRules;
-            if (nr === undefined) {
-                fail('outerRule.cssRules', 'undefined — propriedade nao existe em CSSStyleRule nesta FW');
-            } else if (nr === null) {
-                fail('outerRule.cssRules', 'null');
-            } else {
-                info('outerRule.cssRules.length', nr.length);
-                if (nr.length > 0) {
-                    ok('nested rules presentes', 'length=' + nr.length);
-                    nestedRules = nr;
-                    nestedRule  = nr[0];
-                    try { info('nestedRule[0].constructor', nestedRule.constructor.name); } catch (e) {}
-                    try { info('nestedRule[0].type',        nestedRule.type); } catch (e) {}
-                    try {
-                        var nct = nestedRule.cssText;
-                        info('nestedRule[0].cssText', '"' + (nct.length > 80 ? nct.slice(0,80) + '...' : nct) + '"');
-                    } catch (e) {}
-                } else {
-                    fail('nested rules', 'CSSRuleList vazia — insertRule aceitou o texto mas nao parseou o nesting');
-                }
-            }
-        } catch (e) {
-            fail('outerRule.cssRules', 'EXCECAO: ' + e.message);
-        }
-    }
+let nestedRules = sheet.cssRules[0].cssRules;
+sheet.deleteRule(0);
+GCController.collect();
 
-    /* =========================================================
-       S4 — parentRule antes do deleteRule
-       Linha 17 do layout test: acessa nestedRules[0].parentRule
-       esperando o outerRule como resultado.
-    ========================================================= */
-    sec('S4: parentRule antes do deleteRule');
+const nested = nestedRules[0];
+forceGC();
 
-    if (nestedRule) {
-        try {
-            var pr4 = nestedRule.parentRule;
-            info('nestedRule.parentRule', pr4 === null      ? 'null'
-                                        : pr4 === undefined ? 'undefined'
-                                        : pr4.constructor.name);
-            (pr4 !== null && pr4 !== undefined)
-                ? ok('parentRule !== null')
-                : fail('parentRule null/undefined — linkagem de parent ausente');
-        } catch (e) { fail('nestedRule.parentRule', 'EXCECAO: ' + e.message); }
-
-        try {
-            nestedRule.parentRule === outerRule
-                ? ok('parentRule === outerRule (back-pointer correto)')
-                : fail('parentRule !== outerRule', 'back-pointer aponta para objeto inesperado');
-        } catch (e) { fail('parentRule === outerRule', 'EXCECAO: ' + e.message); }
-    } else {
-        skip('S4 — sem nestedRule (CSS nesting ausente ou cssRules vazio)');
-    }
-
-    /* =========================================================
-       S5 — deleteRule + GC + parentRule (nucleo do bug)
-       Replica a sequencia critica do layout test:
-         1. deleteRule(0)       -> outerRule detached
-         2. nestedRules = null  -> drop ref ao CSSRuleList
-         3. gc()                -> lazy sweeper libera outerRule
-         4. nestedRule.parentRule -> dangles sem o fix
-                                    null com o fix
-    ========================================================= */
-    sec('S5: deleteRule + GC + parentRule (nucleo do bug 34f6384)');
-
-    if (nestedRule && sheet) {
-        /* Captura refs antes de dropar */
-        var capNR = nestedRules;
-        var capOR = outerRule;
-
-        try {
-            sheet.deleteRule(0);
-            ok('sheet.deleteRule(0)', 'cssRules.length pos-delete=' + sheet.cssRules.length);
-        } catch (e) { fail('sheet.deleteRule(0)', e.message); }
-
-        try {
-            var pImm = nestedRule.parentRule;
-            info('parentRule imediatamente apos deleteRule',
-                 pImm === null ? 'null' : (pImm === undefined ? 'undefined' : pImm.constructor.name));
-        } catch (e) { fail('parentRule apos deleteRule', 'EXCECAO/CRASH: ' + e.toString()); }
-
-        /* Drop de todas as referencias ao outerRule e ao CSSRuleList */
-        capNR       = null;
-        nestedRules = null;
-        outerRule   = null;
-        capOR       = null;
-
-        /* 1o ciclo de GC */
-        gc();
-
-        try {
-            var pGC1 = nestedRule.parentRule;
-            info('parentRule apos drop de refs + 1o gc()',
-                 pGC1 === null      ? 'null (safe)'
-                 : pGC1 === undefined ? 'undefined'
-                 : 'objeto vivo: ' + pGC1.constructor.name);
-        } catch (e) { fail('parentRule apos 1o gc()', 'EXCECAO/CRASH: ' + e.toString()); }
-
-        /* 2o e 3o ciclos para pressao adicional */
-        gc(); gc();
-
-        try {
-            var pFinal = nestedRule.parentRule;
-            if (pFinal === null) {
-                ok('parentRule === null apos 3x gc()',
-                   'SAFE — parentRule limpo (fix presente ou regra ainda nao coletada)');
-            } else if (pFinal === undefined) {
-                info('parentRule final', 'undefined');
-            } else {
-                info('parentRule final',
-                     'objeto vivo: ' + pFinal.constructor.name +
-                     ' (GC nao coletou — pressao insuficiente ou processo nao reiniciou)');
-            }
-        } catch (e) {
-            fail('parentRule apos 3x gc()',
-                 'EXCECAO/CRASH: ' + e.toString() + ' — possivel UAF em m_parentRule dangling');
-        }
-    } else {
-        skip('S5 — sem nestedRule');
-        w('[INFO] CAUSA MAIS PROVAVEL: insertRule rejeitou CSS nesting OU cssRules esta vazio');
-        w('[INFO] O gc() em si nao e o problema — a ausencia de CSS Nesting impede o trigger inteiro');
-        w('[INFO] Sem nestedRule nao ha ponteiro de parent para ficar dangling');
-    }
-
-    /* =========================================================
-       S6 — Eficacia do gc() via WeakRef canary
-       Confirma se gc() efetivamente dispara coleta no PS4.
-       O layout test usa GCController.collect() (testRunner only).
-       O gc() JS induz pressao de heap mas nao e garantido.
-    ========================================================= */
-    sec('S6: GC effectiveness — WeakRef canary');
-
-    var wrAvail = typeof WeakRef !== 'undefined';
-    wrAvail ? ok('WeakRef disponivel') : fail('WeakRef indisponivel');
-
-    if (wrAvail) {
-        (function () {
-            var canary = { tag: 'gc_canary' };
-            var wr = new WeakRef(canary);
-            canary = null;
-            gc();
-            var d = wr.deref();
-            if (d === undefined) {
-                ok('WeakRef.deref() === undefined apos gc()', 'GC coletou o canary — gc() e efetivo');
-            } else {
-                info('WeakRef.deref() apos gc()', 'canary ainda vivo — gc() pode ser insuficiente para esta execucao');
-            }
-        }());
-    }
-
-    /* Teste com WeakRef usando pressao maior */
-    if (wrAvail) {
-        (function () {
-            var canary2 = { tag: 'gc_canary_heavy' };
-            var wr2 = new WeakRef(canary2);
-            canary2 = null;
-            /* 5 ciclos de pressao */
-            for (var r = 0; r < 5; r++) gc();
-            var d2 = wr2.deref();
-            if (d2 === undefined) {
-                ok('WeakRef.deref() === undefined apos 5x gc()', 'GC efetivo com pressao adicional');
-            } else {
-                fail('WeakRef.deref() ainda vivo apos 5x gc()', 'GC nao coletou — pressao JS insuficiente no PS4');
-            }
-        }());
-    }
-
-    /* =========================================================
-       S7 — APIs auxiliares e infra de GC
-       GCController.collect() e a chamada usada pelo layout test
-       e NAO disponivel no browser normal — confirmar ausencia.
-    ========================================================= */
-    sec('S7: APIs auxiliares');
-
-    info('GCController',
-         typeof GCController !== 'undefined' ? 'PRESENTE (modo testRunner)' : 'AUSENTE (esperado em browser normal)');
-    info('testRunner',
-         typeof testRunner !== 'undefined' ? 'PRESENTE' : 'AUSENTE (esperado)');
-    info('FinalizationRegistry',
-         typeof FinalizationRegistry !== 'undefined' ? 'PRESENTE' : 'AUSENTE');
-    info('structuredClone',
-         typeof structuredClone !== 'undefined' ? 'PRESENTE' : 'AUSENTE');
-
-    /* Verificacao do CSSStyleSheet.prototype */
-    try {
-        info('CSSStyleSheet.prototype.insertRule', typeof CSSStyleSheet.prototype.insertRule);
-        info('CSSStyleSheet.prototype.deleteRule', typeof CSSStyleSheet.prototype.deleteRule);
-        info('CSSStyleSheet.prototype.cssRules',   typeof CSSStyleSheet.prototype.cssRules);
-    } catch (e) { fail('CSSStyleSheet.prototype check', e.message); }
-
-    /* =========================================================
-       S8 — User-Agent e firmware
-    ========================================================= */
-    sec('S8: User-Agent / Firmware');
-    w(navigator.userAgent);
-
-    w('\n=== FIM DO DIAGNOSTICO ===');
-
-}());
+document.write(nested.parentRule === null ? "PASS" : "FAIL: parentRule is " + nested.parentRule);
 </script>
 </body>
 </html>
