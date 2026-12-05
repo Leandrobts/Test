@@ -1,379 +1,125 @@
-<!DOCTYPE html>
+<!DOCTYPE html><!-- webkit-test-runner [ MutationEventsEnabled=true ] -->
 <html>
-<head>
-<meta charset="utf-8">
-<title>WebKit 322242 — Diagnostico PS4</title>
-</head>
-    
 <body>
-<h1>WebKit Bug 322242 &mdash; Diagnostico de Replicacao PS4</h1>
-<p>Use-after-free: Reused innerHTML/outerHTML DocumentFragment<br>
-bugs.webkit.org/show_bug.cgi?id=322242 &mdash; rdar://183463022</p>
-
-<h2>User-Agent</h2>
-<pre id="ua"></pre>
-
-<h2>Capabilities</h2>
-<pre id="caps"></pre>
-
-<h2>Log de Execucao</h2>
-<pre id="log"></pre>
-
-<h2>Resultado</h2>
-<pre id="result">aguardando...</pre>
-
+<script src="resources/js-test.js"></script>
 <script>
-(function () {
-'use strict';
 
-var $ua   = document.getElementById('ua');
-var $caps = document.getElementById('caps');
-var $log  = document.getElementById('log');
-var $res  = document.getElementById('result');
+description(`This tests ChildNode.before() and ChildNode.after() when a DOMNodeRemoved listener, run by the detach step of
+"converting nodes into a node", re-parents the reference sibling into another container.<br>
+Per step 4 of <a href="https://dom.spec.whatwg.org/#concept-node-ensure-pre-insertion-validity">ensure pre-insertion validity</a>
+WebKit should throw NotFoundError rather than splicing the new children into the other container's sibling chain.`);
 
-$ua.textContent = navigator.userAgent;
+// Each case builds: parent[target, refSibling] and otherParent[stranger]. The reparent callback runs from
+// n1's DOMNodeRemoved listener, i.e. while target.after()/refSibling.before() is detaching its arguments.
+function buildTree(reparent)
+{
+    let root = document.createElement('div');
+    root.style.display = 'none';
+    let parent = document.createElement('div');
+    let otherParent = document.createElement('div');
+    let target = document.createElement('span');
+    let refSibling = document.createElement('span');
+    let stranger = document.createElement('span');
+    let n1 = document.createElement('span');
+    let n2 = document.createElement('span');
 
-function cap(label, value, ok) {
-    $caps.textContent += (ok ? '[OK]  ' : '[ERR] ') + label + ' = ' + value + '\n';
-    return ok;
-}
-function step(m) { $log.textContent += '[STEP] ' + m + '\n'; }
-function warn(m) { $log.textContent += '[WARN] ' + m + '\n'; }
-function fail(m) { $log.textContent += '[FAIL] ' + m + '\n'; }
-function info(m) { $log.textContent += '[INFO] ' + m + '\n'; }
+    parent.append(target, refSibling);
+    otherParent.append(stranger);
+    root.append(parent, otherParent);
+    document.body.appendChild(root);
 
-/* ── Capability Checks ─────────────────────────────────────────────────── */
-var ua = navigator.userAgent;
-var wkVer = (ua.match(/AppleWebKit\/([\d.]+)/) || ['','?'])[1];
-cap('AppleWebKit version', wkVer, wkVer !== '?');
+    let t = { root, parent, otherParent, target, refSibling, stranger, n1, n2 };
 
-var C1 = cap('customElements.define',
-    typeof customElements !== 'undefined' ? 'presente' : 'ausente',
-    typeof customElements !== 'undefined' && typeof customElements.define === 'function');
+    // n1 must have a parent so convertNodesOrStringsIntoNodeVector's detach loop calls remove() on it.
+    document.createElement('div').appendChild(n1);
+    n1.addEventListener('DOMNodeRemoved', () => reparent(t), { once: true });
 
-var hasBlob = typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function';
-var C2 = cap('Blob + URL.createObjectURL', hasBlob ? 'presentes' : 'ausentes', hasBlob);
-
-var xhtmlBlobOK = false;
-if (hasBlob) {
-    try {
-        var tb = new Blob(['<r/>'], { type: 'application/xhtml+xml' });
-        var tu = URL.createObjectURL(tb);
-        xhtmlBlobOK = tu.indexOf('blob:') === 0;
-        URL.revokeObjectURL(tu);
-    } catch(e) {}
-}
-var C3 = cap('Blob[application/xhtml+xml]', xhtmlBlobOK ? 'suportado' : 'falhou', xhtmlBlobOK);
-
-var C4 = cap('createTreeWalker',
-    typeof document.createTreeWalker,
-    typeof document.createTreeWalker === 'function');
-
-var hasGRN = typeof document.documentElement.getRootNode === 'function';
-var grnComposed = false;
-if (hasGRN) {
-    try { grnComposed = document.documentElement.getRootNode({ composed: true }) === document; }
-    catch(e) {}
-}
-var C5 = cap('getRootNode({composed:true})', grnComposed ? 'funcional' : 'ausente/falhou', grnComposed);
-
-var C6 = cap('adoptNode',
-    typeof document.adoptNode === 'function' ? 'presente' : 'ausente',
-    typeof document.adoptNode === 'function');
-
-var outerOK = false;
-try {
-    var _d = document.createElement('div');
-    document.body.appendChild(_d);
-    _d.outerHTML = '<div id="_od_"></div>';
-    var _c = document.getElementById('_od_');
-    outerOK = !!_c;
-    if (_c) _c.remove();
-} catch(e) {}
-var C7 = cap('outerHTML setter (HTML doc)', outerOK ? 'funcional' : 'falhou', outerOK);
-
-cap('gc() interno (WebKit test runner)',
-    typeof gc === 'function' ? 'DISPONIVEL' : 'indisponivel — usara alloc pressure', true);
-
-/* ── GC helper ─────────────────────────────────────────────────────────── */
-function triggerGC(tag) {
-    if (typeof gc === 'function') { gc(); info('gc() — ' + tag); return; }
-    var a = new Array(80000);
-    for (var i = 0; i < a.length; i++) a[i] = { n: i, s: '0123456789abcdef0123456789abcdef' };
-    a = null;
-    info('alloc pressure — ' + tag);
+    return t;
 }
 
-/* ── Bloqueios fatais ──────────────────────────────────────────────────── */
-if (!C1) { $res.textContent = '[BLOQUEIO] customElements indisponivel.\ncustom element constructor nao dispara. Bug chain impossivel nesta build.'; return; }
-if (!C3) { $res.textContent = '[BLOQUEIO] Blob com application/xhtml+xml nao suportado.\niframe XHTML via blob: URL impossivel.'; return; }
-if (!C4) { $res.textContent = '[BLOQUEIO] createTreeWalker indisponivel.'; return; }
-if (!C5) { $res.textContent = '[BLOQUEIO] getRootNode({composed:true}) indisponivel.\nVerificacao do m_shadowIncludingRoot stale impossivel.'; return; }
+debug('');
+debug('after(): reference sibling moved into another container');
+// viableNextSibling is refSibling itself, so moving refSibling is enough.
+var t = buildTree(t => t.otherParent.appendChild(t.refSibling));
+shouldThrowErrorName(`t.target.after(t.n1, t.n2)`, 'NotFoundError');
+shouldBe('t.refSibling.parentNode', 't.otherParent');
+shouldBe('t.parent.firstChild', 't.target');
+shouldBe('t.parent.lastChild', 't.target');
+shouldBe('t.n1.parentNode', 'null');
+shouldBe('t.n2.parentNode', 'null');
 
-step('Todas capabilities criticas: OK');
-step('Iniciando teste principal...');
+debug('');
+debug('before(): preceding sibling moved into another container');
+// before() saves viablePreviousSibling (= target) and later reads its nextSibling(), so moving target in
+// front of a node already parented to otherParent is what makes the stale reference point out of parent.
+t = buildTree(t => t.otherParent.insertBefore(t.target, t.stranger));
+shouldThrowErrorName(`t.refSibling.before(t.n1, t.n2)`, 'NotFoundError');
+shouldBe('t.target.nextSibling', 't.stranger');
+shouldBe('t.parent.firstChild', 't.refSibling');
+shouldBe('t.parent.lastChild', 't.refSibling');
+shouldBe('t.n1.parentNode', 'null');
+shouldBe('t.n2.parentNode', 'null');
 
-/* ── Globals acessados pelo iframe via parent.* ────────────────────────── */
-window.parentDonor = document.createElement('input');
-window.parentDonor.type  = 'radio';
-window.parentDonor.name  = 'g';
-step('parentDonor = input[type=radio][name=g]');
+debug('');
+debug('after(): reference sibling detached without being re-parented');
+t = buildTree(t => t.refSibling.remove());
+shouldThrowErrorName(`t.target.after(t.n1, t.n2)`, 'NotFoundError');
+shouldBe('t.refSibling.parentNode', 'null');
+shouldBe('t.parent.firstChild', 't.target');
+shouldBe('t.parent.lastChild', 't.target');
 
-window.childReady = function () {
-    step('--- childReady() recebido do iframe ---');
+debug('');
+debug('The reference sibling staying put must keep working (the check must not be too strict)');
 
-    var escaped = window.parentDonor;
+// refChild is a live child of parent: the multi-argument detach path still inserts before it.
+t = buildTree(() => { });
+shouldNotThrow(`t.target.after(t.n1, t.n2)`);
+shouldBe('t.parent.childNodes[0]', 't.target');
+shouldBe('t.parent.childNodes[1]', 't.n1');
+shouldBe('t.parent.childNodes[2]', 't.n2');
+shouldBe('t.parent.childNodes[3]', 't.refSibling');
 
-    if (!escaped) {
-        fail('parentDonor === null — this.after(parentDonor) falhou ou constructor nao disparou');
-        $res.textContent =
-            '[DIAGNOSTICO] constructor nao capturou parentDonor.\n' +
-            '-> this.after() lancou excecao ou constructor nunca foi chamado.\n' +
-            'Verificar log do iframe acima.';
-        return;
-    }
+t = buildTree(() => { });
+shouldNotThrow(`t.refSibling.before(t.n1, t.n2)`);
+shouldBe('t.parent.childNodes[0]', 't.target');
+shouldBe('t.parent.childNodes[1]', 't.n1');
+shouldBe('t.parent.childNodes[2]', 't.n2');
+shouldBe('t.parent.childNodes[3]', 't.refSibling');
 
-    info('escaped.tagName    = ' + escaped.tagName);
-    info('escaped.type       = ' + escaped.type);
-    info('escaped.name       = ' + escaped.name);
-    info('escaped.parentNode = ' + (escaped.parentNode ? escaped.parentNode.nodeName : 'null'));
+// refChild is null: after() on the last child, and before() on the first child, both append/prepend.
+t = buildTree(() => { });
+shouldNotThrow(`t.refSibling.after(t.n1, t.n2)`);
+shouldBe('t.parent.childNodes[2]', 't.n1');
+shouldBe('t.parent.childNodes[3]', 't.n2');
 
-    if (escaped.parentNode) {
-        warn('escaped TEM parentNode (' + escaped.parentNode.nodeName + ')');
-        warn('-> fragment pode nao estar exposto, ou insercao ocorreu fora do fragment reusado');
-    } else {
-        step('escaped.parentNode === null — estado esperado apos parser XML abortar antes de inserir no documento');
-    }
+t = buildTree(() => { });
+shouldNotThrow(`t.target.before(t.n1, t.n2)`);
+shouldBe('t.parent.childNodes[0]', 't.n1');
+shouldBe('t.parent.childNodes[1]', 't.n2');
+shouldBe('t.parent.childNodes[2]', 't.target');
 
-    step('adoptNode(escaped)...');
-    try { document.adoptNode(escaped); step('adoptNode: OK'); }
-    catch(e) { fail('adoptNode: ' + e); }
+// Single-argument before()/after() skips the detach loop entirely, so no script runs.
+t = buildTree(() => { });
+shouldNotThrow(`t.target.after(t.n1)`);
+shouldBe('t.parent.childNodes[1]', 't.n1');
 
-    step('createTreeWalker(escaped)...');
-    var walker;
-    try {
-        walker = document.createTreeWalker(escaped);
-        step('walker criado — currentNode.nodeName = ' + walker.currentNode.nodeName);
-    } catch(e) {
-        fail('createTreeWalker: ' + e);
-        $res.textContent = '[FAIL] createTreeWalker lancou: ' + e;
-        return;
-    }
+// A listener that moves the reference sibling *within* parent must still be honoured: it stays a valid
+// reference node, so the new children go in front of it at its new position.
+t = buildTree(t => t.parent.insertBefore(t.refSibling, t.target));
+shouldNotThrow(`t.target.after(t.n1, t.n2)`);
+shouldBe('t.parent.childNodes[0]', 't.n1');
+shouldBe('t.parent.childNodes[1]', 't.n2');
+shouldBe('t.parent.childNodes[2]', 't.refSibling');
+shouldBe('t.parent.childNodes[3]', 't.target');
 
-    window.parentDonor = null;
-    step('parentDonor = null (drop referencia forte)');
+debug('');
+debug('Walking the tree after the aborted insertions must not touch a freed node');
+gc();
+// Before the fix, parent and otherParent shared one sibling chain, so this reassigned
+// otherParent's CheckedPtr<Node> m_lastChild over a destroyed node.
+shouldNotThrow(`document.body.querySelectorAll('span').length`);
+shouldNotThrow(`t.otherParent.appendChild(document.createElement('span'))`);
 
-    var fr = document.querySelector('iframe');
-    if (fr) { fr.remove(); step('iframe removido do DOM'); }
-    else warn('iframe nao encontrado via querySelector');
-
-    triggerGC('pos-remocao do iframe');
-
-    setTimeout(function () {
-        step('--- setTimeout callback ---');
-
-        var nodeType, rootNode;
-        try {
-            rootNode = walker.currentNode.getRootNode({ composed: true });
-            nodeType = rootNode.nodeType;
-        } catch(e) {
-            fail('getRootNode() lancou excecao: ' + e);
-            $res.textContent =
-                '[DIAGNOSTICO] getRootNode() lancou excecao.\n' +
-                '-> Possivel crash prevenido pela engine ou UAF em estado intermediario.\n' +
-                'Excecao: ' + e;
-            return;
-        }
-
-        info('rootNode.nodeType        = ' + nodeType);
-        info('Node.ELEMENT_NODE        = ' + Node.ELEMENT_NODE + '  (esperado)');
-        info('Node.DOCUMENT_FRAGMENT_NODE = ' + Node.DOCUMENT_FRAGMENT_NODE + '  (indica bug)');
-
-        if (nodeType === Node.ELEMENT_NODE) {
-            $res.textContent =
-                'PASS — nodeType === ELEMENT_NODE (' + nodeType + ')\n' +
-                'Fix do Bug 322242 esta ATIVO nesta build.\n' +
-                'Reuso do fragment para XML esta desabilitado.';
-        } else if (nodeType === Node.DOCUMENT_FRAGMENT_NODE) {
-            $res.textContent =
-                '*** VULNERAVEL ***\n' +
-                'nodeType === DOCUMENT_FRAGMENT_NODE (' + nodeType + ')\n' +
-                'm_shadowIncludingRoot STALE confirmado — aponta para fragment reusado.\n' +
-                'Bug 322242 PRESENTE nesta build do PS4.';
-        } else {
-            $res.textContent =
-                'ESTADO INESPERADO — nodeType === ' + nodeType + '\n' +
-                'Possivel UAF com corrupcao de memoria ou comportamento divergente.\n' +
-                'rootNode tipo: ' + (rootNode ? Object.prototype.toString.call(rootNode) : 'null');
-        }
-    }, 0);
-};
-
-/* ── Fonte XHTML do iframe ─────────────────────────────────────────────── */
-// Construido como array para evitar </scrip literal na pagina HTML externa.
-// CDATA encapsula JS dentro do XHTML; ]]> e o unico terminador perigoso.
-var src = [
-'<?xml version="1.0"?>',
-'<html xmlns="http://www.w3.org/1999/xhtml">',
-'<head><meta charset="utf-8"/></head>',
-'<body>',
-'<div id="victim"></div>',
-'<div id="cleanup"></div>',
-'<script><![CDATA[',
-'(function () {',
-'    function L(m) {',
-'        try { parent.document.getElementById("log").textContent += "[CHILD] " + m + "\\n"; }',
-'        catch(e) {}',
-'    }',
-'',
-'    L("--- iframe XHTML carregado ---");',
-'    L("location.href: " + location.href.substring(0,40));',
-'    L("document.contentType: " + document.contentType);',
-'    L("isXML: " + (document.contentType === "application/xhtml+xml"));',
-'',
-'    /* 1 ── Acesso cross-frame ─────────────────────────────────────────── */',
-'    var pd;',
-'    try {',
-'        pd = parent.parentDonor;',
-'        L("parent.parentDonor: " + (pd ? pd.tagName : "null"));',
-'    } catch(e) {',
-'        L("BLOQUEIO cross-frame: " + e);',
-'        try { parent.document.getElementById("result").textContent =',
-'            "[BLOQUEIO] Cross-frame access denied: " + e; } catch(x) {}',
-'        return;',
-'    }',
-'',
-'    /* 2 ── customElements no contexto XHTML ─────────────────────────── */',
-'    if (typeof customElements === "undefined") {',
-'        L("BLOQUEIO: customElements indefinido no iframe XHTML");',
-'        try { parent.document.getElementById("result").textContent =',
-'            "[BLOQUEIO] customElements indefinido no iframe XHTML.\\n" +',
-'            "-> XML parser desta build nao integra com Custom Elements registry.\\n" +',
-'            "-> Constructor nunca vai disparar durante parseXML()."; } catch(x) {}',
-'        return;',
-'    }',
-'    L("customElements: OK");',
-'    L("customElements.define: " + (typeof customElements.define));',
-'',
-'    /* 3 ── Registrar custom element ─────────────────────────────────── */',
-'    var constructorFired = false;',
-'    var afterSuccess    = false;',
-'    var afterError      = null;',
-'',
-'    class XFragmentEscape extends HTMLElement {',
-'        constructor() {',
-'            super();',
-'            constructorFired = true;',
-'            L("  XFragmentEscape constructor disparou");',
-'            L("  isConnected: " + this.isConnected);',
-'            L("  parentNode:  " + (this.parentNode ? this.parentNode.nodeName : "null"));',
-'            try {',
-'                this.after(parent.parentDonor);',
-'                afterSuccess = true;',
-'                L("  this.after(parentDonor): OK");',
-'                L("  parentDonor.parentNode apos after(): " +',
-'                    (parent.parentDonor && parent.parentDonor.parentNode',
-'                        ? parent.parentDonor.parentNode.nodeName : "null"));',
-'            } catch(e) {',
-'                afterError = String(e);',
-'                L("  this.after(parentDonor) FALHOU: " + e);',
-'            }',
-'        }',
-'    }',
-'    customElements.define("x-fragment-escape", XFragmentEscape);',
-'    L("x-fragment-escape definido");',
-'',
-'    /* 4 ── outerHTML com trailing < (XML parse error intencional) ────── */',
-'    try {',
-'        L("outerHTML setter: iniciando...");',
-'        document.getElementById("victim").outerHTML =',
-'            "<x-fragment-escape></x-fragment-escape><";',
-'        L("outerHTML: sem excecao (inesperado para XML parser)");',
-'    } catch(e) {',
-'        L("outerHTML lancou: " + e.name + " — " + e.message);',
-'    }',
-'',
-'    L("constructorFired = " + constructorFired);',
-'    L("afterSuccess     = " + afterSuccess);',
-'    if (afterError) L("afterError = " + afterError);',
-'',
-'    if (!constructorFired) {',
-'        L("DIAGNOSTICO: constructor NAO disparou durante parseXML");',
-'        L("-> XMLDocumentParser desta build nao integra com customElements registry");',
-'        L("-> Este e o ponto exato de falha da replicacao");',
-'        try { parent.document.getElementById("result").textContent =',
-'            "[DIAGNOSTICO] Constructor do custom element NAO disparou durante XML parsing.\\n" +',
-'            "O XMLDocumentParser desta build nao consulta o customElements registry\\n" +',
-'            "ao criar elementos via createElement() durante parseXML().\\n" +',
-'            "-> Root cause da falha de replicacao identificada."; } catch(x) {}',
-'        return;',
-'    }',
-'',
-'    if (!afterSuccess) {',
-'        L("DIAGNOSTICO: constructor disparou mas this.after(parentDonor) falhou");',
-'        L("afterError: " + afterError);',
-'        try { parent.document.getElementById("result").textContent =',
-'            "[DIAGNOSTICO] constructor disparou mas this.after() lancou excecao.\\n" +',
-'            "parentDonor nao foi inserido no fragment reusado.\\n" +',
-'            "Erro: " + afterError + "\\n" +',
-'            "-> Cadeia do bug interrompida aqui."; } catch(x) {}',
-'        return;',
-'    }',
-'',
-'    /* 5 ── innerHTML reusa documentFragmentForInnerOuterHTML ─────────── */',
-'    /* removeAllChildrenWithScriptAssertion nao chama removingSteps      */',
-'    /* -> m_shadowIncludingRoot stale no parentDonor                     */',
-'    L("cleanup.innerHTML (reutiliza fragment)...");',
-'    document.getElementById("cleanup").innerHTML =',
-'        \'<span xmlns="http://www.w3.org/1999/xhtml">cleanup<\\/span>\';',
-'    L("cleanup.innerHTML: OK");',
-'',
-'    L("-> chamando parent.childReady()");',
-'    parent.childReady();',
-'})();',
-']]><' + '/script>',
-'</body>',
-'</html>'
-].join('\n');
-
-/* ── Criar iframe ──────────────────────────────────────────────────────── */
-step('Criando blob XHTML...');
-var blobURL;
-try {
-    blobURL = URL.createObjectURL(new Blob([src], { type: 'application/xhtml+xml' }));
-    step('blob criado: ' + blobURL.slice(0, 50) + '...');
-} catch(e) {
-    fail('Blob falhou: ' + e);
-    $res.textContent = '[FAIL] Blob: ' + e.message;
-    return;
-}
-
-var frame = document.createElement('iframe');
-
-frame.onload = function () {
-    step('iframe onload disparado');
-    setTimeout(function () {
-        if ($res.textContent.indexOf('aguardando') !== -1) {
-            fail('Timeout 5s: childReady() nunca foi chamado');
-            $res.textContent =
-                '[TIMEOUT] childReady() nao foi chamado em 5s.\n' +
-                '-> Script XHTML pode nao ter executado.\n' +
-                '-> Verificar se blob: URLs com application/xhtml+xml permitem script no PS4.\n' +
-                '-> Verificar se document.contentType foi aplicado corretamente.';
-        }
-    }, 5000);
-};
-
-frame.onerror = function () {
-    fail('iframe onerror — blob: URL rejeitada ou XHTML invalido');
-    $res.textContent = '[FAIL] iframe onerror.\n-> blob: URL rejeitada pelo PS4 ou XHTML mal formado.';
-};
-
-frame.src = blobURL;
-document.body.appendChild(frame);
-step('iframe inserido no DOM (aguardando carregamento...)');
-
-})();
 </script>
 </body>
 </html>
