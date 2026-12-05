@@ -1,16 +1,158 @@
 <!DOCTYPE html>
-<p>This test passes if it does not crash.</p>
-<canvas id="c" width="200" height="200"></canvas>
+<html>
+<head>
+<meta charset="utf-8">
+<title>ResizeObserver Diagnostic</title>
+</head>
+<body>
+<button onclick="run(1)">Finding 1 — m_activeObservationTargets</button>
+<button onclick="run(2)">Finding 2 — m_observations</button>
+<pre id="log"></pre>
 <script>
-const ctx = document.getElementById('c').getContext('2d');
-for (let i = 0; i < 20000; i++)
-    ctx.save();
+"use strict";
 
-ctx.globalCompositeOperation = 'destination-in';
-ctx.beginPath();
-ctx.rect(10, 10, 40, 40);
-ctx.fill();
-ctx.stroke();
+function gc() {
+    function gcRec(n) {
+        if (n < 1) return {};
+        var temp = { i: "ab" + i + (i / 100000) };
+        temp += "foo";
+        gcRec(n - 1);
+    }
+    for (var i = 0; i < 10000; i++) gcRec(10);
+}
 
-ctx.fillText('test', 30, 30);
+const L = document.getElementById('log');
+function log(msg) { L.textContent += msg + '\n'; }
+function raf()    { return new Promise(r => requestAnimationFrame(() => setTimeout(r, 0))); }
+function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+const BATCHES = 15;
+
+async function finding1() {
+    const N = 80;
+    let total = 0;
+
+    for (let b = 0; b < BATCHES; b++) {
+        const els = [], obs = [];
+        let fired = 0, gcFired = false;
+
+        for (let i = 0; i < N; i++) {
+            const el = document.createElement('div');
+            el.style.cssText = `width:${40+i}px;height:40px;position:absolute;left:-9999px;top:${i*42}px`;
+            document.body.appendChild(el);
+            els.push(el);
+        }
+        await raf();
+
+        for (let i = 0; i < N; i++) {
+            const o = new ResizeObserver(() => {
+                fired++;
+                if (!gcFired) {
+                    gcFired = true;
+                    gc();
+                }
+            });
+            o.observe(els[i]);
+            obs.push(o);
+        }
+
+        await raf();
+        els.forEach((el, i) => { el.style.width = (50 + i % 10) + 'px'; });
+        await raf();
+        await raf();
+
+        total += fired;
+        els.forEach(el => el.remove());
+        obs.forEach(o => o.disconnect());
+        log('F1 batch ' + (b + 1) + '/' + BATCHES + ' callbacks=' + fired);
+        await wait(60);
+    }
+    log('Finding 1 concluido — total callbacks=' + total);
+}
+
+async function finding2() {
+    const N = 100;
+    let totalCb = 0, totalUn = 0;
+    let prematureWhileReferenced = false;
+    let releasedAt = null;
+    let activeReleased = false;
+
+    const heldObservers = [];
+
+    const reg = typeof FinalizationRegistry !== 'undefined'
+        ? new FinalizationRegistry(id => {
+            const now = performance.now();
+            if (!activeReleased) {
+                prematureWhileReferenced = true;
+                log(`PREMATURA (AINDA REFERENCIADO) em ${now.toFixed(1)}ms: ${id}`);
+            } else {
+                const delta = releasedAt !== null ? (now - releasedAt).toFixed(1) : '?';
+                log(`Coletado apos liberar (+${delta}ms): ${id}`);
+            }
+          })
+        : null;
+
+    for (let b = 0; b < BATCHES; b++) {
+        const els = [], obs = [];
+        let fired = 0, gcFired = false;
+
+        for (let i = 0; i < N; i++) {
+            const el = document.createElement('div');
+            el.style.cssText = `width:40px;height:40px;position:absolute;left:-9999px;top:${i*42}px`;
+            document.body.appendChild(el);
+            els.push(el);
+        }
+        await raf();
+
+        for (let i = 0; i < N; i++) {
+            const target = els[i];
+            const id = 'o-b' + b + '-' + i;
+            const o = new ResizeObserver((_, self) => {
+                fired++;
+                if (!gcFired) {
+                    gcFired = true;
+                    gc();
+                }
+                self.unobserve(target);
+                self.observe(target);
+                totalUn++;
+            });
+            if (reg) reg.register(o, id);
+            o.observe(target);
+            obs.push(o);
+            heldObservers.push(o);
+        }
+
+        await raf();
+        els.forEach((el, i) => { el.style.width = (50 + i % 10) + 'px'; });
+        await raf();
+        await raf();
+
+        totalCb += fired;
+        els.forEach(el => el.remove());
+        obs.forEach(o => o.disconnect());
+
+        log('F2 batch ' + (b + 1) + '/' + BATCHES + ' callbacks=' + fired + ' unobserves=' + totalUn);
+        await wait(80);
+    }
+
+    activeReleased = true;
+    releasedAt = performance.now();
+    heldObservers.length = 0;
+
+    await raf();
+    gc();
+    await wait(300);
+
+    log('Finding 2 concluido — ' + (prematureWhileReferenced ? 'COLETA PREMATURA REAL DETECTADA' : 'sem coleta enquanto referenciado'));
+    log('total callbacks=' + totalCb + ' unobserves=' + totalUn);
+}
+
+async function run(f) {
+    log('\n=== Finding ' + f + ' iniciado ===');
+    if (f === 1) await finding1();
+    else         await finding2();
+}
 </script>
+</body>
+</html>
