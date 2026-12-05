@@ -1,12 +1,151 @@
 <!DOCTYPE html>
-<p>This test passes if it does not crash.</p>
-<canvas id="c" width="200" height="200"></canvas>
-<script>
-const ctx = document.getElementById('c').getContext('2d');
-for (let i = 0; i < 20000; i++)
-    ctx.save();
+<html>
+<head>
+<meta charset="utf-8">
+<title>ResizeObserver Race Diagnostic — PS4 WebKit</title>
+<style>
+  body { font-family: monospace; font-size: 13px; padding: 1em; background: #111; color: #ccc; }
+  h2   { color: #fff; margin: 0 0 1em; }
+  .card { border: 1px solid #444; padding: .6em 1em; margin: .5em 0; border-radius: 4px; }
+  .pending  { border-color: #444; color: #666; }
+  .running  { border-color: #48f; color: #8df; }
+  .clean    { border-color: #4a4; color: #8f8; }
+  .detected { border-color: #f44; color: #f88; font-weight: bold; }
+  .label    { font-weight: bold; margin-right: .5em; }
+  #log      { margin-top: 1em; color: #aaa; font-size: 11px; }
+  #iframes  { position: fixed; left: -9999px; top: 0; }
+</style>
+</head>
+<body>
+<h2>ResizeObserver Race Diagnostic — PS4 WebKit</h2>
 
-ctx.globalCompositeOperation = 'source-in';
-ctx.fillRect(10, 10, 50, 50);
-ctx.strokeRect(20, 20, 50, 50);
+<!--
+  Dois achados identificados na análise do ResizeObserver.cpp do PS4:
+
+  FINDING 1 — TOCTOU em m_activeObservationTargets
+    isReachableFromOpaqueRoots() (GC thread) itera o vetor enquanto
+    deliverObservations() (main thread) chama:
+      auto activeObservationTargets = std::exchange(m_activeObservationTargets, {});
+    Ao sair do escopo de deliverObservations, o storage antigo é liberado.
+    Se o GC thread ainda itera aquela memória → use-after-free.
+
+    PRECISA do child iframe porque:
+    (a) o parent aplica pressão GC EXTERNA (GCController ou alloc loop) enquanto
+        o child está dentro de deliverObservations() → sobrepõe os dois threads.
+    (b) referências cross-frame forçam o parallel GC a marcar opaque roots do child,
+        aumentando o tempo que o GC thread fica no loop vulnerável.
+
+  FINDING 2 — Iterator invalidation em m_observations
+    isReachableFromOpaqueRoots() (GC thread) itera m_observations enquanto
+    unobserve() (main thread) chama m_observations.removeFirstMatching(),
+    que desloca elementos no vetor → o índice que o GC lê aponta para entrada diferente.
+    Resultado: opaque root não encontrado → wrapper JS coletado prematuramente → UAF.
+
+    Detectado via FinalizationRegistry: se um observer ainda referenciado em JS
+    for coletado, prematureGC = true.
+    Filho iframe usado para o mesmo motivo (a) acima.
+-->
+
+<div id="card1" class="card pending">
+  <span class="label">Finding 1</span>TOCTOU em <code>m_activeObservationTargets</code> —
+  <span id="st1">aguardando</span>
+</div>
+<div id="card2" class="card pending">
+  <span class="label">Finding 2</span>Iterator invalidation em <code>m_observations</code> —
+  <span id="st2">aguardando</span>
+</div>
+<div id="log"></div>
+<div id="iframes"></div>
+
+<script>
+"use strict";
+
+// ── CONFIG ──────────────────────────────────────────────────────────────────
+const BATCHES       = 4;    // rounds por finding no child
+const GC_INTERVAL   = 40;   // ms — pressão GC externa (parent)
+const GC_ALLOC_SIZE = 90000; // objetos por ciclo de pressão
+
+// ── GC PRESSURE (parent) ────────────────────────────────────────────────────
+// No PS4 não há GCController em builds de produção.
+// Alocamos e descartamos objetos massivamente para forçar coletas eden/full.
+// Feito no PARENT enquanto o child está em deliverObservations() → máxima sobreposição.
+let gcTimer = null;
+
+function parentGCPressure() {
+    if (window.GCController) { GCController.collect(); return; }
+    const trash = [];
+    for (let i = 0; i < GC_ALLOC_SIZE; i++) trash.push({ i, x: Math.random() });
+    // sai de escopo → elegível para coleta
+}
+
+function startGCLoop() { gcTimer = setInterval(parentGCPressure, GC_INTERVAL); }
+function stopGCLoop()  { clearInterval(gcTimer); gcTimer = null; }
+
+// ── UI ──────────────────────────────────────────────────────────────────────
+function log(msg) {
+    const d = document.createElement('div');
+    d.textContent = `[${new Date().toISOString().slice(11,23)}] ${msg}`;
+    document.getElementById('log').appendChild(d);
+}
+
+function setCard(finding, text, cls) {
+    document.getElementById(`st${finding}`).textContent = text;
+    document.getElementById(`card${finding}`).className = `card ${cls}`;
+}
+
+// ── ORCHESTRADOR ─────────────────────────────────────────────────────────────
+let currentIframe = null;
+const queue = [1, 2];
+
+function runNext() {
+    const f = queue.shift();
+    if (f === undefined) { stopGCLoop(); log('Todos os testes concluídos.'); return; }
+
+    setCard(f, 'executando…', 'running');
+    log(`Iniciando Finding ${f}`);
+
+    if (currentIframe) currentIframe.remove();
+
+    const iframe = document.createElement('iframe');
+    // Ajuste de tamanho: o iframe ser redimensionado pelo parent também pode
+    // acionar ResizeObservers no child — adiciona mais pressão no caminho vulnerável.
+    iframe.width  = 320;
+    iframe.height = 180;
+    iframe.src    = `ro-race-child.html?f=${f}&batches=${BATCHES}`;
+    document.getElementById('iframes').appendChild(iframe);
+    currentIframe = iframe;
+
+    // Redimensionar o iframe periodicamente enquanto o child roda
+    // → gatherObservations() executa mais vezes, m_activeObservationTargets
+    //   é populado/esvaziado com mais frequência → janela de corrida mais ampla.
+    let w = 320;
+    const resizeTimer = setInterval(() => {
+        w = w === 320 ? 310 : 320;
+        iframe.width = w;
+    }, 80);
+
+    // Guardamos o timer para parar quando o child sinalizar fim
+    iframe._resizeTimer = resizeTimer;
+}
+
+window.addEventListener('message', (e) => {
+    if (!e.data?.finding) return;
+
+    const { finding, rounds, callbacks, unobserves, prematureGC } = e.data;
+    clearInterval(currentIframe?._resizeTimer);
+
+    let detail = `${rounds} rounds, ${callbacks ?? 0} callbacks`;
+    if (unobserves !== undefined) detail += `, ${unobserves} unobserves`;
+    if (prematureGC) detail += ' ⚠ COLETA PREMATURA DETECTADA';
+
+    setCard(finding, detail, prematureGC ? 'detected' : 'clean');
+    log(`Finding ${finding} → ${prematureGC ? '⚠ RACE DETECTADO' : 'estável'} | ${detail}`);
+
+    runNext();
+});
+
+startGCLoop();
+runNext();
 </script>
+</body>
+</html>
