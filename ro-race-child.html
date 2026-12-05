@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body>
+<!--
+  Child iframe para ro-race-diagnostic.html
+
+  ?f=1  → Finding 1: TOCTOU em m_activeObservationTargets
+  ?f=2  → Finding 2: Iterator invalidation em m_observations
+
+  O parent aplica pressão GC EXTERNA via GCController/alocações enquanto este
+  child executa os passos vulneráveis. Isso simula o parallel-GC marcando
+  opaque roots do child ao mesmo tempo que o main thread modifica os vetores.
+-->
+<script>
+"use strict";
+
+const p       = new URLSearchParams(location.search);
+const FINDING = parseInt(p.get('f')       || '1');
+const BATCHES = parseInt(p.get('batches') || '3');
+
+let batch          = 0;
+let totalCallbacks = 0;
+let totalUnobserves= 0;
+let prematureGC    = false;
+
+// ── GC LOCAL (complementa a pressão externa do parent) ──────────────────────
+function localGC() {
+    if (window.GCController) { GCController.collect(); return; }
+    // Sem GCController: alocação massiva + closures para forçar eden/full GC
+    const t = [];
+    for (let i = 0; i < 100000; i++) t.push({ i, fn: () => i });
+}
+
+function raf() {
+    return new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// FINDING 1 — TOCTOU em m_activeObservationTargets
+//
+// Trecho vulnerável (ResizeObserver.cpp do PS4, linhas 192-194):
+//
+//   for (auto& target : m_activeObservationTargets) {       ← GC thread lê
+//       if (containsWebCoreOpaqueRoot(visitor, target.get()))
+//           return true;
+//   }
+//
+// Trecho que concorre (deliverObservations, linha 161):
+//
+//   auto activeObservationTargets =
+//       std::exchange(m_activeObservationTargets, { });      ← move o vetor
+//   ...
+//   jsCallback->handleEvent(...);                           ← callbacks rodam
+//   // fim do escopo → activeObservationTargets destruído → storage liberado
+//
+// Race window:
+//   GC thread inicia iteração ANTES do exchange ou DURANTE os callbacks
+//   e ainda lê o storage antigo DEPOIS que o escopo de deliverObservations
+//   o destruiu → use-after-free no storage do Vector<Ref<Element>>.
+//
+// Estratégia para maximizar a janela:
+//   N = 300 observações ativas → vetor grande → GC demora mais para iterar.
+//   50k objetos vivos → GC tem mais trabalho → continua rodando mais tempo.
+//   localGC() dentro de cada callback → tenta acionar coleta DURANTE a entrega.
+//   Parent redimensiona este iframe → gatherObservations executa mais vezes.
+// ═══════════════════════════════════════════════════════════════════════════════
+async function batchFinding1() {
+    const N = 300;
+    const targets   = [];
+    const observers = [];
+    let firedCount  = 0;
+
+    // Criar N elementos posicionados (layout real → observations válidas)
+    for (let i = 0; i < N; i++) {
+        const el = document.createElement('div');
+        el.style.cssText =
+            `width:40px;height:40px;position:absolute;` +
+            `top:${(i % 20) * 2}px;left:${Math.floor(i / 20) * 2}px;` +
+            `background:hsl(${i},60%,40%)`;
+        document.body.appendChild(el);
+        targets.push(el);
+    }
+
+    // Objetos vivos: GC tem mais marking work → fica mais tempo no loop vulnerável
+    const liveObjects = new Array(50000).fill(0).map((_, i) => ({ k: i, v: Math.random() }));
+
+    await raf(); // layout pass — garante que os elementos têm tamanho real
+
+    // Criar N observers, um por elemento
+    // Após resize: m_activeObservationTargets acumula N Ref<Element>
+    for (let i = 0; i < N; i++) {
+        const obs = new ResizeObserver(() => {
+            firedCount++;
+            // ← Estamos DENTRO de deliverObservations()
+            //   m_activeObservationTargets já foi trocado por std::exchange mas
+            //   o storage antigo existe na variável local. Ao sair deste callback
+            //   (e de todos os callbacks), deliverObservations retorna e o
+            //   storage antigo é destruído.
+            //   Se o GC thread do parent acordar agora e ler o storage antigo → UAF.
+            localGC(); // pressão adicional para tentar acionar GC paralelo
+        });
+        obs.observe(targets[i]);
+        observers.push(obs);
+    }
+
+    await raf();
+
+    // Disparar TODAS as N observações de uma vez:
+    // gatherObservations() popula m_activeObservationTargets com N entradas.
+    // deliverObservations() chama std::exchange + N callbacks.
+    targets.forEach((el, i) => { el.style.width = (45 + (i % 10)) + 'px'; });
+
+    await raf();
+    await raf(); // dois frames para garantir que a entrega foi concluída
+
+    totalCallbacks += firedCount;
+
+    // Limpar (libera referências → mais pressão GC)
+    targets.forEach(el => el.remove());
+    observers.forEach(obs => obs.disconnect());
+    // liveObjects sai de escopo aqui → elegíveis para GC → mais pressão
+    localGC();
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// FINDING 2 — Iterator invalidation em m_observations
+//
+// Trecho vulnerável (ResizeObserver.cpp do PS4, linhas 188-191):
+//
+//   for (auto& observation : m_observations) {              ← GC thread lê
+//       if (auto* target = observation->target(); target &&
+//           containsWebCoreOpaqueRoot(visitor, target))
+//           return true;
+//   }
+//
+// Trecho que concorre (removeObservation, via unobserve):
+//
+//   m_observations.removeFirstMatching([&target](auto& obs) {
+//       return obs->target() == &target;                    ← desloca vetor
+//   });
+//
+// Race window:
+//   GC thread itera m_observations com índice i.
+//   Main thread remove observations[j] onde j <= i → elementos deslocados.
+//   GC thread lê observations[i] que agora é uma entrada diferente,
+//   ou observations[size] que é memória inválida → observation skipada.
+//   Resultado: opaque root não encontrado → wrapper JS coletado prematuramente.
+//
+// Detecção:
+//   FinalizationRegistry: se um observer ainda referenciado no array `observers`
+//   for coletado pelo GC → prematureGC = true (wrapper perdeu o opaque root).
+//
+// Detecção secundária:
+//   Contamos callbacks. Se um observer parar de disparar sem ter sido desconectado,
+//   o GC coletou o wrapper prematuramente → UAF latente.
+// ═══════════════════════════════════════════════════════════════════════════════
+async function batchFinding2() {
+    const N = 200;
+    const targets   = [];
+    const observers = [];
+    let firedCount  = 0;
+
+    // FinalizationRegistry: detecta coleta prematura de wrappers
+    // Se obs.observe(el) mantém o opaque root vivo mas o GC skipou a entrada
+    // em m_observations → wrapper é coletado → registry dispara → prematureGC = true
+    const registry = typeof FinalizationRegistry !== 'undefined'
+        ? new FinalizationRegistry((id) => {
+            prematureGC = true;
+            console.error(`[F2] PREMATURE GC: observer ${id} coletado enquanto ainda referenciado em 'observers[]'`);
+          })
+        : null;
+
+    for (let i = 0; i < N; i++) {
+        const el = document.createElement('div');
+        el.style.cssText = 'width:50px;height:50px;position:absolute;' +
+            `top:${(i % 25) * 2}px;left:${Math.floor(i / 25) * 2}px`;
+        document.body.appendChild(el);
+        targets.push(el);
+    }
+
+    await raf();
+
+    for (let i = 0; i < N; i++) {
+        const target = targets[i]; // captura local para o closure
+
+        const obs = new ResizeObserver((entries, self) => {
+            firedCount++;
+
+            // ← Ponto crítico: modificamos m_observations na main thread
+            //   enquanto o GC pode estar lendo o vetor.
+            //
+            //   self.unobserve(target)
+            //     → removeObservation(target)
+            //     → m_observations.removeFirstMatching(...)
+            //     → desloca elementos no vetor ← iterador GC pode invalidar
+            //
+            //   localGC() tenta sobrepor GC com estado inconsistente do vetor.
+            //
+            //   self.observe(target)
+            //     → m_observations.append(...) ← pode causar realloc do vetor
+            //     → se GC thread ainda itera o buffer antigo → UAF
+
+            self.unobserve(target);
+            localGC(); // tentar acionar GC paralelo com vetor em estado parcial
+            self.observe(target);
+
+            totalUnobserves++;
+        });
+
+        if (registry) registry.register(obs, `obs-${i}`);
+
+        obs.observe(target);
+        observers.push(obs);
+    }
+
+    // Objetos vivos para GC ter mais marking work (maior chance de sobreposição)
+    const liveObjects = new Array(30000).fill(0).map((_, i) => ({ k: i }));
+
+    await raf();
+
+    // Disparar TODAS as observações simultaneamente
+    targets.forEach((el, i) => { el.style.width = (55 + (i % 8)) + 'px'; });
+
+    await raf();
+    await raf();
+
+    totalCallbacks += firedCount;
+
+    // Manter `observers` vivo até aqui para que a FinalizationRegistry detecte
+    // se algum foi coletado enquanto ainda estava referenciado.
+    targets.forEach(el => el.remove());
+    observers.forEach(obs => obs.disconnect());
+    observers.length = 0; // liberar referências
+    localGC(); // coleta final — dispara registry se algum foi prematuramente marcado
+}
+
+// ── ORCHESTRADOR ──────────────────────────────────────────────────────────────
+async function runBatch() {
+    if (FINDING === 1) await batchFinding1();
+    else               await batchFinding2();
+
+    batch++;
+    if (batch < BATCHES) {
+        // Pausa entre batches: deixa GC externo do parent correr
+        await new Promise(r => setTimeout(r, 150));
+        await runBatch();
+        return;
+    }
+
+    // Esperar um ciclo GC final para FinalizationRegistry disparar (Finding 2)
+    await raf();
+    localGC();
+    await raf();
+    await new Promise(r => setTimeout(r, 200));
+
+    top.postMessage({
+        finding:     FINDING,
+        rounds:      batch,
+        callbacks:   totalCallbacks,
+        unobserves:  FINDING === 2 ? totalUnobserves : undefined,
+        prematureGC: prematureGC
+    }, '*');
+}
+
+window.addEventListener('load', () => setTimeout(runBatch, 100));
+</script>
+</body>
+</html>
