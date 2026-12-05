@@ -1,79 +1,492 @@
 <!DOCTYPE html>
 <html>
 <head>
-<script src="resources/js-test-pre.js"></script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PS4 WebKit — FontFace Worker Serialization Diagnostic</title>
+<style>
+    body {
+        margin: 16px;
+        background: #111;
+        color: #eee;
+        font: 15px/1.45 Arial, sans-serif;
+    }
+    h1 { font-size: 20px; margin: 0 0 8px; }
+    p { color: #ccc; }
+    button {
+        padding: 10px 14px;
+        margin: 8px 0;
+        font-size: 15px;
+    }
+    #status {
+        padding: 10px;
+        border: 1px solid #666;
+        margin: 12px 0;
+        white-space: pre-wrap;
+    }
+    #log {
+        background: #000;
+        border: 1px solid #444;
+        padding: 10px;
+        min-height: 180px;
+        max-height: 65vh;
+        overflow: auto;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        font: 12px/1.4 monospace;
+    }
+    .warning { color: #ffcc66; }
+</style>
 </head>
 <body>
+<h1>PS4 WebKit — FontFace Worker Serialization Diagnostic</h1>
+<p>
+Checks the APIs and execution paths used by WebKit commit
+9619a6b973814eac7c3a2ec638150b98c62262f5. The compatibility checks run first.
+The concurrent test is manual because the original workload may hang or crash
+a browser with the unfixed race.
+</p>
+<p class="warning">
+Diagnostic only: a PASS means the JavaScript path completed without a visible
+failure. It does not prove the absence or presence of a native UAF. A crash,
+freeze, or out-of-memory screen is not a reliable memory-safety diagnosis by itself.
+</p>
+
+<div id="status">Preflight running…</div>
+<button id="run" disabled>Run original-style concurrent workload</button>
+<button id="clear">Clear log</button>
+<div id="log"></div>
+
 <script>
-description("A worker serializing FontFace descriptors must not race the main thread on the process-global CSS serialization memoization map (CSSPrimitiveValue). Under ASan/TSan, the unfixed code reports a heap-use-after-free or double-free in HashTable::rehash; this test should run clean.");
+(function () {
+    "use strict";
 
-jsTestIsAsync = true;
+    var logNode = document.getElementById("log");
+    var statusNode = document.getElementById("status");
+    var runButton = document.getElementById("run");
+    var clearButton = document.getElementById("clear");
 
-// Each worker hammers customCSSText() off the main thread for ~800ms. It mixes two paths:
-//   - fractional percentages, which allocate a fresh heap CSSPrimitiveValue per value and, when
-//     overwritten, destroy it (map.add followed by map.remove) to churn the shared HashTable and
-//     provoke rehash() of the backing buffer.
-//   - integer percentages 0..255, which resolve to the shared StaticCSSValuePool objects that are
-//     also serialized on the main thread (the bit-field hazard).
-var workerSource = `
-    function pump() {
-        var deadline = performance.now() + 800;
-        while (performance.now() < deadline) {
-            var faces = [];
-            for (var i = 0; i < 256; ++i) {
-                var fractional = (i + 0.123456).toFixed(6) + "%";
-                var face = new FontFace("worker-" + i, "url(x)", { sizeAdjust: fractional });
-                face.sizeAdjust; // map.add(heap value)
-                faces.push(face);
-            }
-            for (var j = 0; j < faces.length; ++j) {
-                faces[j].sizeAdjust = (j + 0.654321).toFixed(6) + "%"; // destroys previous => map.remove
-                faces[j].sizeAdjust; // map.add(new heap value)
-            }
-            for (var k = 0; k < 256; ++k) {
-                // Shared static-pool objects, also touched on the main thread.
-                var shared = new FontFace("shared-" + k, "url(x)", { sizeAdjust: k + "%" });
-                shared.sizeAdjust;
-                shared.style;
-                shared.weight;
-                shared.width;
+    var workerCount = 4;
+    var durationMs = 800;
+    var valuesPerBatch = 256;
+    var preflight = {
+        windowFontFace: false,
+        workerConstructor: false,
+        blob: false,
+        objectURL: false,
+        worker: false,
+        performanceNow: false,
+        cssStyle: false,
+        cssGetPropertyValue: false,
+        mainThreadFontFace: false,
+        workerFontFace: false,
+        workerSizeAdjust: false,
+        workerStyle: false,
+        workerWeight: false,
+        workerWidth: false
+    };
+
+    var activeWorkers = [];
+    var workerBlobURL = null;
+    var workloadStarted = false;
+
+    function line(message) {
+        var stamp = "";
+        try {
+            stamp = "[" + (new Date()).toLocaleTimeString() + "] ";
+        } catch (e) {}
+        logNode.appendChild(document.createTextNode(stamp + message + "\n"));
+        logNode.scrollTop = logNode.scrollHeight;
+    }
+
+    function result(name, passed, detail) {
+        line((passed ? "PASS " : "FAIL ") + name +
+            (detail ? " — " + detail : ""));
+    }
+
+    function setStatus(message) {
+        statusNode.textContent = message;
+    }
+
+    function safeType(value) {
+        try {
+            return typeof value;
+        } catch (e) {
+            return "throws: " + e;
+        }
+    }
+
+    function runWindowChecks() {
+        line("=== WINDOW / MAIN-THREAD PREFLIGHT ===");
+
+        preflight.windowFontFace = (typeof window.FontFace === "function");
+        result("window.FontFace constructor", preflight.windowFontFace,
+            "typeof FontFace = " + safeType(window.FontFace));
+
+        preflight.blob = (typeof window.Blob === "function");
+        result("Blob constructor", preflight.blob,
+            "typeof Blob = " + safeType(window.Blob));
+
+        preflight.objectURL = !!(window.URL &&
+            typeof window.URL.createObjectURL === "function" &&
+            typeof window.URL.revokeObjectURL === "function");
+        result("URL.createObjectURL / revokeObjectURL", preflight.objectURL);
+
+        preflight.workerConstructor = (typeof window.Worker === "function");
+        result("Worker constructor", preflight.workerConstructor,
+            "typeof Worker = " + safeType(window.Worker));
+
+        preflight.performanceNow = !!(window.performance &&
+            typeof window.performance.now === "function");
+        result("performance.now()", preflight.performanceNow);
+
+        var element = document.documentElement;
+        preflight.cssStyle = !!(element && element.style);
+        result("document.documentElement.style", preflight.cssStyle);
+
+        preflight.cssGetPropertyValue = !!(element && element.style &&
+            typeof element.style.getPropertyValue === "function");
+        result("CSSStyleDeclaration.getPropertyValue()", preflight.cssGetPropertyValue);
+
+        if (preflight.windowFontFace) {
+            try {
+                var mainFace = new FontFace("diagnostic-main", "url(x)", {
+                    sizeAdjust: "12.123456%"
+                });
+                preflight.mainThreadFontFace = !!mainFace;
+                result("Main-thread new FontFace(..., { sizeAdjust })",
+                    preflight.mainThreadFontFace);
+
+                try {
+                    result("Main-thread FontFace.sizeAdjust getter",
+                        "sizeAdjust" in mainFace,
+                        "value = " + String(mainFace.sizeAdjust));
+                } catch (e1) {
+                    result("Main-thread FontFace.sizeAdjust getter", false, String(e1));
+                }
+
+                ["style", "weight", "width"].forEach(function (key) {
+                    try {
+                        line("INFO Main-thread descriptor " + key +
+                            " = " + String(mainFace[key]));
+                    } catch (e2) {
+                        line("FAIL Main-thread descriptor " + key +
+                            " getter threw: " + String(e2));
+                    }
+                });
+            } catch (e) {
+                result("Main-thread FontFace construction", false, String(e));
             }
         }
-        postMessage("done");
+
+        if (preflight.cssStyle && preflight.cssGetPropertyValue) {
+            try {
+                element.style.width = "0.777700%";
+                var widthValue = element.style.getPropertyValue("width");
+                result("Fractional CSS width assignment/read",
+                    !!widthValue, "width = " + widthValue);
+
+                element.style.height = "100%";
+                var heightValue = element.style.getPropertyValue("height");
+                result("Integer CSS height assignment/read",
+                    !!heightValue, "height = " + heightValue);
+            } catch (e) {
+                result("CSS inline-style serialization", false, String(e));
+            }
+        }
     }
-    pump();
-`;
 
-var NUM_WORKERS = 4;
-var workersDone = 0;
-var blobURL = URL.createObjectURL(new Blob([workerSource], { type: "text/javascript" }));
-
-function onWorkerDone() {
-    if (++workersDone < NUM_WORKERS)
-        return;
-    testPassed("Did not crash during concurrent serialization.");
-    finishJSTest();
-}
-
-for (var w = 0; w < NUM_WORKERS; ++w) {
-    var worker = new Worker(blobURL);
-    worker.onmessage = onWorkerDone;
-}
-
-// Concurrently churn the shared map on the main thread: fractional percentages create and destroy
-// heap CSSPrimitiveValues, and integer percentages hit the same shared static-pool objects.
-var element = document.documentElement;
-var deadline = performance.now() + 800;
-while (performance.now() < deadline) {
-    for (var i = 0; i < 256; ++i) {
-        element.style.width = (i + 0.7777).toFixed(6) + "%"; // create heap value
-        element.style.getPropertyValue("width");             // map.add; next overwrite => map.remove
+    function makeWorkerSource() {
+        return [
+            '"use strict";',
+            'function send(type, data) {',
+            '  try { postMessage({ type: type, data: data }); } catch (e) {}',
+            '}',
+            'function typeOf(value) {',
+            '  try { return typeof value; } catch (e) { return "throws"; }',
+            '}',
+            'var checks = {',
+            '  fontFace: typeof FontFace === "function",',
+            '  performanceNow: !!(self.performance && typeof performance.now === "function"),',
+            '  blob: typeof Blob === "function",',
+            '  objectURL: !!(self.URL && typeof URL.createObjectURL === "function")',
+            '};',
+            'try {',
+            '  if (checks.fontFace) {',
+            '    var probe = new FontFace("worker-probe", "url(x)", { sizeAdjust: "12.123456%" });',
+            '    checks.construct = !!probe;',
+            '    try { checks.sizeAdjust = ("sizeAdjust" in probe); checks.sizeAdjustValue = String(probe.sizeAdjust); }',
+            '    catch (e) { checks.sizeAdjustError = String(e); }',
+            '    ["style", "weight", "width"].forEach(function (key) {',
+            '      try { checks[key] = true; checks[key + "Value"] = String(probe[key]); }',
+            '      catch (e) { checks[key] = false; checks[key + "Error"] = String(e); }',
+            '    });',
+            '  }',
+            '  send("preflight", checks);',
+            '} catch (e) { send("preflight-error", String(e)); }',
+            'self.onmessage = function (event) {',
+            '  if (!event.data || event.data.command !== "run") return;',
+            '  try {',
+            '    if (!checks.fontFace || !checks.performanceNow) {',
+            '      send("skip", "FontFace or performance.now unavailable in Worker");',
+            '      return;',
+            '    }',
+            '    var deadline = performance.now() + event.data.duration;',
+            '    var batches = 0;',
+            '    var faceCount = 0;',
+            '    while (performance.now() < deadline) {',
+            '      var faces = [];',
+            '      for (var i = 0; i < event.data.batchSize; ++i) {',
+            '        var fractional = (i + 0.123456).toFixed(6) + "%";',
+            '        var face = new FontFace("worker-" + i, "url(x)", { sizeAdjust: fractional });',
+            '        var read = face.sizeAdjust;',
+            '        faces.push(face);',
+            '        ++faceCount;',
+            '      }',
+            '      for (var j = 0; j < faces.length; ++j) {',
+            '        faces[j].sizeAdjust = (j + 0.654321).toFixed(6) + "%";',
+            '        var reread = faces[j].sizeAdjust;',
+            '      }',
+            '      for (var k = 0; k < event.data.batchSize; ++k) {',
+            '        var shared = new FontFace("shared-" + k, "url(x)", { sizeAdjust: k + "%" });',
+            '        var a = shared.sizeAdjust;',
+            '        var b = shared.style;',
+            '        var c = shared.weight;',
+            '        var d = shared.width;',
+            '      }',
+            '      ++batches;',
+            '    }',
+            '    send("done", { batches: batches, faceCount: faceCount });',
+            '  } catch (e) { send("worker-error", String(e)); }',
+            '};'
+        ].join("\n");
     }
-    element.style.height = "100%";
-    for (var i = 0; i < 64; ++i)
-        element.style.getPropertyValue("height");            // shared static-pool object
-}
-</script>
-<script src="resources/js-test-post.js"></script>
-</body>
-</html>
+
+    function runWorkerPreflight() {
+        if (!preflight.workerConstructor || !preflight.blob ||
+            !preflight.objectURL) {
+            line("SKIP Worker preflight: Worker/Blob/ObjectURL prerequisites missing.");
+            finishPreflight();
+            return;
+        }
+
+        try {
+            var source = makeWorkerSource();
+            var blob = new Blob([source], { type: "text/javascript" });
+            workerBlobURL = URL.createObjectURL(blob);
+            preflight.worker = true;
+            result("Create Worker source Blob URL", true);
+
+            var worker = new Worker(workerBlobURL);
+            var finished = false;
+
+            worker.onmessage = function (event) {
+                var data = event.data || {};
+                if (data.type === "preflight") {
+                    var checks = data.data || {};
+                    preflight.workerFontFace = !!checks.fontFace;
+                    preflight.workerSizeAdjust = !!checks.sizeAdjust;
+                    preflight.workerStyle = !!checks.style;
+                    preflight.workerWeight = !!checks.weight;
+                    preflight.workerWidth = !!checks.width;
+
+                    result("Worker global FontFace", preflight.workerFontFace);
+                    result("Worker FontFace constructor",
+                        !!checks.construct);
+                    result("Worker FontFace.sizeAdjust getter",
+                        preflight.workerSizeAdjust,
+                        checks.sizeAdjustValue || checks.sizeAdjustError || "");
+                    result("Worker FontFace.style getter",
+                        preflight.workerStyle, checks.styleValue || checks.styleError || "");
+                    result("Worker FontFace.weight getter",
+                        preflight.workerWeight, checks.weightValue || checks.weightError || "");
+                    result("Worker FontFace.width getter",
+                        preflight.workerWidth, checks.widthValue || checks.widthError || "");
+
+                    try { worker.terminate(); } catch (e) {}
+                    finished = true;
+                    finishPreflight();
+                } else if (data.type === "preflight-error") {
+                    result("Worker FontFace preflight", false, String(data.data));
+                    try { worker.terminate(); } catch (e) {}
+                    finished = true;
+                    finishPreflight();
+                }
+            };
+
+            worker.onerror = function (event) {
+                result("Worker startup/runtime", false,
+                    event.message || "Worker error");
+                try { worker.terminate(); } catch (e) {}
+                if (!finished) {
+                    finished = true;
+                    finishPreflight();
+                }
+            };
+
+            // A Worker that starts but never answers is reported by this
+            // bounded check without relying on testRunner/eventSender.
+            setTimeout(function () {
+                if (!finished) {
+                    result("Worker preflight response", false,
+                        "No response received within 5 seconds");
+                    try { worker.terminate(); } catch (e) {}
+                    finished = true;
+                    finishPreflight();
+                }
+            }, 5000);
+        } catch (e) {
+            result("Worker creation from Blob URL", false, String(e));
+            finishPreflight();
+        }
+    }
+
+    function finishPreflight() {
+        var required = preflight.workerFontFace &&
+            preflight.workerSizeAdjust &&
+            preflight.workerStyle &&
+            preflight.workerWeight &&
+            preflight.workerWidth &&
+            preflight.cssGetPropertyValue &&
+            preflight.performanceNow;
+
+        setStatus(
+            "Preflight finished.\n" +
+            "Worker FontFace descriptor path: " + (required ? "AVAILABLE" : "INCOMPLETE") +
+            "\nThe original-style concurrent workload is " +
+            (required ? "enabled." : "still available for partial-path testing, but one or more key prerequisites are missing.")
+        );
+        runButton.disabled = false;
+        line("=== PREFLIGHT COMPLETE ===");
+        line("A missing capability is not evidence that the native code is absent.");
+    }
+
+    function runMainThreadChurn() {
+        var element = document.documentElement;
+        if (!element || !element.style ||
+            typeof element.style.getPropertyValue !== "function" ||
+            !window.performance || typeof performance.now !== "function") {
+            line("MAIN THREAD CSS churn skipped: required CSSOM/performance API missing.");
+            return;
+        }
+
+        line("Main thread: starting CSS width/height serialization churn.");
+        var deadline = performance.now() + durationMs;
+        var iterations = 0;
+
+        while (performance.now() < deadline) {
+            for (var i = 0; i < valuesPerBatch; ++i) {
+                element.style.width = (i + 0.7777).toFixed(6) + "%";
+                element.style.getPropertyValue("width");
+                ++iterations;
+            }
+            element.style.height = "100%";
+            for (var j = 0; j < 64; ++j)
+                element.style.getPropertyValue("height");
+        }
+
+        line("Main thread CSS churn finished; width assignments/readbacks: " +
+            iterations);
+    }
+
+    function startConcurrentWorkload() {
+        if (workloadStarted)
+            return;
+
+        workloadStarted = true;
+        runButton.disabled = true;
+        line("=== CONCURRENT WORKLOAD START ===");
+        line("Configuration: " + workerCount + " Workers, " + durationMs +
+            " ms target per Worker, batch size " + valuesPerBatch + ".");
+        line("This follows the upstream test's two paths: fractional values " +
+            "(heap CSSPrimitiveValue churn) and integer values " +
+            "(shared static-pool descriptor reads).");
+
+        if (!preflight.workerFontFace || !preflight.workerSizeAdjust) {
+            line("WARNING: Worker FontFace/sizeAdjust was not fully confirmed. " +
+                "Workers will still be started to report their actual behavior.");
+        }
+
+        var done = 0;
+        var errors = 0;
+        var workerSource = makeWorkerSource();
+
+        try {
+            if (!workerBlobURL) {
+                workerBlobURL = URL.createObjectURL(
+                    new Blob([workerSource], { type: "text/javascript" }));
+            }
+
+            for (var w = 0; w < workerCount; ++w) {
+                (function (index) {
+                    var worker;
+                    try {
+                        worker = new Worker(workerBlobURL);
+                        activeWorkers.push(worker);
+                        worker.onmessage = function (event) {
+                            var data = event.data || {};
+                            if (data.type === "preflight") {
+                                worker.postMessage({
+                                    command: "run",
+                                    duration: durationMs,
+                                    batchSize: valuesPerBatch
+                                });
+                            } else if (data.type === "done") {
+                                ++done;
+                                line("Worker " + index + " DONE: batches=" +
+                                    data.data.batches + ", FontFace objects=" +
+                                    data.data.faceCount);
+                                finishIfComplete();
+                            } else if (data.type === "skip") {
+                                ++done;
+                                line("Worker " + index + " SKIP: " + data.data);
+                                finishIfComplete();
+                            } else if (data.type === "worker-error") {
+                                ++errors;
+                                ++done;
+                                line("Worker " + index + " ERROR: " + data.data);
+                                finishIfComplete();
+                            }
+                        };
+                        worker.onerror = function (event) {
+                            ++errors;
+                            ++done;
+                            line("Worker " + index + " onerror: " +
+                                (event.message || "unknown error"));
+                            finishIfComplete();
+                        };
+                    } catch (e) {
+                        ++errors;
+                        ++done;
+                        line("Worker " + index + " creation failed: " + String(e));
+                        finishIfComplete();
+                    }
+                })(w);
+            }
+
+            // Deliberately run on the main thread while Workers are active,
+            // as in the upstream test.
+            runMainThreadChurn();
+
+            function finishIfComplete() {
+                if (done < workerCount)
+                    return;
+
+                line("=== CONCURRENT WORKLOAD FINISHED ===");
+                line("Workers completed/skipped/errored: " + done +
+                    " / " + workerCount + "; errors: " + errors);
+                line("No visible crash during this run is not proof that the race is fixed.");
+                for (var i = 0; i < activeWorkers.length; ++i) {
+                    try { activeWorkers[i].terminate(); } catch (e) {}
+                }
+                activeWorkers = [];
+                try {
+                    if (workerBlobURL)
+                        URL.revokeObjectURL(workerBlobURL);
+                } catch (e) {}
+                workerBlobURL = null;
+                runButton.disabled = false;
+                workloadStarted = false;
+            }
+
+            // Safety timeout in case a Worker nev
