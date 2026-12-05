@@ -1,101 +1,142 @@
 <!DOCTYPE html>
 <html>
+<head>
+<meta charset="utf-8">
+<title>WebKit 322242</title>
+</head>
 <body>
-
-<!-- Scenario A: the host has no light DOM children at all, so hasChildNodes() is false. Script
-     holds a node *inside* the shadow tree, so observabilityOfRemovedNode() does report
-     MaybeObservableByRefPtr for it and only the hasChildNodes() gate can block the keep-alive. -->
-<div id="containerA"><div><template shadowrootmode="open"><x-inner-a></x-inner-a></template></div><img src="does-not-exist-a.png"></div>
-
-<!-- Scenario B: the host has a light DOM child, so hasChildNodes() is true and the gate would pass.
-     Script holds only the ShadowRoot itself, and nothing else in the removed subtree is referenced
-     from JS, so the only node that could report MaybeObservableByRefPtr is the ShadowRoot. -->
-<div id="containerB"><div><template shadowrootmode="open"><x-inner-b></x-inner-b></template><span></span></div><img src="does-not-exist-b.png"></div>
-
-<!-- Control C: no shadow root anywhere. Script holds a light DOM child of the removed host. -->
-<div id="containerC"><div><span></span></div><img src="does-not-exist-c.png"></div>
-
-<pre id="log"></pre>
-<script src="resources/js-test.js"></script>
-<script src="resources/gc.js"></script>
 <script>
-jsTestIsAsync = true;
+(function () {
+'use strict';
 
-description('This tests removing a shadow host element while there is a strong reference to a node within its shadow tree');
-
-// Capture references without ever naming any of the three hosts in JS. Reading ShadowRoot.host (or
-// reaching a host any other way) before the removal creates a JS wrapper for it, which both fails
-// willCreatePossiblyOrphanedTreeByRemoval()'s !root.wrapper() gate and keeps the host alive by
-// itself. Either one masks the bug, so nothing below touches a host until after the removal.
-let innerElementA = null;
-let shadowRootA = null;
-let shadowRootB = null;
-const lightChildC = document.querySelector('#containerC span');
-
-customElements.define('x-inner-a', class extends HTMLElement {
-    connectedCallback() {
-        innerElementA = this;
-        shadowRootA = this.getRootNode();
+function gc() {
+    function gcRec(n) {
+        if (n < 1)
+            return {};
+        var temp = {i: "ab" + i + (i / 100000)};
+        temp += "foo";
+        gcRec(n - 1);
     }
-});
-
-customElements.define('x-inner-b', class extends HTMLElement {
-    connectedCallback() {
-        shadowRootB = this.getRootNode();
-    }
-});
-
-const results = [];
-
-function check(name, actual, expected)
-{
-    results.push(`${actual === expected ? 'PASS' : 'FAIL'}: ${name} (expected ${expected}, got ${actual})`);
+    for (var i = 0; i < 10000; i++)
+        gcRec(10);
 }
 
-function describe(node)
-{
-    if (node === null)
-        return 'null';
-    if (node === shadowRootA || node === shadowRootB)
-        return 'the shadow root';
-    if (node instanceof ShadowRoot)
-        return 'some other shadow root';
-    if (node instanceof Element)
-        return `<${node.localName}>`;
-    return String(node);
-}
+window.parentDonor = document.createElement('input');
+window.parentDonor.type = 'radio';
+window.parentDonor.name = 'g';
 
-shouldNotBe('innerElementA', 'null');
-shouldBeTrue('shadowRootA instanceof ShadowRoot');
-shouldBeTrue('shadowRootB instanceof ShadowRoot');
-shouldBeTrue('lightChildC instanceof Element');
+window.childReady = function () {
+    var escaped = window.parentDonor;
+    if (!escaped) return;
 
-// Drop scenario B's reference into the shadow tree so that the ShadowRoot is the only node in the
-// removed subtree that anything outside of it references.
-shadowRootB.replaceChildren();
+    document.adoptNode(escaped);
 
-document.getElementById('containerA').textContent = '';
-document.getElementById('containerB').textContent = '';
-document.getElementById('containerC').textContent = '';
+    var walker = document.createTreeWalker(escaped);
+    if (!walker) return;
 
-gc();
+    window.parentDonor = null;
 
-setTimeout(() => {
+    var fr = document.querySelector('iframe');
+    if (fr) fr.remove();
+
     gc();
 
-    shouldNotBe('shadowRootA.host', 'null');
-    shouldNotBe('innerElementA.getRootNode({composed: true})', 'shadowRootA');
-    shouldBe('innerElementA.getRootNode({composed: true})', 'shadowRootA.host');
+    setTimeout(function () {
+        var rootNode = walker.currentNode.getRootNode({ composed: true });
+        var nodeType = rootNode.nodeType;
+    }, 0);
+};
 
-    shouldNotBe('shadowRootB.host', 'null');
-    shouldNotBe('shadowRootB.getRootNode({composed: true})', 'shadowRootB');
-    shouldBe('shadowRootB.getRootNode({composed: true})', 'shadowRootB.host');
+var src = [
+'<?xml version="1.0"?>',
+'<html xmlns="http://www.w3.org/1999/xhtml">',
+'<head><meta charset="utf-8"/></head>',
+'<body>',
+'<div id="victim"></div>',
+'<div id="cleanup"></div>',
+'<script><![CDATA[',
+'(function () {',
+'    function L(m) {}',
+'',
+'    L("--- iframe XHTML carregado ---");',
+'    L("location.href: " + location.href.substring(0,40));',
+'    L("document.contentType: " + document.contentType);',
+'    L("isXML: " + (document.contentType === "application/xhtml+xml"));',
+'',
+'    var pd;',
+'    try {',
+'        pd = parent.parentDonor;',
+'        L("parent.parentDonor: " + (pd ? pd.tagName : "null"));',
+'    } catch (e) {',
+'        L("BLOQUEIO cross-frame: " + e);',
+'        return;',
+'    }',
+'',
+'    if (typeof customElements === "undefined") {',
+'        L("BLOQUEIO: customElements indefinido no iframe XHTML");',
+'        return;',
+'    }',
+'    L("customElements: OK");',
+'    L("customElements.define: " + (typeof customElements.define));',
+'',
+'    var constructorFired = false;',
+'    var afterSuccess = false;',
+'',
+'    class XFragmentEscape extends HTMLElement {',
+'        constructor() {',
+'            super();',
+'            constructorFired = true;',
+'            L("  XFragmentEscape constructor disparou");',
+'            L("  isConnected: " + this.isConnected);',
+'            L("  parentNode:  " + (this.parentNode ? this.parentNode.nodeName : "null"));',
+'            try {',
+'                this.after(parent.parentDonor);',
+'                afterSuccess = true;',
+'                L("  this.after(parentDonor): OK");',
+'                L("  parentDonor.parentNode apos after(): " +',
+'                    (parent.parentDonor && parent.parentDonor.parentNode',
+'                        ? parent.parentDonor.parentNode.nodeName : "null"));',
+'            } catch (e) {',
+'                L("  this.after(parentDonor) FALHOU: " + e);',
+'            }',
+'        }',
+'    }',
+'    customElements.define("x-fragment-escape", XFragmentEscape);',
+'    L("x-fragment-escape definido");',
+'',
+'    try {',
+'        L("outerHTML setter: iniciando...");',
+'        document.getElementById("victim").outerHTML =',
+'            "<x-fragment-escape></x-fragment-escape><";',
+'        L("outerHTML: sem excecao (inesperado para XML parser)");',
+'    } catch (e) {',
+'        L("outerHTML lancou: " + e.name + " — " + e.message);',
+'    }',
+'',
+'    L("constructorFired = " + constructorFired);',
+'    L("afterSuccess     = " + afterSuccess);',
+'',
+'    if (!constructorFired || !afterSuccess) return;',
+'',
+'    L("cleanup.innerHTML (reutiliza fragment)...");',
+'    document.getElementById("cleanup").innerHTML =',
+'        \'<span xmlns="http://www.w3.org/1999/xhtml">cleanup<\\/span>\';',
+'    L("cleanup.innerHTML: OK");',
+'',
+'    L("-> chamando parent.childReady()");',
+'    parent.childReady();',
+'})();',
+']]><' + '/script>',
+'</body>',
+'</html>'
+].join('\n');
 
-    shouldBeTrue('lightChildC.parentNode instanceof Element');
-    shouldBe('lightChildC.getRootNode({composed: true})', 'lightChildC.parentNode');
+var blobURL = URL.createObjectURL(new Blob([src], { type: 'application/xhtml+xml' }));
 
-    finishJSTest();
-}, 0);
+var frame = document.createElement('iframe');
+frame.src = blobURL;
+document.body.appendChild(frame);
+})();
 </script>
 </body>
 </html>
