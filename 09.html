@@ -1,79 +1,76 @@
 <!DOCTYPE html>
 <html>
-<head>
-<script src="resources/js-test-pre.js"></script>
-</head>
 <body>
+<video id="v" controls muted width="640" height="480"></video>
+<pre id="log" style="font-size:12px"></pre>
 <script>
-description("A worker serializing FontFace descriptors must not race the main thread on the process-global CSS serialization memoization map (CSSPrimitiveValue). Under ASan/TSan, the unfixed code reports a heap-use-after-free or double-free in HashTable::rehash; this test should run clean.");
+function log(m) {
+    document.getElementById('log').textContent += m + '\n';
+}
 
-jsTestIsAsync = true;
+const v = document.getElementById('v');
 
-// Each worker hammers customCSSText() off the main thread for ~800ms. It mixes two paths:
-//   - fractional percentages, which allocate a fresh heap CSSPrimitiveValue per value and, when
-//     overwritten, destroy it (map.add followed by map.remove) to churn the shared HashTable and
-//     provoke rehash() of the backing buffer.
-//   - integer percentages 0..255, which resolve to the shared StaticCSSValuePool objects that are
-//     also serialized on the main thread (the bit-field hazard).
-var workerSource = `
-    function pump() {
-        var deadline = performance.now() + 800;
-        while (performance.now() < deadline) {
-            var faces = [];
-            for (var i = 0; i < 128; ++i) {
-                var fractional = (i + 0.123456).toFixed(6) + "%";
-                var face = new FontFace("worker-" + i, "url(x)", { sizeAdjust: fractional });
-                face.sizeAdjust; // map.add(heap value)
-                faces.push(face);
-            }
-            for (var j = 0; j < faces.length; ++j) {
-                faces[j].sizeAdjust = (j + 0.654321).toFixed(6) + "%"; // destroys previous => map.remove
-                faces[j].sizeAdjust; // map.add(new heap value)
-            }
-            for (var k = 0; k < 128; ++k) {
-                // Shared static-pool objects, also touched on the main thread.
-                var shared = new FontFace("shared-" + k, "url(x)", { sizeAdjust: k + "%" });
-                shared.sizeAdjust;
-                shared.style;
-                shared.weight;
-                shared.width;
-            }
+// 1. Checar se VTTCue existe
+log('VTTCue disponivel: ' + (typeof VTTCue !== 'undefined'));
+log('TextTrackCue disponivel: ' + (typeof TextTrackCue !== 'undefined'));
+
+function setupTracks() {
+    log('--- setupTracks ---');
+
+    // 2. Track genérica (cria RenderBlock, não RenderVTTCue)
+    const generic = v.addTextTrack('subtitles', 'Generic', 'pt');
+    const frag = document.createDocumentFragment();
+    const bg = document.createElement('span');
+    bg.setAttribute('cuebackground', '');
+    const cueEl = document.createElement('span');
+    cueEl.setAttribute('cue', '');
+    cueEl.textContent = 'GENERICO';
+    bg.appendChild(cueEl);
+    frag.appendChild(bg);
+    generic.addCue(new TextTrackCue(0, 30, frag));
+    generic.mode = 'showing';
+    log('generic: mode=' + generic.mode + ' cues=' + generic.cues.length);
+
+    // 3. Track VTT programática
+    const vttTrack = v.addTextTrack('subtitles', 'VTT', 'pt');
+
+    if (typeof VTTCue !== 'undefined') {
+        // Dois cues VTT SEM line/position → ambos vão para posição padrão → colidem
+        vttTrack.addCue(new VTTCue(0, 30, 'VTT CUE A'));
+        vttTrack.addCue(new VTTCue(0, 30, 'VTT CUE B'));
+        log('VTTCue: 2 cues adicionados');
+    } else {
+        log('VTTCue AUSENTE — usando TextTrackCue');
+        vttTrack.addCue(new TextTrackCue(0, 30, frag.cloneNode(true)));
+        vttTrack.addCue(new TextTrackCue(0, 30, frag.cloneNode(true)));
+    }
+
+    vttTrack.mode = 'showing';
+    log('vttTrack: mode=' + vttTrack.mode + ' cues=' + vttTrack.cues.length);
+
+    // 4. Log de estado após 1s, 2s, 3s
+    let checks = 0;
+    const timer = setInterval(() => {
+        checks++;
+        const t = v.currentTime.toFixed(2);
+        for (let i = 0; i < v.textTracks.length; i++) {
+            const tr = v.textTracks[i];
+            const active = tr.activeCues ? tr.activeCues.length : 'null';
+            log('[' + t + 's] track[' + i + '] mode=' + tr.mode + ' active=' + active);
         }
-        postMessage("done");
-    }
-    pump();
-`;
-
-var NUM_WORKERS = 4;
-var workersDone = 0;
-var blobURL = URL.createObjectURL(new Blob([workerSource], { type: "text/javascript" }));
-
-function onWorkerDone() {
-    if (++workersDone < NUM_WORKERS)
-        return;
-    testPassed("Did not crash during concurrent serialization.");
-    finishJSTest();
+        if (checks >= 5) clearInterval(timer);
+    }, 1000);
 }
 
-for (var w = 0; w < NUM_WORKERS; ++w) {
-    var worker = new Worker(blobURL);
-    worker.onmessage = onWorkerDone;
-}
+v.addEventListener('loadedmetadata', () => {
+    log('--- loadedmetadata ---');
+    log('tracks antes=' + v.textTracks.length);
+    setupTracks();
+    v.play().catch(e => log('play: ' + e));
+});
 
-// Concurrently churn the shared map on the main thread: fractional percentages create and destroy
-// heap CSSPrimitiveValues, and integer percentages hit the same shared static-pool objects.
-var element = document.documentElement;
-var deadline = performance.now() + 800;
-while (performance.now() < deadline) {
-    for (var i = 0; i < 128; ++i) {
-        element.style.width = (i + 0.7777).toFixed(6) + "%"; // create heap value
-        element.style.getPropertyValue("width");             // map.add; next overwrite => map.remove
-    }
-    element.style.height = "100%";
-    for (var i = 0; i < 64; ++i)
-        element.style.getPropertyValue("height");            // shared static-pool object
-}
+v.addEventListener('error', () => log('VIDEO ERRO: ' + v.error.code));
+v.src = 'resources/test.mp4';
 </script>
-<script src="resources/js-test-post.js"></script>
 </body>
 </html>
