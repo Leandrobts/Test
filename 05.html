@@ -2,68 +2,52 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>WebLockManager Query Lifecycle Test</title>
+<script src="resources/inspector-test.js"></script>
+<script src="resources/remote-object-utilities.js"></script>
 <script>
-function gc() {
-    function gcRec(n) {
-          if (n < 1)
-              return {};
-          var temp = {i: "ab" + i + (i / 100000)};
-          temp += "foo";
-          gcRec(n-1);
+
+function makeRegistryWithUnrootedTokens(count)
+{
+    let registry = new FinalizationRegistry(() => { });
+
+    function makeOversizeToken() {
+        function inner() { return arguments; }
+        return inner.apply(null, new Array(1024));
     }
-    for (var i = 0; i < 10000; i++)
-    gcRec(10);
-}
-const workerSrc = `
-  for (let i = 0; i < 500; i++) self.navigator.locks.query();
-  self.postMessage("ready");
-  for (let i = 0; i < 500; i++) self.navigator.locks.query();
-`;
 
-const blob = new Blob([workerSrc], { type: "text/javascript" });
-const url = URL.createObjectURL(blob);
-const statusEl = document.getElementById("status");
+    window.targets = [];
+    let tokens = [];
+    for (let i = 0; i < count; ++i) {
+        let target = {};
+        window.targets.push(target);
+        let token = makeOversizeToken();
+        tokens.push(token);
+        registry.register(target, i, token);
+    }
+    tokens = null;
 
-function log(msg) {
-  console.log(msg);
-  const el = document.getElementById("status");
-  if (el) {
-    el.textContent = msg;
-  }
+    window.registry = registry;
+    return registry;
 }
 
-let iterations = 0;
-const maxIterations = 50;
+function test()
+{
+    WI.runtimeManager.evaluateInInspectedWindow(`makeRegistryWithUnrootedTokens(500)`, {objectGroup: "test", doNotPauseOnExceptionsAndMuteConsole: true, generatePreview: false}, (remoteObject, wasThrown) => {
+        InspectorTest.expectFalse(wasThrown, "Should evaluate the setup without throwing.");
+        InspectorTest.expectThat(remoteObject instanceof WI.RemoteObject, "Should get a RemoteObject for the FinalizationRegistry.");
 
-function spawn() {
-  if (iterations++ > maxIterations) {
-    log("Concluido (" + maxIterations + " iteracoes) sem crash.");
-    URL.revokeObjectURL(url);
-    return;
-  }
-
-  log("Iteracao " + iterations + "/" + maxIterations);
-  let w = new Worker(url);
-
-  w.onmessage = function () {
-    w.terminate();
-    w = null;
-    gc();
-    
-    setTimeout(spawn, 0);
-  };
-
-  w.onerror = function (err) {
-    log("Erro no Worker na iteração " + iterations + ": " + (err && err.message ? err.message : err));
-  };
+        remoteObject.getPropertyDescriptors((properties) => {
+            let live = properties.find((property) => property.name === "live");
+            let dead = properties.find((property) => property.name === "dead");
+            InspectorTest.expectThat(properties.some((property) => property.name === "cleanupCallback"), "Should report the internal \"cleanupCallback\" property.");
+            InspectorTest.expectThat(!!dead, "Should report the internal \"dead\" property.");
+            InspectorTest.expectThat(!!live, "Should report the internal \"live\" property.");
+            InspectorTest.expectEqual(live ? live.value.size : -1, 500, "Should walk all 500 live registrations without a use-after-free.");
+            InspectorTest.completeTest();
+        }, {generatePreview: false});
+    });
 }
-
-window.onload = spawn;
 </script>
 </head>
-<body>
-  <p>This test passes if it doesn't crash.</p>
-  <pre id="status">Aguardando início...</pre>
-</body>
+<body onload="runTest()"></body>
 </html>
