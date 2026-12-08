@@ -1,133 +1,110 @@
 <!DOCTYPE html>
 <html>
 <body>
-<p>This test passes if it does not crash.</p>
-<div id="host"></div>
-<div id="result"></div>
-<button id="run">Run Test</button>
-<div id="status">Iframe ready</div>
-<iframe id="testFrame" width="100" height="100"></iframe>
+<div id="tails"></div>
 <script>
-function gc() {
-    function gcRec(n) {
-        if (n < 1)
-            return {};
-        var temp = { i: "ab" + i + (i / 100000) };
-        temp += "foo";
-        gcRec(n - 1);
+
+// Parâmetros ajustados para maximizar reallocations de Vector
+const NFDIV       = 512;    // divs por wave (menor que upstream: Vector realoca mais cedo)
+const NWALK       = 6;      // walkers por wave (mais observers = mais Vector::append)
+const NSLICE      = 5;      // pin observers por wave
+const NWAVES      = 10;      // mais waves = mais tempo de race
+const RIPE_MS     = 300;    // delay até primeiro cascade
+const STEP_MS     = 150;    // cascades mais frequentes
+const WAVE_MS     = 500;    // waves mais frequentes
+
+// Rajada de reallocations: cada observe() pode causar Vector::append -> realocação
+// se a capacidade estiver no limite. Forçamos capacidade "quase cheia" observando
+// elementos em número não-potência-de-2 para evitar crescimento geométrico perfeito.
+const REALLOC_BURST = 64;   // quantos observe() por tick para maximizar chance de realloc
+
+const tailsBox = document.getElementById("tails");
+window.__implPin = document.implementation;
+const keep = [];
+
+// Ballast para pressão de alocação contínua (força GC concorrente a rodar)
+const ballast = [];
+for (let i = 0; i < 50000; ++i)
+    ballast.push({ i, s: "b" + (i & 1023), arr: [i, i+1] });
+
+function makeWave()
+{
+    const frameless = document.implementation.createHTMLDocument("");
+    const divs = new Array(NFDIV);
+    for (let i = 0; i < NFDIV; ++i)
+        divs[i] = frameless.body.appendChild(frameless.createElement("div"));
+
+    // Walkers: cada um observa NFDIV+1 elementos -> m_observationTargets chega
+    // perto de capacidade, e observe(tail) subsequente pode causar realloc.
+    for (let w = 0; w < NWALK; ++w) {
+        const tail = tailsBox.appendChild(document.createElement("div"));
+        keep.push(tail);
+        const walker = new IntersectionObserver(() => { });
+        // Ordem reversa para maximizar tempo de iteração no GC
+        for (let i = NFDIV - 1; i >= 0; --i)
+            walker.observe(divs[i]);
+        walker.observe(tail);  // <-- possível realloc aqui
     }
-    for (var i = 0; i < 10000; i++)
-        gcRec(10);
+
+    // Pins: cada um observa uma fatia. Durante o cascade, observe() em rajada
+    // força reallocations repetidas enquanto GC concorrente processa Weak Sets.
+    const sliceSize = Math.floor(NFDIV / NSLICE);
+    const pins = [];
+    for (let j = 0; j < NSLICE; ++j) {
+        const pin = new IntersectionObserver(() => { });
+        for (let i = j * sliceSize; i < (j + 1) * sliceSize; ++i)
+            pin.observe(divs[i]);
+        pins.push(pin);
+    }
+    return { pins, born: performance.now(), fired: 0, divs };
 }
 
-let shadowRoot = host.attachShadow({ mode: "open" });
-let victim = null;
-let watchBlur = false;
+let waves = [makeWave()];
+let wavesMade = 1;
+let lastWave = performance.now();
 
-function focusVictim() {
-    if (!victim) {
-        victim = document.createElement("div");
-        victim.tabIndex = 0;
-        victim.textContent = "Focusable";
-    }
-    if (!victim.isConnected)
-        shadowRoot.appendChild(victim);
-    victim.focus();
-}
+function step()
+{
+    const now = performance.now();
 
-document.addEventListener("blur", () => {
-    if (!watchBlur || !victim)
-        return;
-    watchBlur = false;
-    victim.remove();
-    victim = null;
-    gc();
-}, true);
-
-var iframe = document.getElementById("testFrame");
-var popup = null;
-var focusTimer = null;
-
-iframe.onload = function() {
-    var doc = iframe.contentDocument;
-    doc.open();
-    doc.write(
-        '<!DOCTYPE html>' +
-        '<html>' +
-        '<body>' +
-        '<h3>Iframe</h3>' +
-        '<div id="target" style="width:200px;height:150px;background:red"></div>' +
-        '</body>' +
-        '</html>'
-    );
-    doc.close();
-};
-
-document.getElementById("run").onclick = function() {
-    watchBlur = false;
-    var status = document.getElementById("status");
-
-    popup = window.open(
-        "",
-        "_blank",
-        "width=400,height=300"
-    );
-
-    popup.document.open();
-    popup.document.write(
-        '<!DOCTYPE html>' +
-        '<html>' +
-        '<body>' +
-        '<h3>Popup</h3>' +
-        '<p>Focus target</p>' +
-        '</body>' +
-        '</html>'
-    );
-    popup.document.close();
-
-    var frameDocument = iframe.contentDocument;
-    var fullscreenElement = frameDocument.documentElement;
-
-    if (fullscreenElement.requestFullscreen) {
-        fullscreenElement.requestFullscreen();
-    }
-
-    setTimeout(function() {
-        if (!popup || popup.closed)
-            return;
-        popup.focus();
-        window.focus();
-        iframe.contentWindow.focus();
-
-        setTimeout(function() {
-            focusVictim();
-            watchBlur = true;
-
-            if (popup && !popup.closed) {
-                popup.close();
+    for (const wave of waves) {
+        while (wave.fired < NSLICE && (now - wave.born) >= RIPE_MS + wave.fired * STEP_MS) {
+            const pin = wave.pins[wave.fired++];
+            // Rajada de reallocations: cada append pode realocar o buffer
+            // enquanto thread de GC percorre m_observationTargets.
+            for (let k = 0; k < REALLOC_BURST; ++k) {
+                const tail = tailsBox.appendChild(document.createElement("div"));
+                keep.push(tail);
+                pin.observe(tail);  // <-- Vector::append -> potencial realloc
             }
-            focusTimer = setInterval(function() {
-                if (!popup || popup.closed) {
-                    clearInterval(focusTimer);
-                    iframe.remove();
-                    requestAnimationFrame(() => setTimeout(() => {
-                        result.textContent = "PASS";
-                    }, 0));
-                }
-            }, 20);
-        }, 300);
-    }, 300);
-};
+            // Pressão de alocação logo após a rajada, para forçar GC concorrente
+            // a rodar exatamente durante a próxima sequência de appends.
+            const burst = [];
+            for (let i = 0; i < 300000; ++i)
+                burst.push({ x: i, y: [i, i*2] });
+        }
+    }
 
-window.onblur = function() {
-    document.getElementById("status").innerHTML =
-        "MAIN PAGE BLUR";
-};
+    waves = waves.filter(wave => wave.fired < NSLICE);
+    if (now - lastWave >= WAVE_MS && wavesMade < NWAVES) {
+        lastWave = now;
+        ++wavesMade;
+        waves.push(makeWave());
+    }
 
-window.onfocus = function() {
-    document.getElementById("status").innerHTML =
-        "MAIN PAGE FOCUS";
-};
+    if (!waves.length && wavesMade >= NWAVES) {
+        document.body.appendChild(document.createTextNode("PASS did not crash"));
+        return;
+    }
+
+    // Garbage contínuo para manter GC sob pressão entre ticks
+    const garbage = [];
+    for (let i = 0; i < 30000; ++i)
+        garbage.push({ a: i, b: [i, now] });
+
+    setTimeout(step, 30);  // tick mais curto = mais chances de colisão
+}
+step();
 </script>
 </body>
 </html>

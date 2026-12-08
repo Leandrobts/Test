@@ -1,96 +1,193 @@
 <!DOCTYPE html>
 <html>
+<head>
+<meta charset="utf-8">
+<title>PS4 IntersectionObserver GC race test</title>
+</head>
 <body>
-<p>This test passes if it does not crash.</p>
-<div id="host"></div>
-<div id="result"></div>
-<button id="go" type="button">Trigger</button>
+<div id="tails"></div>
+<pre id="status">Starting IntersectionObserver GC stress test...</pre>
+
 <script>
-function gc() {
-    function gcRec(n) {
-        if (n < 1)
-            return {};
-        var temp = { i: "ab" + i + (i / 100000) };
-        temp += "foo";
-        gcRec(n - 1);
-    }
-    for (var i = 0; i < 10000; i++)
-        gcRec(10);
-}
+(function () {
+    "use strict";
 
-function triggerWindowFocusGlitch(onSettled) {
-    var frame = document.createElement("iframe");
-    frame.width = "100";
-    frame.height = "100";
-    document.body.appendChild(frame);
+    var status = document.getElementById("status");
+    var tailsBox = document.getElementById("tails");
 
-    var doc = frame.contentDocument;
-    doc.open();
-    doc.write("<!DOCTYPE html><html><body><div id=\"target\"></div></body></html>");
-    doc.close();
-
-    var popup = window.open("", "_blank", "width=400,height=300");
-    if (popup && popup.document) {
-        popup.document.open();
-        popup.document.write("<!DOCTYPE html><html><body><p>Focus</p></body></html>");
-        popup.document.close();
+    function report(message) {
+        status.appendChild(document.createTextNode("\n" + message));
     }
 
-    var fsEl = doc.documentElement;
-    if (fsEl && fsEl.webkitRequestFullscreen) {
-        try { fsEl.webkitRequestFullscreen(); } catch (e) {}
+    function now() {
+        return (window.performance && performance.now)
+            ? performance.now()
+            : new Date().getTime();
     }
 
-    setTimeout(function() {
-        try {
-            if (popup && !popup.closed) popup.focus();
-            window.focus();
-            if (frame.contentWindow) frame.contentWindow.focus();
-        } catch (e) {}
-
-        setTimeout(function() {
-            try {
-                if (popup && !popup.closed) popup.close();
-            } catch (e) {}
-
-            var timer = setInterval(function() {
-                if (!popup || popup.closed) {
-                    clearInterval(timer);
-                    if (frame.parentNode) frame.remove();
-                    if (typeof onSettled === "function") onSettled();
-                }
-            }, 20);
-        }, 300);
-    }, 300);
-}
-
-let shadowRoot = host.attachShadow({ mode: "open" });
-let victim = document.createElement("div");
-victim.tabIndex = 0;
-victim.textContent = "Focusable";
-shadowRoot.appendChild(victim);
-victim.focus();
-
-async function runTest() {
-    document.addEventListener("blur", () => {
-        if (victim) {
-            victim.remove();
-            victim = null;
-        }
-        gc();
-    }, true);
-
-    document.getElementById("go").onclick = function() {
-        victim.focus();
-        triggerWindowFocusGlitch(function() {
-            requestAnimationFrame(() => setTimeout(() => {
-                result.textContent = "PASS";
-            }, 0));
-        });
+    window.onerror = function (message, source, line) {
+        report("ERROR: " + message + " (line " + line + ")");
+        return false;
     };
-}
 
-runTest();
+    if (!window.IntersectionObserver) {
+        report("UNSUPPORTED: IntersectionObserver is not available.");
+        return;
+    }
+
+    if (!document.implementation ||
+        !document.implementation.createHTMLDocument) {
+        report("UNSUPPORTED: document.implementation.createHTMLDocument is not available.");
+        return;
+    }
+
+    /*
+     * Keep the upstream test's workload and sequence intact.
+     * These values are intentionally the same as the commit's test.
+     */
+    var NFDIV = 1024;  // divs per wave
+    var NWALK = 4;     // walker observers per wave
+    var NSLICE = 2;    // pin observers (cascades) per wave
+    var NWAVES = 6;    // total waves
+    var RIPE_MS = 400;
+    var STEP_MS = 250;
+    var WAVE_MS = 700;
+
+    var keep = [];
+    var ballast = [];
+    var waves = [];
+    var wavesMade = 0;
+    var lastWave = 0;
+
+    function makeWave() {
+        var frameless = document.implementation.createHTMLDocument("");
+        var divs = new Array(NFDIV);
+        var w, i, tail, walker;
+        var sliceSize = NFDIV / NSLICE;
+        var pins = [];
+
+        for (i = 0; i < NFDIV; ++i) {
+            divs[i] = frameless.body.appendChild(
+                frameless.createElement("div")
+            );
+        }
+
+        /*
+         * These observers watch targets in a frameless document.
+         * They are deliberately not stored outside this function.
+         */
+        for (w = 0; w < NWALK; ++w) {
+            tail = tailsBox.appendChild(document.createElement("div"));
+            keep.push(tail);
+
+            walker = new IntersectionObserver(function () { });
+
+            for (i = NFDIV - 1; i >= 0; --i)
+                walker.observe(divs[i]);
+
+            walker.observe(tail);
+        }
+
+        /*
+         * Retained "pin" observers cover disjoint slices of the same
+         * temporary-document targets.
+         */
+        for (var j = 0; j < NSLICE; ++j) {
+            var pin = new IntersectionObserver(function () { });
+
+            for (i = j * sliceSize; i < (j + 1) * sliceSize; ++i)
+                pin.observe(divs[i]);
+
+            pins.push(pin);
+        }
+
+        /*
+         * frameless and divs leave scope on return. The retained pin
+         * observers and their weak target relationships reproduce the
+         * lifetime pattern of the upstream test.
+         */
+        return {
+            pins: pins,
+            born: now(),
+            fired: 0
+        };
+    }
+
+    function allocateBallast() {
+        var i;
+        for (i = 0; i < 30000; ++i)
+            ballast.push({ i: i, s: "b" + (i & 1023) });
+    }
+
+    function step() {
+        var currentTime = now();
+        var i, wave, pin, burst, tail, j;
+        var activeWaves = [];
+
+        for (i = 0; i < waves.length; ++i) {
+            wave = waves[i];
+
+            while (wave.fired < NSLICE &&
+                   (currentTime - wave.born) >=
+                   RIPE_MS + wave.fired * STEP_MS) {
+
+                pin = wave.pins[wave.fired++];
+                burst = [];
+
+                for (j = 0; j < 200000; ++j)
+                    burst.push({ x: j, y: [j] });
+
+                tail = tailsBox.appendChild(document.createElement("div"));
+                keep.push(tail);
+
+                /*
+                 * Main-thread mutation while GC pressure is being created.
+                 * This is the central operation in the upstream test.
+                 */
+                pin.observe(tail);
+            }
+
+            if (wave.fired < NSLICE)
+                activeWaves.push(wave);
+        }
+
+        waves = activeWaves;
+
+        if (currentTime - lastWave >= WAVE_MS && wavesMade < NWAVES) {
+            lastWave = currentTime;
+            ++wavesMade;
+            waves.push(makeWave());
+            report("Created wave " + wavesMade + " / " + NWAVES);
+        }
+
+        if (!waves.length && wavesMade >= NWAVES) {
+            report("PASS did not crash");
+            report("This is a crash-only test; PASS does not prove the race was absent.");
+            return;
+        }
+
+        /*
+         * Short-lived allocations encourage collection between timer turns.
+         */
+        var garbage = [];
+        for (i = 0; i < 20000; ++i)
+            garbage.push({ a: i, b: [i, currentTime] });
+
+        window.setTimeout(step, 50);
+    }
+
+    report("IntersectionObserver: available");
+    report("createHTMLDocument: available");
+    report("Workload: upstream commit defaults (1024 / 4 / 2 / 6)");
+    report("Starting wave 1...");
+
+    waves.push(makeWave());
+    wavesMade = 1;
+    lastWave = now();
+
+    allocateBallast();
+    step();
+}());
 </script>
 </body>
 </html>

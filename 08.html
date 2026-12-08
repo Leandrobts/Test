@@ -1,107 +1,110 @@
 <!DOCTYPE html>
 <html>
 <body>
-<p>This test passes if it does not crash.</p>
-<div id="host"></div>
-<div id="result"></div>
-<button id="go" type="button">Trigger</button>
+<div id="tails"></div>
 <script>
-function gc() {
-    function gcRec(n) {
-        if (n < 1)
-            return {};
-        var temp = { i: "ab" + i + (i / 100000) };
-        temp += "foo";
-        gcRec(n - 1);
+
+// Parâmetros ajustados para maximizar reallocations de Vector
+const NFDIV       = 512;    // divs por wave (menor que upstream: Vector realoca mais cedo)
+const NWALK       = 6;      // walkers por wave (mais observers = mais Vector::append)
+const NSLICE      = 3;      // pin observers por wave
+const NWAVES      = 8;      // mais waves = mais tempo de race
+const RIPE_MS     = 300;    // delay até primeiro cascade
+const STEP_MS     = 150;    // cascades mais frequentes
+const WAVE_MS     = 500;    // waves mais frequentes
+
+// Rajada de reallocations: cada observe() pode causar Vector::append -> realocação
+// se a capacidade estiver no limite. Forçamos capacidade "quase cheia" observando
+// elementos em número não-potência-de-2 para evitar crescimento geométrico perfeito.
+const REALLOC_BURST = 64;   // quantos observe() por tick para maximizar chance de realloc
+
+const tailsBox = document.getElementById("tails");
+window.__implPin = document.implementation;
+const keep = [];
+
+// Ballast para pressão de alocação contínua (força GC concorrente a rodar)
+const ballast = [];
+for (let i = 0; i < 50000; ++i)
+    ballast.push({ i, s: "b" + (i & 1023), arr: [i, i+1] });
+
+function makeWave()
+{
+    const frameless = document.implementation.createHTMLDocument("");
+    const divs = new Array(NFDIV);
+    for (let i = 0; i < NFDIV; ++i)
+        divs[i] = frameless.body.appendChild(frameless.createElement("div"));
+
+    // Walkers: cada um observa NFDIV+1 elementos -> m_observationTargets chega
+    // perto de capacidade, e observe(tail) subsequente pode causar realloc.
+    for (let w = 0; w < NWALK; ++w) {
+        const tail = tailsBox.appendChild(document.createElement("div"));
+        keep.push(tail);
+        const walker = new IntersectionObserver(() => { });
+        // Ordem reversa para maximizar tempo de iteração no GC
+        for (let i = NFDIV - 1; i >= 0; --i)
+            walker.observe(divs[i]);
+        walker.observe(tail);  // <-- possível realloc aqui
     }
-    for (var i = 0; i < 10000; i++)
-        gcRec(10);
+
+    // Pins: cada um observa uma fatia. Durante o cascade, observe() em rajada
+    // força reallocations repetidas enquanto GC concorrente processa Weak Sets.
+    const sliceSize = Math.floor(NFDIV / NSLICE);
+    const pins = [];
+    for (let j = 0; j < NSLICE; ++j) {
+        const pin = new IntersectionObserver(() => { });
+        for (let i = j * sliceSize; i < (j + 1) * sliceSize; ++i)
+            pin.observe(divs[i]);
+        pins.push(pin);
+    }
+    return { pins, born: performance.now(), fired: 0, divs };
 }
 
-let shadowRoot = host.attachShadow({ mode: "open" });
-let victim = null;
-let armedForWindowBlur = false;
+let waves = [makeWave()];
+let wavesMade = 1;
+let lastWave = performance.now();
 
-function armVictimFocus() {
-    if (!victim) {
-        victim = document.createElement("div");
-        victim.tabIndex = 0;
-        victim.textContent = "Focusable";
-    }
-    if (!victim.isConnected) {
-        shadowRoot.appendChild(victim);
-    }
-    victim.focus();
-}
+function step()
+{
+    const now = performance.now();
 
-document.addEventListener("blur", () => {
-    if (!armedForWindowBlur || !victim)
+    for (const wave of waves) {
+        while (wave.fired < NSLICE && (now - wave.born) >= RIPE_MS + wave.fired * STEP_MS) {
+            const pin = wave.pins[wave.fired++];
+            // Rajada de reallocations: cada append pode realocar o buffer
+            // enquanto thread de GC percorre m_observationTargets.
+            for (let k = 0; k < REALLOC_BURST; ++k) {
+                const tail = tailsBox.appendChild(document.createElement("div"));
+                keep.push(tail);
+                pin.observe(tail);  // <-- Vector::append -> potencial realloc
+            }
+            // Pressão de alocação logo após a rajada, para forçar GC concorrente
+            // a rodar exatamente durante a próxima sequência de appends.
+            const burst = [];
+            for (let i = 0; i < 300000; ++i)
+                burst.push({ x: i, y: [i, i*2] });
+        }
+    }
+
+    waves = waves.filter(wave => wave.fired < NSLICE);
+    if (now - lastWave >= WAVE_MS && wavesMade < NWAVES) {
+        lastWave = now;
+        ++wavesMade;
+        waves.push(makeWave());
+    }
+
+    if (!waves.length && wavesMade >= NWAVES) {
+        document.body.appendChild(document.createTextNode("PASS did not crash"));
         return;
-    armedForWindowBlur = false;
-    victim.remove();
-    victim = null;
-    gc();
-}, true);
-
-function triggerWindowFocusGlitch(onSettled) {
-    var frame = document.createElement("iframe");
-    frame.width = "100";
-    frame.height = "100";
-    document.body.appendChild(frame);
-
-    var doc = frame.contentDocument;
-    doc.open();
-    doc.write("<!DOCTYPE html><html><body><div id=\"target\"></div></body></html>");
-    doc.close();
-
-    var popup = window.open("", "_blank", "width=400,height=300");
-    if (popup && popup.document) {
-        popup.document.open();
-        popup.document.write("<!DOCTYPE html><html><body><p>Focus</p></body></html>");
-        popup.document.close();
     }
 
-    var fsEl = doc.documentElement;
-    if (fsEl && fsEl.webkitRequestFullscreen) {
-        try { fsEl.webkitRequestFullscreen(); } catch (e) {}
-    }
+    // Garbage contínuo para manter GC sob pressão entre ticks
+    const garbage = [];
+    for (let i = 0; i < 30000; ++i)
+        garbage.push({ a: i, b: [i, now] });
 
-    setTimeout(function() {
-        try {
-            if (popup && !popup.closed) popup.focus();
-            window.focus();
-            if (frame.contentWindow) frame.contentWindow.focus();
-        } catch (e) {}
-
-        armVictimFocus();
-        armedForWindowBlur = true;
-
-        setTimeout(function() {
-            try {
-                if (popup && !popup.closed) popup.close();
-            } catch (e) {}
-
-            var timer = setInterval(function() {
-                if (!popup || popup.closed) {
-                    clearInterval(timer);
-                    if (frame.parentNode) frame.remove();
-                    if (typeof onSettled === "function") onSettled();
-                }
-            }, 20);
-        }, 300);
-    }, 300);
+    setTimeout(step, 30);  // tick mais curto = mais chances de colisão
 }
-
-armVictimFocus();
-
-document.getElementById("go").onclick = function() {
-    armedForWindowBlur = false;
-    triggerWindowFocusGlitch(function() {
-        requestAnimationFrame(() => setTimeout(() => {
-            result.textContent = "PASS";
-        }, 0));
-    });
-};
+step();
 </script>
 </body>
 </html>

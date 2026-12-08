@@ -1,53 +1,110 @@
 <!DOCTYPE html>
 <html>
-<head>
-<meta charset="utf-8">
-<script src="resources/inspector-test.js"></script>
-<script src="resources/remote-object-utilities.js"></script>
+<body>
+<div id="tails"></div>
 <script>
+const NFDIV = 1024;
+const NWALK = 4;
+const NSLICE = 2;
+const NWAVES = 6;
+const RIPE_MS = 400;
+const STEP_MS = 250;
+const WAVE_MS = 700;
 
-function makeRegistryWithUnrootedTokens(count)
-{
-    let registry = new FinalizationRegistry(() => { });
+const tailsBox = document.getElementById("tails");
+window.__implPin = document.implementation;
+const keep = [];
 
-    function makeOversizeToken() {
-        function inner() { return arguments; }
-        return inner.apply(null, new Array(1024));
+function gc() {
+    function gcRec(n) {
+        if (n < 1)
+            return {};
+        var temp = { i: "ab" + i + (i / 100000) };
+        temp += "foo";
+        gcRec(n - 1);
     }
-
-    window.targets = [];
-    let tokens = [];
-    for (let i = 0; i < count; ++i) {
-        let target = {};
-        window.targets.push(target);
-        let token = makeOversizeToken();
-        tokens.push(token);
-        registry.register(target, i, token);
-    }
-    tokens = null;
-
-    window.registry = registry;
-    return registry;
+    for (var i = 0; i < 10000; i++)
+        gcRec(10);
 }
 
-function test()
-{
-    WI.runtimeManager.evaluateInInspectedWindow(`makeRegistryWithUnrootedTokens(500)`, {objectGroup: "test", doNotPauseOnExceptionsAndMuteConsole: true, generatePreview: false}, (remoteObject, wasThrown) => {
-        InspectorTest.expectFalse(wasThrown, "Should evaluate the setup without throwing.");
-        InspectorTest.expectThat(remoteObject instanceof WI.RemoteObject, "Should get a RemoteObject for the FinalizationRegistry.");
+function makeWave() {
+    const frameless = document.implementation.createHTMLDocument("");
+    const divs = new Array(NFDIV);
+    for (let i = 0; i < NFDIV; ++i)
+        divs[i] = frameless.body.appendChild(frameless.createElement("div"));
 
-        remoteObject.getPropertyDescriptors((properties) => {
-            let live = properties.find((property) => property.name === "live");
-            let dead = properties.find((property) => property.name === "dead");
-            InspectorTest.expectThat(properties.some((property) => property.name === "cleanupCallback"), "Should report the internal \"cleanupCallback\" property.");
-            InspectorTest.expectThat(!!dead, "Should report the internal \"dead\" property.");
-            InspectorTest.expectThat(!!live, "Should report the internal \"live\" property.");
-            InspectorTest.expectEqual(live ? live.value.size : -1, 500, "Should walk all 500 live registrations without a use-after-free.");
-            InspectorTest.completeTest();
-        }, {generatePreview: false});
-    });
+    for (let w = 0; w < NWALK; ++w) {
+        const tail = tailsBox.appendChild(document.createElement("div"));
+        keep.push(tail);
+        const walker = new IntersectionObserver(() => { });
+        for (let i = NFDIV - 1; i >= 0; --i)
+            walker.observe(divs[i]);
+        walker.observe(tail);
+    }
+
+    const sliceSize = NFDIV / NSLICE;
+    const pins = [];
+    for (let j = 0; j < NSLICE; ++j) {
+        const pin = new IntersectionObserver(() => { });
+        for (let i = j * sliceSize; i < (j + 1) * sliceSize; ++i)
+            pin.observe(divs[i]);
+        pins.push({ obs: pin, divs: divs, start: j * sliceSize, end: (j + 1) * sliceSize });
+    }
+    return { pins: pins, born: performance.now(), fired: 0 };
 }
+
+let waves = [makeWave()];
+let wavesMade = 1;
+let lastWave = performance.now();
+
+const ballast = [];
+for (let i = 0; i < 30000; ++i)
+    ballast.push({ i, s: "b" + (i & 1023) });
+
+function step() {
+    const now = performance.now();
+
+    for (const wave of waves) {
+        while (wave.fired < wave.pins.length && (now - wave.born) >= RIPE_MS + wave.fired * STEP_MS) {
+            const entry = wave.pins[wave.fired++];
+            const pin = entry.obs;
+
+            for (let k = entry.start; k < entry.end; k += 2) {
+                pin.unobserve(entry.divs[k]);
+                if (entry.divs[k].parentNode)
+                    entry.divs[k].parentNode.removeChild(entry.divs[k]);
+                pin.observe(entry.divs[k]);
+            }
+
+            pin.takeRecords();
+            gc();
+
+            const tail = tailsBox.appendChild(document.createElement("div"));
+            keep.push(tail);
+            pin.observe(tail);
+        }
+    }
+
+    waves = waves.filter(wave => wave.fired < wave.pins.length);
+    if (now - lastWave >= WAVE_MS && wavesMade < NWAVES) {
+        lastWave = now;
+        ++wavesMade;
+        waves.push(makeWave());
+    }
+
+    if (!waves.length && wavesMade >= NWAVES) {
+        gc();
+        document.body.appendChild(document.createTextNode("PASS did not crash"));
+        return;
+    }
+
+    const garbage = [];
+    for (let i = 0; i < 20000; ++i)
+        garbage.push({ a: i, b: [i, now] });
+
+    setTimeout(step, 50);
+}
+step();
 </script>
-</head>
-<body onload="runTest()"></body>
+</body>
 </html>
