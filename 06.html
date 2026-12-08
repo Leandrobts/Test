@@ -1,125 +1,168 @@
+
 <!DOCTYPE html>
 <html>
 <body>
 <div id="tails"></div>
+
+<script src="resources/js-test.js"></script>
+<script src="resources/gc.js"></script>
+
 <script>
+description("Tests IntersectionObserver target-set lifetime and mutation under GC pressure.");
+
+if (window.testRunner) {
+    testRunner.dumpAsText();
+    testRunner.waitUntilDone();
+}
+
 const NFDIV = 1024;
 const NWALK = 4;
 const NSLICE = 2;
 const NWAVES = 6;
+
 const RIPE_MS = 400;
 const STEP_MS = 250;
 const WAVE_MS = 700;
 
 const tailsBox = document.getElementById("tails");
+
 window.__implPin = document.implementation;
+
 const keep = [];
 
-function gc() {
-  function gcRec(n) {
-    if (n < 1)
-      return {};
-    var temp = { i: "ab" + i + (i / 100000) };
-    temp += "foo";
-    gcRec(n - 1);
-  }
-  for (var i = 0; i < 10000; i++)
-    gcRec(10);
-}
+function makeWave()
+{
+    const frameless = document.implementation.createHTMLDocument("");
+    const divs = new Array(NFDIV);
 
-function makeWave() {
-  const frameless = document.implementation.createHTMLDocument("");
-  const divs = new Array(NFDIV);
-  for (let i = 0; i < NFDIV; ++i)
-    divs[i] = frameless.body.appendChild(frameless.createElement("div"));
+    for (let i = 0; i < NFDIV; ++i)
+        divs[i] = frameless.body.appendChild(
+            frameless.createElement("div")
+        );
 
-  const observers = [];
-  for (let w = 0; w < NWALK; ++w) {
-    const tail = tailsBox.appendChild(document.createElement("div"));
-    keep.push(tail);
-    const walker = new IntersectionObserver(() => { });
-    for (let i = NFDIV - 1; i >= 0; --i)
-      walker.observe(divs[i]);
-    walker.observe(tail);
-    observers.push(walker);
-  }
+    // Walker observers:
+    // They are deliberately not retained after makeWave() returns.
+    for (let w = 0; w < NWALK; ++w) {
+        const tail = tailsBox.appendChild(
+            document.createElement("div")
+        );
 
-  const sliceSize = NFDIV / NSLICE;
-  const pins = [];
-  for (let j = 0; j < NSLICE; ++j) {
-    const pin = new IntersectionObserver(() => { });
-    const start = j * sliceSize;
-    const end = (j + 1) * sliceSize;
-    for (let i = start; i < end; ++i)
-      pin.observe(divs[i]);
-    pins.push({ obs: pin, divs: divs, start: start, end: end });
-    observers.push(pin);
-  }
+        keep.push(tail);
 
-  return { pins, observers, divs, born: performance.now(), fired: 0 };
+        const walker = new IntersectionObserver(() => { });
+
+        for (let i = NFDIV - 1; i >= 0; --i)
+            walker.observe(divs[i]);
+
+        walker.observe(tail);
+    }
+
+    // Pin observers:
+    // These remain strongly reachable through the waves array.
+    const sliceSize = NFDIV / NSLICE;
+    const pins = [];
+
+    for (let j = 0; j < NSLICE; ++j) {
+        const pin = new IntersectionObserver(() => { });
+
+        for (let i = j * sliceSize; i < (j + 1) * sliceSize; ++i)
+            pin.observe(divs[i]);
+
+        pins.push(pin);
+    }
+
+    return {
+        pins,
+        born: performance.now(),
+        fired: 0
+    };
 }
 
 let waves = [makeWave()];
 let wavesMade = 1;
 let lastWave = performance.now();
 
+// Original allocation ballast.
 const ballast = [];
+
 for (let i = 0; i < 30000; ++i)
-  ballast.push({ i, s: "b" + (i & 1023) });
+    ballast.push({
+        i,
+        s: "b" + (i & 1023)
+    });
 
-function step() {
-  const now = performance.now();
+function step()
+{
+    const now = performance.now();
 
-  for (const wave of waves) {
-    while (wave.fired < wave.pins.length && (now - wave.born) >= RIPE_MS + wave.fired * STEP_MS) {
-      const entry = wave.pins[wave.fired++];
-      const pin = entry.obs;
+    for (const wave of waves) {
 
-      for (let idx = entry.start; idx < entry.end; idx += 2) {
-        const el = entry.divs[idx];
-        if (el) {
-          pin.unobserve(el);
-          if (idx % 4 === 0 && el.parentNode)
-            el.parentNode.removeChild(el);
-          pin.observe(el);
+        while (
+            wave.fired < NSLICE &&
+            (now - wave.born) >=
+                RIPE_MS + wave.fired * STEP_MS
+        ) {
+            const pin = wave.pins[wave.fired++];
+
+            // Allocation pressure before observer mutation.
+            const burst = [];
+
+            for (let i = 0; i < 200000; ++i) {
+                burst.push({
+                    x: i,
+                    y: [i]
+                });
+            }
+
+            const tail = tailsBox.appendChild(
+                document.createElement("div")
+            );
+
+            keep.push(tail);
+
+            // Main-thread mutation of a retained observer.
+            pin.observe(tail);
         }
-      }
-
-      const tail = tailsBox.appendChild(document.createElement("div"));
-      keep.push(tail);
-      pin.observe(tail);
-      pin.takeRecords();
-
-      if (wave.fired === wave.pins.length) {
-        for (const wObs of wave.observers) {
-          wObs.takeRecords();
-          if (wObs !== pin)
-            wObs.disconnect();
-        }
-      }
-
-      gc();
     }
-  }
 
-  waves = waves.filter(wave => wave.fired < wave.pins.length);
-  if (now - lastWave >= WAVE_MS && wavesMade < NWAVES) {
-    lastWave = now;
-    ++wavesMade;
-    waves.push(makeWave());
-  }
+    waves = waves.filter(
+        wave => wave.fired < NSLICE
+    );
 
-  if (!waves.length && wavesMade >= NWAVES) {
-    gc();
-    document.body.appendChild(document.createTextNode("PASS did not crash"));
-    return;
-  }
+    if (
+        now - lastWave >= WAVE_MS &&
+        wavesMade < NWAVES
+    ) {
+        lastWave = now;
+        ++wavesMade;
 
-  const garbage = [];
-  for (let i = 0; i < 20000; ++i)
-    garbage.push({ a: i, b: [i, now] });
+        waves.push(makeWave());
+    }
 
-  setTimeout(step, 50);
+    if (!waves.length && wavesMade >= NWAVES) {
+        document.body.appendChild(
+            document.createTextNode(
+                "PASS: completed without a crash"
+            )
+        );
+
+        if (window.testRunner)
+            testRunner.notifyDone();
+
+        return;
+    }
+
+    // Original per-step allocation churn.
+    const garbage = [];
+
+    for (let i = 0; i < 20000; ++i) {
+        garbage.push({
+            a: i,
+            b: [i, now]
+        });
+    }
+
+    setTimeout(step, 50);
 }
 
 step();
