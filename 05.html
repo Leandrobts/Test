@@ -1,43 +1,127 @@
 <!DOCTYPE html>
 <html>
+<head><meta charset="utf-8"><title>IO race v3.1</title></head>
 <body>
-<pre id="log"></pre>
-<div id="box"></div>
+<pre id="log" style="font:12px monospace;white-space:pre-wrap"></pre>
 <script>
-const logEl = document.getElementById("log");
-const box = document.getElementById("box");
+/*
+ * v3.1 — correção do ReferenceError ("flip") observado no v3.
+ * Estado agora fica num objeto no escopo do script, e o loop continua
+ * mesmo se uma onda lançar exceção (try/finally).
+ *
+ * MODE 'detached': observers só com alvos sem renderer (hipótese: loop 1 de
+ *   isReachableFromOpaqueRoots chega a m_pendingTargets). Não verificado.
+ * MODE 'live': controle, observe() dentro do callback.
+ */
 
-function writeLog(msg) {
-  logEl.textContent += msg + "\n";
+const MODE     = 'detached';
+const WAVE_OBS = 32;
+const WAVE_TGT = 384;
+const TICKS    = 600;
+const TICK_MS  = 16;
+const GC_ALLOC = 60000;
+
+const S = {
+    ticks: 0, callbacks: 0, entries: 0, observes: 0, errors: 0,
+    lastErr: '', flip: false, anchor: null, liveEls: []
+};
+
+const logEl = document.getElementById('log');
+
+function render(extra) {
+    logEl.textContent =
+        'MODE=' + MODE + '\n' +
+        'typeof IntersectionObserver = ' + (typeof IntersectionObserver) + '\n' +
+        'ticks=' + S.ticks + ' callbacks=' + S.callbacks +
+        ' entries=' + S.entries + ' observes=' + S.observes +
+        ' errors=' + S.errors + '\n' +
+        (S.lastErr ? 'lastError: ' + S.lastErr + '\n' : '') +
+        (extra || '');
 }
 
-function gc() {
-  function gcRec(n) {
-    if (n < 1) return {};
-    var temp = { i: "ab" + i + (i / 100000) };
-    temp += "foo";
-    gcRec(n - 1);
-  }
-  for (var i = 0; i < 10000; i++) gcRec(10);
+function noteError(err) {
+    S.errors++;
+    S.lastErr = String(err && err.message ? err.message : err);
+    render();
 }
 
-const obs = new IntersectionObserver(function(entries, observerArg) {
-  writeLog("Callback invoked | entries: " + entries.length + " | same ref: " + (observerArg === obs));
-  const extra = document.createElement("div");
-  box.appendChild(extra);
-  observerArg.observe(extra);
-});
+window.addEventListener('error', e => noteError(e.error || e.message));
+window.addEventListener('unhandledrejection', e => noteError(e.reason));
 
-for (let i = 0; i < 16; i++) {
-  const el = document.createElement("div");
-  box.appendChild(el);
-  obs.observe(el);
+function setupTargets() {
+    const anchor = document.createElement('div');
+    anchor.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;overflow:visible';
+    document.body.appendChild(anchor);
+    S.anchor = anchor;
+    for (let i = 0; i < 16; i++) {
+        const el = document.createElement('div');
+        el.style.cssText = 'position:absolute;width:1px;height:3px;left:' + (i * 2) + 'px;top:-3px';
+        anchor.appendChild(el);
+        S.liveEls.push(el);
+    }
 }
 
-setTimeout(function() {
-  gc();
-  writeLog("Diagnostic step finished");
-}, 100);
+function toggleLive() {
+    S.flip = !S.flip;
+    const top = S.flip ? '1px' : '-3px';
+    for (let i = 0; i < S.liveEls.length; i++) S.liveEls[i].style.top = top;
+}
+
+function makeObserver() {
+    const obs = new IntersectionObserver(function (entries, o) {
+        S.callbacks++;
+        S.entries += entries.length;
+        if (MODE === 'live') {
+            const e = S.anchor.appendChild(document.createElement('div'));
+            o.observe(e);
+            S.observes++;
+        }
+    }, { threshold: [0] });
+
+    if (MODE === 'detached') {
+        const doc = document.implementation.createHTMLDocument('');
+        for (let j = 0; j < WAVE_TGT; j++) {
+            obs.observe(doc.body.appendChild(doc.createElement('div')));
+            S.observes++;
+        }
+    } else {
+        for (let j = 0; j < WAVE_TGT; j++) {
+            obs.observe(S.anchor.appendChild(document.createElement('div')));
+            S.observes++;
+        }
+    }
+}
+
+function gcPressure() {
+    const a = new Array(GC_ALLOC);
+    for (let i = 0; i < GC_ALLOC; i++) a[i] = { i: i };
+}
+
+function tick() {
+    try {
+        if (S.ticks >= TICKS) {
+            render('FIM — ' + TICKS + ' ondas.\n');
+            return;
+        }
+        S.ticks++;
+        for (let k = 0; k < WAVE_OBS; k++) makeObserver();
+        gcPressure();
+        toggleLive();
+    } catch (err) {
+        noteError(err);
+    } finally {
+        render();
+        if (S.ticks < TICKS)
+            requestAnimationFrame(() => setTimeout(tick, TICK_MS));
+    }
+}
+
+if (typeof IntersectionObserver !== 'function') {
+    render('IntersectionObserver indisponível neste build.\n');
+} else {
+    setupTargets();
+    tick();
+}
 </script>
 </body>
 </html>
