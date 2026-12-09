@@ -1,78 +1,254 @@
+
 <!DOCTYPE html>
 <body>
+<pre id="out"></pre>
+
 <script>
+"use strict";
+
+const out = document.getElementById("out");
+const KEY = "probe07";
+
+function log(s) {
+    out.textContent += s + "\n";
+}
+
+const tick = () => new Promise(r => setTimeout(r, 0));
+
+function saveState(state) {
+    try {
+        localStorage.setItem(KEY, JSON.stringify(state));
+    } catch (e) {}
+}
+
+function loadState() {
+    try {
+        return JSON.parse(localStorage.getItem(KEY)) || null;
+    } catch (e) {
+        return null;
+    }
+}
+
+// GC original fornecido
 function gc() {
     function gcRec(n) {
-          if (n < 1)
-              return {};
-          var temp = {i: "ab" + i + (i / 100000)};
-          temp += "foo";
-          gcRec(n-1);
+        if (n < 1)
+            return {};
+
+        var temp = {
+            i: "ab" + i + (i / 100000)
+        };
+
+        temp += "foo";
+        gcRec(n - 1);
     }
+
     for (var i = 0; i < 10000; i++)
-    gcRec(10);
+        gcRec(10);
 }
 
+// Verifica os ghosts individualmente.
+// O limite de 5% é uma heurística, não uma garantia de rehash.
+function countAlive(testCase) {
+    let alive = 0;
 
-function gc() {
+    for (const ref of testCase.ghostRefs) {
+        if (ref.deref() !== undefined)
+            alive++;
+    }
 
-       for (let i = 0; i < 10000; i++)
-
-        new String("abc");
-
+    return alive;
 }
 
+async function collectGhosts(cases) {
+    const maxRounds = 5;
+
+    for (let round = 1; round <= maxRounds; round++) {
+        gc();
+        await tick();
+
+        let invalid = 0;
+        let worstAlive = 0;
+
+        for (const c of cases) {
+            const alive = countAlive(c);
+
+            if (alive > worstAlive)
+                worstAlive = alive;
+
+            const limit = Math.max(1, Math.floor(c.ghosts * 0.05));
+
+            if (alive > limit)
+                invalid++;
+        }
+
+        log(
+            "GC rodada " + round +
+            ": pior grupo=" + worstAlive +
+            " ghosts vivos; grupos inválidos=" + invalid
+        );
+
+        if (invalid === 0)
+            return true;
+
+        await tick();
+    }
+
+    return false;
+}
+
+// Setup original
 function setup(ghosts, pumps) {
-    const host = document.body.appendChild(document.createElement('div'));
-    const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
+    const host = document.body.appendChild(
+        document.createElement("div")
+    );
 
-    const targetSlot = shadowRoot.appendChild(document.createElement('slot'));
-    const otherSlot = shadowRoot.appendChild(document.createElement('slot'));
-    const childA = host.appendChild(document.createElement('span'));
-    const childB = host.appendChild(document.createElement('span'));
+    const shadowRoot = host.attachShadow({
+        mode: "open",
+        slotAssignment: "manual"
+    });
+
+    const targetSlot = shadowRoot.appendChild(
+        document.createElement("slot")
+    );
+
+    const otherSlot = shadowRoot.appendChild(
+        document.createElement("slot")
+    );
+
+    const childA = host.appendChild(
+        document.createElement("span")
+    );
+
+    const childB = host.appendChild(
+        document.createElement("span")
+    );
+
     targetSlot.assign(childA);
     otherSlot.assign(childB);
 
-    // Insert and remove ghost slots so m_slots accumulates entries whose WeakPtr keys go null after GC.
-    for (let i = 0; i < ghosts; ++i)
-        shadowRoot.appendChild(document.createElement('slot')).remove();
+    const ghostRefs = [];
 
-    return { host, targetSlot, pumps };
+    for (let i = 0; i < ghosts; ++i) {
+        const ghost = shadowRoot.appendChild(
+            document.createElement("slot")
+        );
+
+        ghost.remove();
+        ghostRefs.push(new WeakRef(ghost));
+    }
+
+    return {
+        host,
+        targetSlot,
+        pumps,
+        ghosts,
+        ghostRefs
+    };
 }
 
-function trigger({ host, targetSlot, pumps }) {
-    // Advance the WeakHashMap operation counter toward its amortized-cleanup threshold.
-    for (let i = 0; i < pumps; ++i)
-        targetSlot.assignedNodes();
+// Trigger original
+function trigger(c) {
+    saveState({
+        stage: "running",
+        ghosts: c.ghosts,
+        pumps: c.pumps
+    });
 
-    // Reassigning targetSlot tears down renderers; the composed-tree iterator visits otherSlot,
-    // re-enters assignedNodesForSlot, and may trigger a rehash that frees the bucket array.
-    targetSlot.assign(host.appendChild(document.createElement('span')));
-    host.remove();
+    for (let i = 0; i < c.pumps; ++i)
+        c.targetSlot.assignedNodes();
+
+    c.targetSlot.assign(
+        c.host.appendChild(document.createElement("span"))
+    );
+
+    c.host.remove();
 }
 
-// Each case uses its own shadow root (its own m_slots), and GC only nulls the ghost WeakPtr keys
-// without touching the operation counter, so building every case before a single GCController.collect()
-// is equivalent to collecting per case but avoids ~1000 separate full GCs.
-//
-// The reentrant rehash fires when the WeakHashMap operation counter crosses its amortized-cleanup
-// threshold, which is reset to 2 * table size after each cleanup. With ~ghosts entries in the table
-// that threshold sits near 2 * ghosts, so sweep a band of pump counts bracketing it.
-const cases = [];
-for (let ghosts = 20; ghosts <= 100; ghosts += 10)
-    for (let pumps = ghosts; pumps <= ghosts * 3; ++pumps)
+// Execução
+async function runGroup(ghosts) {
+    saveState({
+        stage: "preparing",
+        ghosts: ghosts,
+        pumps: -1
+    });
+
+    // Alteração: começa em 1, não em ghosts.
+    const cases = [];
+
+    for (let pumps = 1; pumps <= ghosts * 3; pumps++)
         cases.push(setup(ghosts, pumps));
 
-gc();
+    await tick();
 
-// One layout pass gives every host a renderer so tearDownRenderersAfterSlotChange traverses the
-// composed tree. Doing it once up front (rather than per case) avoids O(n^2) relayout, since each
-// host.remove() below would otherwise re-dirty the document for the next case's forced layout.
-document.body.offsetHeight;
+    // Não utilizar um canário independente:
+    // verificar os ghosts de cada tabela.
+    if (!await collectGhosts(cases)) {
+        log(
+            "Grupo inválido: coleta insuficiente. " +
+            "Ghosts=" + ghosts
+        );
 
-for (const testCase of cases)
-    trigger(testCase);
+        saveState({ stage: "idle" });
+        return;
+    }
 
-document.body.textContent = 'This test passes if it does not crash.';
+    log("GC validado para o grupo ghosts=" + ghosts);
+
+    // Uma atualização de layout para todos os hosts.
+    document.body.offsetHeight;
+
+    for (const testCase of cases)
+        trigger(testCase);
+
+    saveState({ stage: "idle" });
+
+    log(
+        "Grupo concluído sem crash: ghosts=" + ghosts
+    );
+}
+
+(async function () {
+    if (typeof WeakRef !== "function") {
+        log("INCOMPATÍVEL: WeakRef não disponível.");
+        return;
+    }
+
+    if (typeof WeakRef.prototype.deref !== "function") {
+        log("INCOMPATÍVEL: WeakRef.deref não disponível.");
+        return;
+    }
+
+    const prev = loadState();
+
+    let start = 20;
+
+    if (prev && prev.stage === "running") {
+        log(
+            "Execução anterior interrompida: ghosts=" +
+            prev.ghosts + ", pumps=" + prev.pumps
+        );
+
+        start = prev.ghosts + 10;
+    }
+
+    if (prev && prev.stage === "preparing") {
+        log(
+            "Preparação anterior interrompida: ghosts=" +
+            prev.ghosts
+        );
+
+        start = prev.ghosts;
+    }
+
+    for (let ghosts = start; ghosts <= 100; ghosts += 10)
+        await runGroup(ghosts);
+
+    saveState({ stage: "finished" });
+
+    log("Fim da varredura.");
+    log("Sem crash não significa ausência de UAF.");
+})();
 </script>
 </body>
+</html>
