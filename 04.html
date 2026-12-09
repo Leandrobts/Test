@@ -1,34 +1,144 @@
 <!DOCTYPE html>
 <html>
-
+<head><meta charset="utf-8"><title>IO race v3</title></head>
 <body>
-<!--
-  IntersectionObserver::isReachableFromOpaqueRoots — data race UAF
-  PS4 FW 13.50 / 13.52  (AppleWebKit/605.1.15, Orbis/FreeBSD)
-
-  CADEIA CONFIRMADA:
-    JSIntersectionObserverOwner::isReachableFromOpaqueRoots()   [GC helper thread]
-      → IntersectionObserver::isReachableFromOpaqueRoots()      [sem lock]
-        → itera m_observationTargets (Vector<WeakPtr<Element>>) [128 entradas]
-
-    main thread → appendQueuedEntry() / callback → o.observe()
-      → Vector::append() → size 128 == capacity 128 → REALLOC
-        → buffer antigo liberado enquanto GC thread ainda lê → UAF
-
-  POR QUE O POC ANTERIOR FALHOU:
-    - pins ficavam em waves[] durante a mutação → fortemente referenciados
-      → JSC marca célula como preta antes do Weak Sets sweep → isReachableFromOpaqueRoots NÃO é chamado
-    - walkers eram fracamente referenciados, mas nunca mais mutados após setup
-    → nunca ocorreu: container mutado ∩ observer no caminho de Weak Sets
-
-  CORREÇÃO AQUI:
-    - Observer NÃO é armazenado em nenhuma variável JS após a IIFE
-    - Callback usa 'o' como PARÂMETRO (não closure) → não mantém obs vivo entre tasks
-    - Entre tasks: observer = fracamente referenciado → isReachableFromOpaqueRoots É chamado
-    - Dentro do callback: o.observe(extraEl) → Vector realloc → race
--->
+<pre id="log" style="font:12px monospace;white-space:pre-wrap"></pre>
 <script>
-    document.body.textContent = 'IO: ' + typeof IntersectionObserver;
+/*
+ * IntersectionObserver container race — v3 (diagnóstico + race)
+ *
+ * Alvo: IntersectionObserver::isReachableFromOpaqueRoots (GC helper, via
+ * JSIntersectionObserverOwner, CustomIsReachable) × main thread:
+ *   - observe()           → m_observationTargets.append  (realloc)
+ *   - rendering/appendQueuedEntry → m_pendingTargets.append (realloc storm)
+ *   - takeRecords()/notify → move de m_pendingTargets, free ao fim de notify
+ *
+ * MODO
+ *   'detached' : observers só com alvos detachados. Hipótese: loop 1 de
+ *                isReachableFromOpaqueRoots percorre tudo e chega a
+ *                m_pendingTargets (loop 2). RISCO: alvos detachados podem
+ *                virar opaque root via visitAdditionalChildren; nesse caso o
+ *                loop sai cedo e a race não ocorre. Não verificado.
+ *   'live'     : controle — observe() dentro do callback, com alvo conectado.
+ *
+ * Nada é guardado em variáveis JS após a criação (observer e alvos ficam
+ * apenas em estruturas nativas), para que o wrapper fique fracamente referenciado.
+ */
+
+const MODE      = 'detached';  // 'detached' | 'live'
+const WAVE_OBS  = 48;          // observers por onda
+const WAVE_TGT  = 384;         // alvos por observer
+const TICKS     = 600;         // ondas totais
+const TICK_MS   = 16;          // ~1 frame
+const GC_ALLOC  = 60000;       // pressão de GC por tick
+
+const logEl = document.getElementById('log');
+const C = { ticks: 0, callbacks: 0, entries: 0, observes: 0, errors: 0 };
+let lastErr = '';
+
+function render(extra) {
+    logEl.textContent =
+        'MODE=' + MODE + '\n' +
+        'typeof IntersectionObserver = ' + (typeof IntersectionObserver) + '\n' +
+        'ticks=' + C.ticks + ' callbacks=' + C.callbacks +
+        ' entries=' + C.entries + ' observes=' + C.observes +
+        ' errors=' + C.errors + '\n' +
+        (lastErr ? 'lastError: ' + lastErr + '\n' : '') +
+        (extra || '');
+}
+
+window.addEventListener('error', e => {
+    C.errors++;
+    lastErr = (e.message || String(e.error));
+    render();
+});
+window.addEventListener('unhandledrejection', e => {
+    C.errors++;
+    lastErr = String(e.reason);
+    render();
+});
+
+if (typeof IntersectionObserver !== 'function') {
+    render('IntersectionObserver indisponível: feature desligada neste build.\n');
+} else {
+    // Ancora de viewport para o modo 'live': elementos conectados que cruzam o limiar.
+    const anchor = document.createElement('div');
+    anchor.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;overflow:visible';
+    document.body.appendChild(anchor);
+
+    let flip = false;
+    const liveEls = [];
+    for (let i = 0; i < 16; i++) {
+        const el = document.createElement('div');
+        el.style.cssText = 'position:absolute;width:1px;height:3px;left:' + (i * 2) + 'px;top:-3px';
+        anchor.appendChild(el);
+        liveEls.push(el);
+    }
+    function toggleLive() {
+        flip = !flip;
+        const top = flip ? '1px' : '-3px';
+        for (const el of liveEls) el.style.top = top;
+    }
+
+    // Cria um observer e o solta: nada além do próprio observer, do callback
+    // e do vetor nativo de alvos mantém referência. Nenhum array JS guarda alvos.
+    function makeObserver(mode, idx) {
+        const obs = new IntersectionObserver(function (entries, o) {
+            C.callbacks++;
+            C.entries += entries.length;
+            if (MODE === 'live') {
+                // Controle: mutação no callback. Alvo novo conectado.
+                const e = anchor.appendChild(document.createElement('div'));
+                o.observe(e);
+                C.observes++;
+            }
+        }, { threshold: [0] });
+
+        if (mode === 'detached') {
+            // Documento sem janela: elementos não ficam conectados.
+            const doc = document.implementation.createHTMLDocument('');
+            for (let j = 0; j < WAVE_TGT; j++) {
+                const d = doc.body.appendChild(doc.createElement('div'));
+                obs.observe(d);
+                C.observes++;
+            }
+        } else {
+            // Modo live: alvos conectados (um de controle + vários).
+            for (let j = 0; j < WAVE_TGT; j++) {
+                const d = anchor.appendChild(document.createElement('div'));
+                obs.observe(d);
+                C.observes++;
+            }
+        }
+        return obs;
+    }
+
+    function gcPressure() {
+        const a = new Array(GC_ALLOC);
+        for (let i = 0; i < GC_ALLOC; i++) a[i] = { i };
+    }
+
+    function tick() {
+        if (C.ticks >= TICKS) {
+            render('FIM — ' + TICKS + ' ondas sem exceção não tratada.\n');
+            return;
+        }
+        C.ticks++;
+
+        // Onda: observers criados e soltos (fracamente referenciados depois).
+        for (let k = 0; k < WAVE_OBS; k++) makeObserver(MODE, k);
+
+        // Pressão para iniciar um ciclo de GC Concurrent perto do próximo frame.
+        gcPressure();
+
+        // Alterna alvos conectados (dispara intersecção no modo live).
+        toggleLive();
+
+        render();
+        requestAnimationFrame(() => setTimeout(tick, TICK_MS));
+    }
+    tick();
+}
 </script>
 </body>
 </html>
