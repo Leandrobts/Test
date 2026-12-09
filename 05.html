@@ -1,127 +1,78 @@
 <!DOCTYPE html>
-<html>
-<head><meta charset="utf-8"><title>IO race v3.1</title></head>
 <body>
-<pre id="log" style="font:12px monospace;white-space:pre-wrap"></pre>
 <script>
-/*
- * v3.1 — correção do ReferenceError ("flip") observado no v3.
- * Estado agora fica num objeto no escopo do script, e o loop continua
- * mesmo se uma onda lançar exceção (try/finally).
- *
- * MODE 'detached': observers só com alvos sem renderer (hipótese: loop 1 de
- *   isReachableFromOpaqueRoots chega a m_pendingTargets). Não verificado.
- * MODE 'live': controle, observe() dentro do callback.
- */
-
-const MODE     = 'detached';
-const WAVE_OBS = 32;
-const WAVE_TGT = 384;
-const TICKS    = 600;
-const TICK_MS  = 16;
-const GC_ALLOC = 60000;
-
-const S = {
-    ticks: 0, callbacks: 0, entries: 0, observes: 0, errors: 0,
-    lastErr: '', flip: false, anchor: null, liveEls: []
-};
-
-const logEl = document.getElementById('log');
-
-function render(extra) {
-    logEl.textContent =
-        'MODE=' + MODE + '\n' +
-        'typeof IntersectionObserver = ' + (typeof IntersectionObserver) + '\n' +
-        'ticks=' + S.ticks + ' callbacks=' + S.callbacks +
-        ' entries=' + S.entries + ' observes=' + S.observes +
-        ' errors=' + S.errors + '\n' +
-        (S.lastErr ? 'lastError: ' + S.lastErr + '\n' : '') +
-        (extra || '');
-}
-
-function noteError(err) {
-    S.errors++;
-    S.lastErr = String(err && err.message ? err.message : err);
-    render();
-}
-
-window.addEventListener('error', e => noteError(e.error || e.message));
-window.addEventListener('unhandledrejection', e => noteError(e.reason));
-
-function setupTargets() {
-    const anchor = document.createElement('div');
-    anchor.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;overflow:visible';
-    document.body.appendChild(anchor);
-    S.anchor = anchor;
-    for (let i = 0; i < 16; i++) {
-        const el = document.createElement('div');
-        el.style.cssText = 'position:absolute;width:1px;height:3px;left:' + (i * 2) + 'px;top:-3px';
-        anchor.appendChild(el);
-        S.liveEls.push(el);
+function gc() {
+    function gcRec(n) {
+          if (n < 1)
+              return {};
+          var temp = {i: "ab" + i + (i / 100000)};
+          temp += "foo";
+          gcRec(n-1);
     }
+    for (var i = 0; i < 10000; i++)
+    gcRec(10);
 }
 
-function toggleLive() {
-    S.flip = !S.flip;
-    const top = S.flip ? '1px' : '-3px';
-    for (let i = 0; i < S.liveEls.length; i++) S.liveEls[i].style.top = top;
+
+function gc() {
+
+       for (let i = 0; i < 10000; i++)
+
+        new String("abc");
+
 }
 
-function makeObserver() {
-    const obs = new IntersectionObserver(function (entries, o) {
-        S.callbacks++;
-        S.entries += entries.length;
-        if (MODE === 'live') {
-            const e = S.anchor.appendChild(document.createElement('div'));
-            o.observe(e);
-            S.observes++;
-        }
-    }, { threshold: [0] });
+function setup(ghosts, pumps) {
+    const host = document.body.appendChild(document.createElement('div'));
+    const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
 
-    if (MODE === 'detached') {
-        const doc = document.implementation.createHTMLDocument('');
-        for (let j = 0; j < WAVE_TGT; j++) {
-            obs.observe(doc.body.appendChild(doc.createElement('div')));
-            S.observes++;
-        }
-    } else {
-        for (let j = 0; j < WAVE_TGT; j++) {
-            obs.observe(S.anchor.appendChild(document.createElement('div')));
-            S.observes++;
-        }
-    }
+    const targetSlot = shadowRoot.appendChild(document.createElement('slot'));
+    const otherSlot = shadowRoot.appendChild(document.createElement('slot'));
+    const childA = host.appendChild(document.createElement('span'));
+    const childB = host.appendChild(document.createElement('span'));
+    targetSlot.assign(childA);
+    otherSlot.assign(childB);
+
+    // Insert and remove ghost slots so m_slots accumulates entries whose WeakPtr keys go null after GC.
+    for (let i = 0; i < ghosts; ++i)
+        shadowRoot.appendChild(document.createElement('slot')).remove();
+
+    return { host, targetSlot, pumps };
 }
 
-function gcPressure() {
-    const a = new Array(GC_ALLOC);
-    for (let i = 0; i < GC_ALLOC; i++) a[i] = { i: i };
+function trigger({ host, targetSlot, pumps }) {
+    // Advance the WeakHashMap operation counter toward its amortized-cleanup threshold.
+    for (let i = 0; i < pumps; ++i)
+        targetSlot.assignedNodes();
+
+    // Reassigning targetSlot tears down renderers; the composed-tree iterator visits otherSlot,
+    // re-enters assignedNodesForSlot, and may trigger a rehash that frees the bucket array.
+    targetSlot.assign(host.appendChild(document.createElement('span')));
+    host.remove();
 }
 
-function tick() {
-    try {
-        if (S.ticks >= TICKS) {
-            render('FIM — ' + TICKS + ' ondas.\n');
-            return;
-        }
-        S.ticks++;
-        for (let k = 0; k < WAVE_OBS; k++) makeObserver();
-        gcPressure();
-        toggleLive();
-    } catch (err) {
-        noteError(err);
-    } finally {
-        render();
-        if (S.ticks < TICKS)
-            requestAnimationFrame(() => setTimeout(tick, TICK_MS));
-    }
-}
+// Each case uses its own shadow root (its own m_slots), and GC only nulls the ghost WeakPtr keys
+// without touching the operation counter, so building every case before a single GCController.collect()
+// is equivalent to collecting per case but avoids ~1000 separate full GCs.
+//
+// The reentrant rehash fires when the WeakHashMap operation counter crosses its amortized-cleanup
+// threshold, which is reset to 2 * table size after each cleanup. With ~ghosts entries in the table
+// that threshold sits near 2 * ghosts, so sweep a band of pump counts bracketing it.
+const cases = [];
+for (let ghosts = 20; ghosts <= 100; ghosts += 10)
+    for (let pumps = ghosts; pumps <= ghosts * 3; ++pumps)
+        cases.push(setup(ghosts, pumps));
 
-if (typeof IntersectionObserver !== 'function') {
-    render('IntersectionObserver indisponível neste build.\n');
-} else {
-    setupTargets();
-    tick();
-}
+gc();
+
+// One layout pass gives every host a renderer so tearDownRenderersAfterSlotChange traverses the
+// composed tree. Doing it once up front (rather than per case) avoids O(n^2) relayout, since each
+// host.remove() below would otherwise re-dirty the document for the next case's forced layout.
+document.body.offsetHeight;
+
+for (const testCase of cases)
+    trigger(testCase);
+
+document.body.textContent = 'This test passes if it does not crash.';
 </script>
 </body>
-</html>
