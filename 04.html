@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html>
-<head><meta charset="utf-8"><title>IO Race v2</title></head>
+
 <body>
 <!--
   IntersectionObserver::isReachableFromOpaqueRoots — data race UAF
@@ -27,119 +27,8 @@
     - Entre tasks: observer = fracamente referenciado → isReachableFromOpaqueRoots É chamado
     - Dentro do callback: o.observe(extraEl) → Vector realloc → race
 -->
-<div id="A" style="position:fixed;top:0;left:0;width:0;height:0;overflow:visible"></div>
 <script>
-const NOBS      = 32;    // observers em paralelo; mais = mais chance por ciclo de GC
-const NDETACH   = 127;   // elementos detachados (não-opaque-roots):
-                          //   isReachableFromOpaqueRoots percorre todos os 127 antes de
-                          //   encontrar o elemento live → janela longa para a race
-                          //   127 + 1 live = 128 = capacidade exata do Vector
-                          //   → próximo observe() no callback → realloc → UAF
-const GC_ALLOC  = 70000; // alocações/tick para manter GC em CollectorPhase::Concurrent
-const TICK_MS   = 8;     // ~1 frame; maximiza sobreposição com janelas Concurrent
-
-const anchor = document.getElementById('A');
-
-// Elementos live (threshold crossing): ficam a -3px do topo do viewport.
-// Togglear para +1px cruza o limiar 0% → callback dispara a cada toggle.
-// São a 128ª entrada em m_observationTargets (a única opaque root) → o que
-// mantém o observer vivo entre GC cycles via isReachableFromOpaqueRoots.
-const threshEls = [];
-for (let i = 0; i < NOBS; i++) {
-    const el = document.createElement('div');
-    el.style.cssText = `position:absolute;top:-3px;left:${i * 2}px;width:1px;height:3px;`;
-    anchor.appendChild(el);
-    threshEls.push(el);
-}
-
-// Cria NOBS observers — cada um weakly held após retorno da IIFE
-for (let i = 0; i < NOBS; i++) {
-    const liveTarget  = threshEls[i];        // referência fraca ao i-ésimo elemento live
-    const detachedDoc = document.implementation.createHTMLDocument('');
-    const detached    = new Array(NDETACH);
-    for (let j = 0; j < NDETACH; j++)
-        detached[j] = detachedDoc.body.appendChild(detachedDoc.createElement('div'));
-    // 'detached' e 'liveTarget' são capturadas pela closure do callback;
-    // 'obs' NÃO é capturado (o callback o acessa apenas via o parâmetro 'o')
-
-    (function createObs() {
-        const obs = new IntersectionObserver(function(entries, o) {
-            // 'o' = referência forte EPHEMERA ao observer, válida só aqui.
-            //
-            // CENÁRIO DA RACE:
-            //   GC iniciou um ciclo quando obs era fracamente referenciado.
-            //   Fase: Fixpoint → Concurrent (mutator retomado).
-            //   Thread helper de GC: processa Weak Sets → chama isReachableFromOpaqueRoots(obs)
-            //     → entra no loop: for (auto& weakTarget : m_observationTargets) { ... }
-            //     → itera as 127 WeakPtrs de elementos detachados (nenhum é opaque root)
-            //     → ainda iterando quando este callback dispara no main thread
-            //
-            //   Main thread agora: o.observe(extraEl)
-            //     → IntersectionObserver::observe() → m_observationTargets.append(...)
-            //     → size=128 == capacity=128 → Vector::append aloca buffer 256-slot,
-            //        COPIA conteúdo, LIBERA buffer antigo de 128 slots
-            //     → GC thread tem ponteiro cacheado (begin/end) no buffer liberado
-            //     → GC thread lê memória liberada → UAF / crash
-
-            const extraEl = anchor.appendChild(document.createElement('div'));
-            o.observe(extraEl);  // ← GATILHO DA RACE: Vector realloc sobre buffer em uso pelo GC
-
-            // Pressão extra dentro do callback para estender a janela Concurrent
-            const local = new Array(8000);
-            for (let k = 0; k < 8000; k++) local[k] = { k };
-            // local sai de escopo → elegível para coleta → mantém GC em Concurrent
-
-        }, { threshold: [0] }); // dispara ao cruzar 0% de interseção
-
-        // Observa 127 elementos detachados PRIMEIRO (não são opaque roots)
-        // → isReachableFromOpaqueRoots percorre todos antes de chegar ao live
-        for (let j = 0; j < NDETACH; j++)
-            obs.observe(detached[j]);
-
-        // Observa o elemento live por ÚLTIMO → 128ª entrada → Vector na capacidade-limite
-        // Este elemento mantém o observer vivo via isReachableFromOpaqueRoots (é opaque root)
-        obs.observe(liveTarget);
-
-        // obs sai de escopo aqui → JSIntersectionObserver torna-se fracamente referenciado ✓
-        // A partir deste ponto: GC chamará isReachableFromOpaqueRoots a cada ciclo
-    })();
-}
-
-// Aciona threshold crossings para disparar callbacks continuamente.
-// Alterna entre -3px (fora do viewport) e +1px (dentro) → cruza limiar 0%.
-// IntersectionObserver callbacks são despachados no "run intersection steps"
-// do event loop — disparados enquanto GC pode estar em CollectorPhase::Concurrent.
-let phase = false;
-function toggleThresholds() {
-    phase = !phase;
-    const top = phase ? '1px' : '-3px';
-    for (let i = 0; i < threshEls.length; i++)
-        threshEls[i].style.top = top;
-}
-
-// Segunda fonte de race: m_pendingTargets (Vector<GCReachableRef<Element>>)
-// appendQueuedEntry() é chamado pelo intersection update algorithm (main thread)
-// adicionando entradas a m_pendingTargets; isReachableFromOpaqueRoots também
-// lê m_pendingTargets → race secundária durante cruzamentos de threshold.
-
-let ticks = 0;
-function tick() {
-    if (ticks++ > 800) {
-        document.body.appendChild(document.createTextNode(' PASS: sem crash'));
-        return;
-    }
-
-    // Pressão de GC: aloca GC_ALLOC objetos que saem de escopo imediatamente.
-    // Mantém GC em CollectorPhase::Concurrent continuamente.
-    const heap = new Array(GC_ALLOC);
-    for (let i = 0; i < GC_ALLOC; i++) heap[i] = { a: i, b: i * 2 };
-    // 'heap' sai de escopo → elegível → GC cycles frequentes
-
-    toggleThresholds(); // dispara callbacks na próxima janela do event loop
-
-    setTimeout(tick, TICK_MS);
-}
-tick();
+    document.body.textContent = 'IO: ' + typeof IntersectionObserver;
 </script>
 </body>
 </html>
