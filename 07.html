@@ -1,87 +1,157 @@
 <!DOCTYPE html>
 <html>
-<head><meta charset="utf-8"><title>IO Race v2</title></head>
+<head>
+<meta charset="utf-8">
+<title>06 ManualSlotAssignment probe</title>
+</head>
 <body>
-<div id="A"></div>
+<pre id="out" style="font:12px monospace; white-space:pre-wrap"></pre>
 <script>
-const NOBS = 32;
-const NDETACH = 127;
-const TICK_MS = 15;
-const MAX_TICKS = 400;
+"use strict";
 
-const anchor = document.getElementById("A");
+const out = document.getElementById('out');
+const KEY = 'probe06';
+function log(s) { out.textContent += s + "\n"; }
+const tick = () => new Promise(r => setTimeout(r, 0));
 
-function gc() {
-  function gcRec(n) {
-    if (n < 1)
-      return {};
-    var temp = { i: "ab" + i + (i / 100000) };
-    temp += "foo";
-    gcRec(n - 1);
-  }
-  for (var i = 0; i < 10000; i++)
-    gcRec(10);
+// Um crash reinicia a página. O progresso é salvo antes de cada caso,
+// para que a próxima carga mostre o último caso executado.
+function saveState(state) {
+    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {}
+}
+function loadState() {
+    try { return JSON.parse(localStorage.getItem(KEY)) || null; } catch (e) { return null; }
 }
 
-const threshEls = [];
-for (let i = 0; i < NOBS; i++) {
-  const el = document.createElement("div");
-  el.textContent = "t" + i;
-  anchor.appendChild(el);
-  threshEls.push(el);
+// --- GC ---------------------------------------------------------------
+// PLACEHOLDER: substituir pelo force-gc-ps4.js validado (forceGCSync).
+// A função abaixo só pressiona memória e confirma a coleta com um canário WeakRef.
+// Não usa gc.js: a segunda declaração de gc() sobrescrevia a primeira e nenhuma
+// das duas anulou as chaves dos ghosts no PS4.
+function pressure() {
+    const keep = [];
+    for (let i = 0; i < 32; i++)
+        keep.push(new Float64Array(131072)); // ~16 MiB
+    return keep.length;
 }
 
-for (let i = 0; i < NOBS; i++) {
-  const liveTarget = threshEls[i];
-  const detachedDoc = document.implementation.createHTMLDocument("");
-  const detached = new Array(NDETACH);
-  for (let j = 0; j < NDETACH; j++)
-    detached[j] = detachedDoc.body.appendChild(detachedDoc.createElement("div"));
-
-  (function createObs() {
-    const obs = new IntersectionObserver(function(entries, o) {
-      const extraEl = anchor.appendChild(document.createElement("div"));
-      o.observe(extraEl);
-      if (entries.length > 0 && i % 4 === 0)
-        o.unobserve(extraEl);
-    }, { threshold: [0] });
-
-    for (let j = 0; j < NDETACH; j++)
-      obs.observe(detached[j]);
-
-    obs.observe(liveTarget);
-  })();
-}
-
-let toggle = false;
-function mutateTargets() {
-  toggle = !toggle;
-  for (let i = 0; i < threshEls.length; i++) {
-    const el = threshEls[i];
-    if (toggle && el.parentNode) {
-      el.parentNode.removeChild(el);
-    } else if (!toggle && !el.parentNode) {
-      anchor.appendChild(el);
+// Retorna em quantas rodadas o canário foi coletado, ou -1 se não foi.
+async function forceGC(maxRounds = 20) {
+    let canary;
+    (() => { canary = new WeakRef({}); })();
+    await tick(); // o canário deixa de ser mantido pelo job atual
+    for (let round = 1; round <= maxRounds; round++) {
+        pressure();
+        await tick();
+        if (canary.deref() === undefined)
+            return round;
     }
-  }
+    return -1;
 }
 
-let ticks = 0;
-function tick() {
-  if (ticks++ > MAX_TICKS) {
-    gc();
-    document.body.appendChild(document.createTextNode("PASS: sem crash"));
-    return;
-  }
+// --- Casos -------------------------------------------------------------
+function setup(ghosts, pumps) {
+    const host = document.body.appendChild(document.createElement('div'));
+    const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
 
-  mutateTargets();
-  if (ticks % 4 === 0)
-    gc();
+    const targetSlot = shadowRoot.appendChild(document.createElement('slot'));
+    const otherSlot = shadowRoot.appendChild(document.createElement('slot'));
+    const childA = host.appendChild(document.createElement('span'));
+    const childB = host.appendChild(document.createElement('span'));
+    targetSlot.assign(childA);
+    otherSlot.assign(childB);
 
-  setTimeout(tick, TICK_MS);
+    // Ghosts: entram em m_slots via addSlotElementByName e depois saem da árvore.
+    const ghostRefs = [];
+    for (let i = 0; i < ghosts; i++) {
+        const ghost = shadowRoot.appendChild(document.createElement('slot'));
+        ghost.remove();
+        ghostRefs.push(new WeakRef(ghost));
+    }
+
+    // Sinal observável: slotchange disparado em targetSlot/otherSlot.
+    // A leitura de effectiveCurrent após o rehash pode alterar a decisão em
+    // scheduleSlotChangeEventIfNeeded, então a contagem pode divergir do controle.
+    const counter = { slotchange: 0 };
+    const onSlotchange = () => { counter.slotchange++; };
+    targetSlot.addEventListener('slotchange', onSlotchange);
+    otherSlot.addEventListener('slotchange', onSlotchange);
+
+    return { host, targetSlot, pumps, ghosts, ghostRefs, counter };
 }
 
-tick();
+function trigger(c) {
+    saveState({ stage: 'running', ghosts: c.ghosts, pumps: c.pumps });
+
+    // Cada assignedNodes() faz m_slots.ensure e conta para o limiar de limpeza.
+    for (let i = 0; i < c.pumps; i++)
+        c.targetSlot.assignedNodes();
+
+    // Reatribuir dispara tearDownRenderersAfterSlotChange; o ComposedTreeIterator
+    // chega em otherSlot e chama assignedNodes(), que pode reidratar m_slots.
+    c.targetSlot.assign(c.host.appendChild(document.createElement('span')));
+    c.host.remove();
+}
+
+// --- Execução ----------------------------------------------------------
+async function runGroup(ghosts) {
+    saveState({ stage: 'running', ghosts, pumps: -1 }); // pumps -1: fase de setup/GC
+
+    // pumps = 0 é o controle do grupo; depois, a faixa que cerca o limiar.
+    const pumpValues = [0];
+    for (let p = ghosts; p <= ghosts * 3; p++)
+        pumpValues.push(p);
+
+    const cases = pumpValues.map(p => setup(ghosts, p));
+    await tick(); // flush dos slotchange de setup, antes de zerar os contadores
+    for (const c of cases)
+        c.counter.slotchange = 0;
+
+    const rounds = await forceGC();
+    const totalGhosts = ghosts * cases.length;
+    const alive = cases.reduce((n, c) => n + c.ghostRefs.filter(r => r.deref() !== undefined).length, 0);
+
+    let msg = `ghosts=${ghosts}: canário coletado na rodada ${rounds}, ghosts vivos=${alive}/${totalGhosts}`;
+    if (rounds < 0 || alive === totalGhosts) {
+        log(msg + '  [GC não coletou: grupo inválido, pulando]');
+        saveState({ stage: 'idle' });
+        return;
+    }
+    log(msg);
+
+    // Um layout dá renderer aos hosts; sem renderer, tearDownRenderersAfterSlotChange retorna cedo.
+    document.body.offsetHeight;
+
+    for (const c of cases)
+        trigger(c);
+
+    await tick();
+    await tick();
+
+    const base = cases[0].counter.slotchange;
+    const deviations = cases.slice(1)
+        .filter(c => c.counter.slotchange !== base)
+        .map(c => `p${c.pumps}=${c.counter.slotchange}`);
+    log(`  controle(p0)=${base}; desvios: ${deviations.length ? deviations.join(' ') : 'nenhum'}`);
+
+    saveState({ stage: 'idle' });
+}
+
+(async () => {
+    const prev = loadState();
+    let start = 20;
+    if (prev && prev.stage === 'running') {
+        const where = prev.pumps < 0 ? 'fase de setup/GC' : `pumps=${prev.pumps}`;
+        log(`Execução anterior interrompida (provável crash): ghosts=${prev.ghosts}, ${where}. Continuando no grupo seguinte.`);
+        start = prev.ghosts + 10;
+    }
+
+    for (let g = start; g <= 100; g += 10)
+        await runGroup(g);
+
+    saveState({ stage: 'finished' });
+    log('Fim da varredura. Desvios em relação ao controle indicam que o caminho foi exercitado.');
+})();
 </script>
 </body>
 </html>
