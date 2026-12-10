@@ -1,56 +1,260 @@
-<!DOCTYPE html>
+<!doctype html>
 <html>
+<head>
+<meta charset="utf-8">
+<title>PS4 Worker &amp; Context Diagnostics</title>
+</head>
 <body>
-<button onclick="testThen()">test FontFaceSet.then</button>
-<pre id="out"></pre>
+<button id="btnKeys" type="button">1. Inspecionar chaves (Window &amp; Worker)</button>
+<button id="btnApis" type="button">2. Cruzar APIs async + terminate()</button>
+<button id="btnBlob" type="button">3. Isolar Blob / FormData + terminate()</button>
+<button id="btnClear" type="button">Limpar log</button>
+<pre id="log"></pre>
+
 <script>
-const out = document.getElementById("out");
-const log = s => out.textContent += s + "\n";
+(function () {
+  var logEl = document.getElementById("log");
 
-let keep = [];
-function gc() {
-  keep = [];
-  for (let i = 0; i < 64; i++) keep.push(new ArrayBuffer(1024 * 1024));
-  (function rec(n) { if (n > 0) rec(n - 1); })(32);
-  keep = [];
-}
+  function log(msg) {
+    logEl.textContent += msg + "\n";
+  }
 
-function testThen() {
-  out.textContent = "";
-  let hits = 0;
-  let reentry = false;
-
-  const orig = Object.getOwnPropertyDescriptor(FontFaceSet.prototype, "then");
-  Object.defineProperty(FontFaceSet.prototype, "then", {
-    configurable: true,
-    get() {
-      hits++;
-      log("then getter hit #" + hits);
-      if (orig) Object.defineProperty(FontFaceSet.prototype, "then", orig);
-      else delete FontFaceSet.prototype.then;
-
-      if (!reentry) {
-        reentry = true;
-        document.fonts.add(new FontFace("T" + Date.now(), 'local("Helvetica")'));
-        gc();
-        reentry = false;
-      }
-      return undefined;
+  function gc() {
+    for (var i = 0; i < 64; i++) {
+      var arr = new Array(2048);
+      arr[0] = i;
     }
-  });
+  }
 
-  const ff = new FontFace("ProbeFont", 'local("Helvetica")');
-  document.fonts.add(ff);
-  ff.load().catch(() => {});
+  function collectKeys(obj) {
+    var out = [];
+    var seen = {};
+    var cur = obj;
+    var depth = 0;
+    while (cur && depth < 8) {
+      var names = Object.getOwnPropertyNames(cur);
+      for (var i = 0; i < names.length; i++) {
+        var k = names[i];
+        if (!seen[k]) {
+          seen[k] = true;
+          out.push(k);
+        }
+      }
+      cur = Object.getPrototypeOf(cur);
+      depth++;
+    }
+    out.sort();
+    return out;
+  }
 
-  const readyP = document.fonts.ready;
-  log("status=" + document.fonts.status + " ready=" + Boolean(readyP));
+  function makeWorkerBlob(code) {
+    var blob = new Blob([code], { type: "application/javascript" });
+    var url = URL.createObjectURL(blob);
+    return { worker: new Worker(url), url: url };
+  }
 
-  setTimeout(() => {
-    gc();
-    log("final hits=" + hits + " status=" + document.fonts.status);
-  }, 50);
-}
+  document.getElementById("btnClear").onclick = function () {
+    logEl.textContent = "";
+  };
+
+  // 1. Inspecionar chaves de navigator na Window e no Worker
+  document.getElementById("btnKeys").onclick = function () {
+    log("=== [1] Chaves de navigator e self ===");
+    try {
+      var winNavKeys = collectKeys(window.navigator);
+      var winSelfKeys = Object.getOwnPropertyNames(window).sort();
+      log("Window.navigator (" + winNavKeys.length + "): " + winNavKeys.join(", "));
+      log("Window own keys (" + winSelfKeys.length + "): " + winSelfKeys.join(", "));
+    } catch (e) {
+      log("Window inspect error: " + e);
+    }
+
+    var code = [
+      "function collect(o) {",
+      "  var r = [], s = {}, c = o, d = 0;",
+      "  while (c && d < 8) {",
+      "    var n = Object.getOwnPropertyNames(c);",
+      "    for (var i = 0; i < n.length; i++) { if (!s[n[i]]) { s[n[i]] = 1; r.push(n[i]); } }",
+      "    c = Object.getPrototypeOf(c); d++;",
+      "  }",
+      "  return r.sort();",
+      "}",
+      "self.onmessage = function() {",
+      "  var navK = self.navigator ? collect(self.navigator) : [];",
+      "  var selfK = Object.getOwnPropertyNames(self).sort();",
+      "  postMessage({ navK: navK, selfK: selfK, locProto: self.location ? self.location.protocol : 'none' });",
+      "};"
+    ].join("\n");
+
+    var bundle = makeWorkerBlob(code);
+    bundle.worker.onmessage = function (ev) {
+      var d = ev.data || {};
+      log("Worker location.protocol: " + d.locProto);
+      log("Worker.navigator (" + (d.navK ? d.navK.length : 0) + "): " + (d.navK ? d.navK.join(", ") : ""));
+      log("Worker own keys (" + (d.selfK ? d.selfK.length : 0) + "): " + (d.selfK ? d.selfK.join(", ") : ""));
+      bundle.worker.terminate();
+      URL.revokeObjectURL(bundle.url);
+    };
+    bundle.worker.onerror = function (err) {
+      log("Worker error: " + (err && err.message ? err.message : err));
+      URL.revokeObjectURL(bundle.url);
+    };
+    bundle.worker.postMessage(1);
+  };
+
+  // 2. Cruzar APIs expostas com postTaskTo / Worker + terminate()
+  document.getElementById("btnApis").onclick = function () {
+    log("=== [2] APIs async no Worker + terminate() ===");
+    var workerCode = [
+      "self.onmessage = function(ev) {",
+      "  var mode = ev.data;",
+      "  if (mode === 'crypto' && self.crypto && self.crypto.subtle && typeof self.crypto.subtle.digest === 'function') {",
+      "    var buf = new Uint8Array(4096);",
+      "    for (var i = 0; i < buf.length; i++) buf[i] = i & 0xff;",
+      "    self.crypto.subtle.digest('SHA-256', buf).then(function() {",
+      "      postMessage({ done: 'crypto' });",
+      "    }, function() {});",
+      "  }",
+      "  if (mode === 'fetchBlob') {",
+      "    var b = new Blob([new Uint8Array(4096)]);",
+      "    if (typeof self.fetch === 'function') {",
+      "      fetch(URL.createObjectURL(b)).then(function(r) { return r.arrayBuffer(); }).then(function() {",
+      "        postMessage({ done: 'fetchBlob' });",
+      "      }, function() {});",
+      "    }",
+      "  }",
+      "  postMessage({ started: mode });",
+      "};"
+    ].join("\n");
+
+    var blob = new Blob([workerCode], { type: "application/javascript" });
+    var url = URL.createObjectURL(blob);
+    var modes = ["crypto", "fetchBlob"];
+    var rounds = 20;
+    var step = 0;
+
+    function runStep() {
+      if (step >= rounds) {
+        URL.revokeObjectURL(url);
+        gc();
+        log("Concluido [2]: " + rounds + " iteracoes sem travar o loop.");
+        return;
+      }
+      var m = modes[step % modes.length];
+      var w = new Worker(url);
+      var delay = (step % 4) * 2;
+      w.onmessage = function (ev) {
+        if (ev.data && ev.data.started) {
+          setTimeout(function () {
+            w.terminate();
+            step++;
+            runStep();
+          }, delay);
+        }
+      };
+      w.onerror = function () {
+        w.terminate();
+        step++;
+        runStep();
+      };
+      w.postMessage(m);
+      if (step % 5 === 0) {
+        log("Iteracao " + step + " (" + m + ", delay=" + delay + "ms)");
+      }
+    }
+
+    runStep();
+  };
+
+  // 3. Isolar Blob / FormData + terminate() em diferentes momentos
+  document.getElementById("btnBlob").onclick = function () {
+    log("=== [3] Isolar Blob / FormData + terminate() ===");
+    var workerCode = [
+      "self.onmessage = function(ev) {",
+      "  var seq = ev.data;",
+      "  var payload = new Uint8Array(8192);",
+      "  for (var i = 0; i < payload.length; i++) payload[i] = (i + seq) & 0xff;",
+      "  var blob = new Blob([payload], { type: 'application/octet-stream' });",
+      "  var bUrl = URL.createObjectURL(blob);",
+      "  if (typeof FormData === 'function') {",
+      "    var fd = new FormData();",
+      "    fd.append('chunk', blob, 'chunk.bin');",
+      "  }",
+      "  if (typeof self.fetch === 'function') {",
+      "    fetch(bUrl).then(function(resp) {",
+      "      return resp.blob();",
+      "    }).then(function(outBlob) {",
+      "      URL.revokeObjectURL(bUrl);",
+      "      postMessage({ seq: seq, size: outBlob.size });",
+      "    }, function() {",
+      "      URL.revokeObjectURL(bUrl);",
+      "    });",
+      "  } else {",
+      "    URL.revokeObjectURL(bUrl);",
+      "    postMessage({ seq: seq, noFetch: true });",
+      "  }",
+      "};"
+    ].join("\n");
+
+    var blob = new Blob([workerCode], { type: "application/javascript" });
+    var url = URL.createObjectURL(blob);
+    var iterations = 25;
+    var idx = 0;
+
+    function nextIter() {
+      if (idx >= iterations) {
+        URL.revokeObjectURL(url);
+        gc();
+        log("Concluido [3]: " + iterations + " iteracoes Blob/FormData + terminate().");
+        return;
+      }
+
+      var w = new Worker(url);
+      var phase = idx % 5;
+
+      w.onmessage = function () {
+        if (phase === 3 || phase === 4) {
+          w.terminate();
+          idx++;
+          nextIter();
+        }
+      };
+
+      w.onerror = function () {
+        w.terminate();
+        idx++;
+        nextIter();
+      };
+
+      w.postMessage(idx);
+
+      if (phase === 0) {
+        // Termina quase imediatamente apos postMessage
+        w.terminate();
+        idx++;
+        nextIter();
+      } else if (phase === 1) {
+        setTimeout(function () {
+          w.terminate();
+          idx++;
+          nextIter();
+        }, 1);
+      } else if (phase === 2) {
+        setTimeout(function () {
+          w.terminate();
+          idx++;
+          nextIter();
+        }, 6);
+      }
+
+      if (idx % 5 === 0) {
+        log("Blob/FormData iteracao " + idx + " (phase=" + phase + ")");
+      }
+    }
+
+    nextIter();
+  };
+})();
 </script>
 </body>
 </html>
