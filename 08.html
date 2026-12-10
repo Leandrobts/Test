@@ -1,157 +1,84 @@
 <!DOCTYPE html>
 <html>
-<head>
-<meta charset="utf-8">
-<title>06 ManualSlotAssignment probe</title>
-</head>
 <body>
-<pre id="out" style="font:12px monospace; white-space:pre-wrap"></pre>
+<button onclick="runV2()">run v2</button>
+<pre id="out"></pre>
 <script>
-"use strict";
+const STALL_URL = "/stall?r=" + Math.random();
+const out = document.getElementById("out");
+const log = s => out.textContent += s + "\n";
 
-const out = document.getElementById('out');
-const KEY = 'probe06';
-function log(s) { out.textContent += s + "\n"; }
-const tick = () => new Promise(r => setTimeout(r, 0));
-
-// Um crash reinicia a página. O progresso é salvo antes de cada caso,
-// para que a próxima carga mostre o último caso executado.
-function saveState(state) {
-    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {}
-}
-function loadState() {
-    try { return JSON.parse(localStorage.getItem(KEY)) || null; } catch (e) { return null; }
+let keep = [];
+function gc() {
+  keep = [];
+  for (let i = 0; i < 64; i++) keep.push(new ArrayBuffer(1024 * 1024));
+  (function rec(n) { if (n > 0) rec(n - 1); })(32);
+  keep = [];
 }
 
-// --- GC ---------------------------------------------------------------
-// PLACEHOLDER: substituir pelo force-gc-ps4.js validado (forceGCSync).
-// A função abaixo só pressiona memória e confirma a coleta com um canário WeakRef.
-// Não usa gc.js: a segunda declaração de gc() sobrescrevia a primeira e nenhuma
-// das duas anulou as chaves dos ghosts no PS4.
-function pressure() {
-    const keep = [];
-    for (let i = 0; i < 16; i++)
-        keep.push(new Float64Array(131072)); // ~16 MiB
-    return keep.length;
+function makeShadow(cssText) {
+  const h = document.createElement("div");
+  document.body.appendChild(h);
+  const r = h.attachShadow({ mode: "open" });
+  const st = document.createElement("style");
+  st.textContent = cssText;
+  r.appendChild(st);
+  const sp = document.createElement("span");
+  sp.textContent = "x";
+  r.appendChild(sp);
+  return { h, r, st, sp };
 }
 
-// Retorna em quantas rodadas o canário foi coletado, ou -1 se não foi.
-async function forceGC(maxRounds = 20) {
-    let canary;
-    (() => { canary = new WeakRef({}); })();
-    await tick(); // o canário deixa de ser mantido pelo job atual
-    for (let round = 1; round <= maxRounds; round++) {
-        pressure();
-        await tick();
-        if (canary.deref() === undefined)
-            return round;
+function runV2() {
+  out.textContent = "";
+  document.fonts;
+
+  const fam = "FontV2_" + Date.now();
+  const faceCss = `@font-face{font-family:"${fam}";src:url("${STALL_URL}");}span{font-family:"${fam}";}`;
+
+  const s1 = makeShadow(faceCss);
+  const s2 = makeShadow(faceCss);
+  for (let i = 0; i < 40; i++) makeShadow(`.init_${i}{}`);
+
+  document.fonts.load('16px "' + fam + '"', "x");
+  log("after load status=" + document.fonts.status);
+
+  let hits = 0;
+  let busy = false;
+  const orig = Object.getOwnPropertyDescriptor(FontFaceSet.prototype, "then");
+
+  Object.defineProperty(FontFaceSet.prototype, "then", {
+    configurable: true,
+    get() {
+      hits++;
+      log("then #" + hits + " status=" + document.fonts.status);
+      if (orig) Object.defineProperty(FontFaceSet.prototype, "then", orig);
+      else delete FontFaceSet.prototype.then;
+
+      if (!busy) {
+        busy = true;
+        for (let i = 0; i < 120; i++) {
+          makeShadow(`.grow_${hits}_${i}{}`);
+        }
+        const s3 = makeShadow(faceCss);
+        s3.sp.id = "n_" + hits;
+        document.body.offsetHeight;
+        gc();
+        busy = false;
+      }
+      return undefined;
     }
-    return -1;
+  });
+
+  s2.st.remove();
+  s2.r.appendChild(s2.st);
+  s2.sp.id = "m1";
+  void document.fonts.ready;
+  document.body.offsetHeight;
+  gc();
+
+  log("end hits=" + hits + " status=" + document.fonts.status);
 }
-
-// --- Casos -------------------------------------------------------------
-function setup(ghosts, pumps) {
-    const host = document.body.appendChild(document.createElement('div'));
-    const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
-
-    const targetSlot = shadowRoot.appendChild(document.createElement('slot'));
-    const otherSlot = shadowRoot.appendChild(document.createElement('slot'));
-    const childA = host.appendChild(document.createElement('span'));
-    const childB = host.appendChild(document.createElement('span'));
-    targetSlot.assign(childA);
-    otherSlot.assign(childB);
-
-    // Ghosts: entram em m_slots via addSlotElementByName e depois saem da árvore.
-    const ghostRefs = [];
-    for (let i = 0; i < ghosts; i++) {
-        const ghost = shadowRoot.appendChild(document.createElement('slot'));
-        ghost.remove();
-        ghostRefs.push(new WeakRef(ghost));
-    }
-
-    // Sinal observável: slotchange disparado em targetSlot/otherSlot.
-    // A leitura de effectiveCurrent após o rehash pode alterar a decisão em
-    // scheduleSlotChangeEventIfNeeded, então a contagem pode divergir do controle.
-    const counter = { slotchange: 0 };
-    const onSlotchange = () => { counter.slotchange++; };
-    targetSlot.addEventListener('slotchange', onSlotchange);
-    otherSlot.addEventListener('slotchange', onSlotchange);
-
-    return { host, targetSlot, pumps, ghosts, ghostRefs, counter };
-}
-
-function trigger(c) {
-    saveState({ stage: 'running', ghosts: c.ghosts, pumps: c.pumps });
-
-    // Cada assignedNodes() faz m_slots.ensure e conta para o limiar de limpeza.
-    for (let i = 0; i < c.pumps; i++)
-        c.targetSlot.assignedNodes();
-
-    // Reatribuir dispara tearDownRenderersAfterSlotChange; o ComposedTreeIterator
-    // chega em otherSlot e chama assignedNodes(), que pode reidratar m_slots.
-    c.targetSlot.assign(c.host.appendChild(document.createElement('span')));
-    c.host.remove();
-}
-
-// --- Execução ----------------------------------------------------------
-async function runGroup(ghosts) {
-    saveState({ stage: 'running', ghosts, pumps: -1 }); // pumps -1: fase de setup/GC
-
-    // pumps = 0 é o controle do grupo; depois, a faixa que cerca o limiar.
-    const pumpValues = [0];
-    for (let p = ghosts; p <= ghosts * 3; p++)
-        pumpValues.push(p);
-
-    const cases = pumpValues.map(p => setup(ghosts, p));
-    await tick(); // flush dos slotchange de setup, antes de zerar os contadores
-    for (const c of cases)
-        c.counter.slotchange = 0;
-
-    const rounds = await forceGC();
-    const totalGhosts = ghosts * cases.length;
-    const alive = cases.reduce((n, c) => n + c.ghostRefs.filter(r => r.deref() !== undefined).length, 0);
-
-    let msg = `ghosts=${ghosts}: canário coletado na rodada ${rounds}, ghosts vivos=${alive}/${totalGhosts}`;
-    if (rounds < 0 || alive === totalGhosts) {
-        log(msg + '  [GC não coletou: grupo inválido, pulando]');
-        saveState({ stage: 'idle' });
-        return;
-    }
-    log(msg);
-
-    // Um layout dá renderer aos hosts; sem renderer, tearDownRenderersAfterSlotChange retorna cedo.
-    document.body.offsetHeight;
-
-    for (const c of cases)
-        trigger(c);
-
-    await tick();
-    await tick();
-
-    const base = cases[0].counter.slotchange;
-    const deviations = cases.slice(1)
-        .filter(c => c.counter.slotchange !== base)
-        .map(c => `p${c.pumps}=${c.counter.slotchange}`);
-    log(`  controle(p0)=${base}; desvios: ${deviations.length ? deviations.join(' ') : 'nenhum'}`);
-
-    saveState({ stage: 'idle' });
-}
-
-(async () => {
-    const prev = loadState();
-    let start = 20;
-    if (prev && prev.stage === 'running') {
-        const where = prev.pumps < 0 ? 'fase de setup/GC' : `pumps=${prev.pumps}`;
-        log(`Execução anterior interrompida (provável crash): ghosts=${prev.ghosts}, ${where}. Continuando no grupo seguinte.`);
-        start = prev.ghosts + 10;
-    }
-
-    for (let g = start; g <= 100; g += 10)
-        await runGroup(g);
-
-    saveState({ stage: 'finished' });
-    log('Fim da varredura. Desvios em relação ao controle indicam que o caminho foi exercitado.');
-})();
 </script>
 </body>
 </html>
