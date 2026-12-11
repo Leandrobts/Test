@@ -1,73 +1,194 @@
+
 <!DOCTYPE html>
 <html>
-<head>
-<meta charset="utf-8">
-<title>style-scope-destruction-crash (PS4 adjusted)</title>
+<body>
+<div id="tails"></div>
+<pre id="result">Starting test...</pre>
+
 <script>
-function log(msg) {
-    var el = document.getElementById("log");
-    el.textContent += msg + "\n";
+if (window.testRunner) {
+    testRunner.dumpAsText();
+    testRunner.waitUntilDone();
 }
 
-function gc() {
-    function gcRec(n) {
-        if (n < 1)
-            return {};
-        var temp = {i: "ab" + n + (n / 100000)};
-        temp += "foo";
-        gcRec(n - 1);
+const NFDIV = 1024;
+const NWALK = 4;
+const NSLICE = 2;
+const NWAVES = 6;
+const RIPE_MS = 400;
+const STEP_MS = 250;
+const WAVE_MS = 700;
+
+const tailsBox = document.getElementById("tails");
+const result = document.getElementById("result");
+
+let observeCalls = 0;
+let callbackCalls = 0;
+let callbackEntries = 0;
+let wavesCreated = 0;
+let cascadesFired = 0;
+let allocationBursts = 0;
+let jsErrors = [];
+
+function report(message) {
+    result.textContent = message;
+}
+
+window.onerror = function(message, source, line, column) {
+    jsErrors.push(
+        String(message) + " at line " + line + ":" + column
+    );
+    report("JAVASCRIPT ERROR\n" + jsErrors.join("\n"));
+};
+
+report(
+    "IntersectionObserver: " +
+    (typeof IntersectionObserver) +
+    "\nStarting..."
+);
+
+if (typeof IntersectionObserver !== "function") {
+    report("ABORT: IntersectionObserver is unavailable.");
+    throw new Error("IntersectionObserver unavailable");
+}
+
+window.__implPin = document.implementation;
+const keep = [];
+
+function onIntersection(entries) {
+    callbackCalls++;
+    callbackEntries += entries.length;
+}
+
+function makeWave()
+{
+    wavesCreated++;
+
+    const frameless = document.implementation.createHTMLDocument("");
+    const divs = new Array(NFDIV);
+
+    for (let i = 0; i < NFDIV; ++i)
+        divs[i] = frameless.body.appendChild(
+            frameless.createElement("div")
+        );
+
+    for (let w = 0; w < NWALK; ++w) {
+        const tail = tailsBox.appendChild(
+            document.createElement("div")
+        );
+        keep.push(tail);
+
+        const walker = new IntersectionObserver(onIntersection);
+
+        for (let i = NFDIV - 1; i >= 0; --i) {
+            walker.observe(divs[i]);
+            observeCalls++;
+        }
+
+        walker.observe(tail);
+        observeCalls++;
     }
-    for (var i = 0; i < 10000; i++)
-        gcRec(10);
+
+    const sliceSize = NFDIV / NSLICE;
+    const pins = [];
+
+    for (let j = 0; j < NSLICE; ++j) {
+        const pin = new IntersectionObserver(onIntersection);
+
+        for (let i = j * sliceSize; i < (j + 1) * sliceSize; ++i) {
+            pin.observe(divs[i]);
+            observeCalls++;
+        }
+
+        pins.push(pin);
+    }
+
+    return {
+        pins,
+        born: performance.now(),
+        fired: 0
+    };
 }
 
-// Handler referenciado pelo blockquote: precisa existir, senão dá ReferenceError.
-function f3() {
-    log("[EVENT] focusout em x5 disparou");
+let waves = [makeWave()];
+let wavesMade = 1;
+let lastWave = performance.now();
+
+const ballast = [];
+
+for (let i = 0; i < 30000; ++i)
+    ballast.push({ i, s: "b" + (i & 1023) });
+
+function finish()
+{
+    report(
+        "TEST FINISHED\n" +
+        "IntersectionObserver: available\n" +
+        "Waves created: " + wavesCreated + "\n" +
+        "Observe calls: " + observeCalls + "\n" +
+        "Cascades fired: " + cascadesFired + "\n" +
+        "Allocation bursts: " + allocationBursts + "\n" +
+        "Callback calls: " + callbackCalls + "\n" +
+        "Callback entries: " + callbackEntries + "\n" +
+        "JavaScript errors: " + jsErrors.length + "\n" +
+        "PASS did not crash"
+    );
+
+    if (window.testRunner)
+        testRunner.notifyDone();
 }
 
-function main() {
-    log("[START] main()");
+function step()
+{
+    const now = performance.now();
 
-    var v63 = x5.attachShadow({mode: "open", delegatesFocus: false});
-    x18.scrollTop;               // força layout antes de mover a árvore
-    v63.appendChild(x11);
-    log("[STEP] x11 anexado ao shadow root");
+    for (const wave of waves) {
+        while (
+            wave.fired < NSLICE &&
+            (now - wave.born) >= RIPE_MS + wave.fired * STEP_MS
+        ) {
+            const pin = wave.pins[wave.fired++];
+            cascadesFired++;
 
-    // Dá tempo ao renderer para criar o RenderStyle com o ReferencePathOperation.
-    setTimeout(function () {
-        x5.focus();
-        log("[STEP] focus em x5, activeElement=" + (document.activeElement && document.activeElement.id));
+            const burst = [];
 
-        // focusout só dispara quando o foco sai do elemento.
-        x5.blur();
-        log("[STEP] blur em x5 chamado");
+            for (let i = 0; i < 200000; ++i)
+                burst.push({ x: i, y: [i] });
 
-        // gc() depois do foco e do blur, não só depois do appendChild.
-        setTimeout(function () {
-            gc();
-            log("[STEP] gc() concluído, sem crash até aqui");
-            log("[DONE]");
-        }, 50);
-    }, 100);
+            allocationBursts++;
+
+            const tail = tailsBox.appendChild(
+                document.createElement("div")
+            );
+
+            keep.push(tail);
+            pin.observe(tail);
+            observeCalls++;
+        }
+    }
+
+    waves = waves.filter(wave => wave.fired < NSLICE);
+
+    if (now - lastWave >= WAVE_MS && wavesMade < NWAVES) {
+        lastWave = now;
+        ++wavesMade;
+        waves.push(makeWave());
+    }
+
+    if (!waves.length && wavesMade >= NWAVES) {
+        finish();
+        return;
+    }
+
+    const garbage = [];
+
+    for (let i = 0; i < 20000; ++i)
+        garbage.push({ a: i, b: [i, now] });
+
+    setTimeout(step, 50);
 }
+
+step();
 </script>
-</head>
-<body onload="main()">
-
-<pre id="log" style="font: 12px monospace; white-space: pre-wrap;"></pre>
-
-<svg id="x11" tabindex="-1" width="200" height="200">
-    <!-- Elemento renderizado com clip-path que aponta para um <path> via CSS. -->
-    <rect id="x30" width="100" height="100" style="clip-path: url(#x40)"></rect>
-    <path id="x40" d="M0 0 L100 0 L100 100 Z"></path>
-</svg>
-
-<animateTransform id="x18" attributeName="transform" type="rotate" from="0" to="360" dur="1s"></animateTransform>
-
-<blockquote id="x5" tabindex="0" onfocusout="f3()">
-    Host do shadow root.
-</blockquote>
-
 </body>
 </html>
