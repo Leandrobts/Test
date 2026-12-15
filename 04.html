@@ -1,239 +1,101 @@
 <!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-  <meta charset="UTF-8">
-  <title>Diagnóstico WebKit - IndexedDB & Worker</title>
-  <style>
-    body {
-      font-family: monospace;
-      background: #121212;
-      color: #e0e0e0;
-      padding: 20px;
-      line-height: 1.5;
-    }
-    h1 { font-size: 1.2rem; color: #4fc3f7; }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      margin-top: 15px;
-      background: #1e1e1e;
-    }
-    th, td {
-      border: 1px solid #333;
-      padding: 10px;
-      text-align: left;
-    }
-    th { background: #252525; }
-    .ok { color: #81c784; font-weight: bold; }
-    .fail { color: #e57373; font-weight: bold; }
-    .warn { color: #ffb74d; font-weight: bold; }
-    pre {
-      background: #1e1e1e;
-      padding: 10px;
-      border: 1px solid #333;
-      overflow-x: auto;
-      font-size: 0.85rem;
-    }
-  </style>
-</head>
+<html>
 <body>
-  <h1>Diagnóstico de Pré-requisitos (WebKit IDBRequest / Cursor UAF)</h1>
-  <div><strong>User-Agent:</strong> <span id="ua"></span></div>
+<div id="target">test</div>
+<pre id="status">idle</pre>
+<script>
+const statusEl = document.getElementById("status");
+const target = document.getElementById("target");
 
-  <table>
-    <thead>
-      <tr>
-        <th>Componente / API</th>
-        <th>Status</th>
-        <th>Detalhes</th>
-      </tr>
-    </thead>
-    <tbody id="results"></tbody>
-  </table>
+target.style.display = "block";
+target.style.width = "120px";
+target.style.height = "40px";
+target.style.contain = "strict";
+target.style.fontFamily = '"CommitStylesReentrant", Helvetica, sans-serif';
+target.style.fontSize = "24px";
+target.style.textDecorationLine = "underline";
 
-  <h2>Log Detalhado</h2>
-  <pre id="log"></pre>
+const origThen = Object.getOwnPropertyDescriptor(FontFace.prototype, "then");
 
-  <script>
-    const resultsEl = document.getElementById('results');
-    const logEl = document.getElementById('log');
-    document.getElementById('ua').textContent = navigator.userAgent;
-
-    function log(msg) {
-      logEl.textContent += `[${new Date().toISOString().split('T')[1].slice(0, -1)}] ${msg}\n`;
-    }
-
-    function addRow(name, statusClass, statusText, detail) {
-      const tr = document.createElement('tr');
-      tr.innerHTML = `
-        <td>${name}</td>
-        <td class="${statusClass}">${statusText}</td>
-        <td>${detail}</td>
-      `;
-      resultsEl.appendChild(tr);
-    }
-
-    function checkIndexedDBMainThread() {
-      const idb = window.indexedDB || window.webkitIndexedDB || window.mozIndexedDB;
-      if (!idb) {
-        addRow('IndexedDB (Main Thread)', 'fail', 'AUSENTE', 'Nenhuma interface indexedDB ou webkitIndexedDB encontrada.');
-        return Promise.resolve(false);
+function once(iter) {
+  const effect = new KeyframeEffect(
+    target,
+    [
+      {
+        textDecorationThickness: "from-font",
+        backgroundColor: "rgb(1, 2, 3)",
+        borderTopWidth: "1px",
+        letterSpacing: "1px",
+        wordSpacing: "2px"
+      },
+      {
+        textDecorationThickness: "7px",
+        backgroundColor: "rgb(4, 5, 6)",
+        borderTopWidth: "7px",
+        letterSpacing: "7px",
+        wordSpacing: "8px"
       }
+    ],
+    { duration: 1000, fill: "none" }
+  );
 
-      const prefix = window.indexedDB ? 'Padrão (window.indexedDB)' : 'Prefixado (webkitIndexedDB)';
-      addRow('Interface IndexedDB (Main)', 'ok', 'PRESENTE', prefix);
+  const anim = new Animation(effect, document.timeline);
+  anim.play();
+  anim.finish();
 
-      return new Promise((resolve) => {
-        try {
-          const req = idb.open('diag_test_db', 1);
-          req.onupgradeneeded = (e) => {
-            const db = e.target.result;
-            if (!db.objectStoreNames.contains('store')) {
-              db.createObjectStore('store');
-            }
-          };
-          req.onsuccess = (e) => {
-            const db = e.target.result;
-            db.close();
-            try { idb.deleteDatabase('diag_test_db'); } catch (_) {}
-            addRow('Abertura/Escrita IDB (Main)', 'ok', 'FUNCIONAL', 'Banco aberto e fechado com sucesso.');
-            resolve(true);
-          };
-          req.onerror = (e) => {
-            addRow('Abertura/Escrita IDB (Main)', 'fail', 'ERRO', e.target.error ? e.target.error.message : 'Falha ao abrir banco');
-            resolve(false);
-          };
-          req.onblocked = () => {
-            addRow('Abertura/Escrita IDB (Main)', 'warn', 'BLOQUEADO', 'Evento onblocked disparado.');
-            resolve(false);
-          };
-        } catch (err) {
-          addRow('Abertura/Escrita IDB (Main)', 'fail', 'EXCEÇÃO', err.message);
-          resolve(false);
-        }
-      });
-    }
-
-    function checkWorkerAndWorkerIDB() {
-      if (typeof Worker === 'undefined') {
-        addRow('Web Workers', 'fail', 'AUSENTE', 'API Worker não suportada.');
-        return Promise.resolve();
+  let triggered = false;
+  Object.defineProperty(FontFace.prototype, "then", {
+    configurable: true,
+    get() {
+      if (!triggered) {
+        triggered = true;
+        effect.setKeyframes([]);
       }
-
-      const workerCode = `
-        self.onmessage = function() {
-          const idb = self.indexedDB || self.webkitIndexedDB;
-          const hasCursor = typeof self.IDBCursor !== 'undefined';
-          const hasRequest = typeof self.IDBRequest !== 'undefined';
-
-          if (!idb) {
-            self.postMessage({
-              workerOk: true,
-              idbOk: false,
-              detail: 'Worker ativo, mas self.indexedDB é undefined (IDBCursor: ' + hasCursor + ', IDBRequest: ' + hasRequest + ')'
-            });
-            return;
-          }
-
-          try {
-            const req = idb.open('diag_worker_db', 1);
-            req.onupgradeneeded = (e) => {
-              const db = e.target.result;
-              const store = db.createObjectStore('s');
-              store.add({ v: 1 }, 'k1');
-            };
-            req.onsuccess = (e) => {
-              const db = e.target.result;
-              const tx = db.transaction('s', 'readwrite');
-              const cReq = tx.objectStore('s').openCursor();
-              cReq.onsuccess = (ev) => {
-                const cursor = ev.target.result;
-                if (cursor) {
-                  const hasUpdate = typeof cursor.update === 'function';
-                  const hasContinue = typeof cursor.continue === 'function';
-                  db.close();
-                  try { idb.deleteDatabase('diag_worker_db'); } catch (_) {}
-                  self.postMessage({
-                    workerOk: true,
-                    idbOk: true,
-                    detail: 'IDB + IDBCursor funcionais no Worker (update: ' + hasUpdate + ', continue: ' + hasContinue + ')'
-                  });
-                } else {
-                  db.close();
-                  self.postMessage({ workerOk: true, idbOk: false, detail: 'Cursor retornou nulo.' });
-                }
-              };
-              cReq.onerror = () => {
-                self.postMessage({ workerOk: true, idbOk: false, detail: 'Erro ao abrir cursor no Worker.' });
-              };
-            };
-            req.onerror = (e) => {
-              self.postMessage({
-                workerOk: true,
-                idbOk: false,
-                detail: 'Erro ao abrir IDB no Worker: ' + (e.target.error ? e.target.error.message : 'desconhecido')
-              });
-            };
-          } catch (err) {
-            self.postMessage({ workerOk: true, idbOk: false, detail: 'Exceção no Worker: ' + err.message });
-          }
-        };
-      `;
-
-      return new Promise((resolve) => {
-        let worker;
-        let url;
-        try {
-          const blob = new Blob([workerCode], { type: 'application/javascript' });
-          url = URL.createObjectURL(blob);
-          worker = new Worker(url);
-        } catch (err) {
-          addRow('Web Workers (Blob URL)', 'fail', 'BLOQUEADO', `Falha ao instanciar Worker via Blob: ${err.message}`);
-          resolve();
-          return;
-        }
-
-        const timeout = setTimeout(() => {
-          addRow('Web Workers / IDB no Worker', 'warn', 'TIMEOUT', 'Worker não respondeu em 4 segundos.');
-          worker.terminate();
-          URL.revokeObjectURL(url);
-          resolve();
-        }, 4000);
-
-        worker.onmessage = (e) => {
-          clearTimeout(timeout);
-          const data = e.data;
-          addRow('Web Workers (Blob URL)', 'ok', 'FUNCIONAL', 'Instanciado e respondeu a mensagens.');
-          addRow('IndexedDB + IDBCursor no Worker', data.idbOk ? 'ok' : 'fail', data.idbOk ? 'FUNCIONAL' : 'INDISPONÍVEL', data.detail);
-
-          const hasTerminate = typeof worker.terminate === 'function';
-          addRow('worker.terminate()', hasTerminate ? 'ok' : 'fail', hasTerminate ? 'PRESENTE' : 'AUSENTE', 'Necessário para destruir o heap do Worker.');
-
-          worker.terminate();
-          URL.revokeObjectURL(url);
-          resolve();
-        };
-
-        worker.onerror = (err) => {
-          clearTimeout(timeout);
-          addRow('Web Workers', 'fail', 'ERRO', err.message || 'Erro de execução no Worker.');
-          URL.revokeObjectURL(url);
-          resolve();
-        };
-
-        worker.postMessage('start');
-      });
+      return undefined;
     }
+  });
 
-    (async function runDiagnostics() {
-      log('Iniciando diagnóstico...');
-      addRow('JSON.parse (Pinning de Thread)', typeof JSON.parse === 'function' ? 'ok' : 'fail', 'PRESENTE', 'Usado para manter a thread do Worker ocupada.');
-      addRow('Blob / URL.createObjectURL', (typeof Blob !== 'undefined' && typeof URL !== 'undefined') ? 'ok' : 'fail', 'PRESENTE', 'Permite criar Workers inline sem arquivo externo.');
+  const face = new FontFace(
+    "CommitStylesReentrant",
+    'local("Helvetica")',
+    { style: "normal", weight: "400", unicodeRange: "U+4E00-4E00" }
+  );
+  document.fonts.add(face);
+  void face.loaded;
 
-      await checkIndexedDBMainThread();
-      await checkWorkerAndWorkerIDB();
-      log('Diagnóstico concluído.');
-    })();
-  </script>
+  try {
+    anim.commitStyles();
+  } catch (_) {}
+
+  anim.cancel();
+  document.fonts.delete(face);
+
+  if (origThen) {
+    Object.defineProperty(FontFace.prototype, "then", origThen);
+  } else {
+    delete FontFace.prototype.then;
+  }
+
+  return triggered;
+}
+
+let i = 0;
+let hits = 0;
+const total = 200;
+
+function step() {
+  for (let n = 0; n < 10 && i < total; n++, i++) {
+    if (once(i)) hits++;
+  }
+  statusEl.textContent = "iter=" + i + "/" + total + " hits=" + hits;
+  if (i < total) {
+    setTimeout(step, 0);
+  } else {
+    statusEl.textContent = "done iter=" + i + " hits=" + hits;
+  }
+}
+
+setTimeout(step, 50);
+</script>
 </body>
 </html>
