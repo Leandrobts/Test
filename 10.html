@@ -1,86 +1,193 @@
-
-
 <!DOCTYPE html>
 <html>
+<head>
+<meta charset="UTF-8">
+<title>UAF HTMLInputElement - PS4 (sem internals)</title>
+</head>
 <body>
-<p>Variacao focada apenas na linha do shadowRoot mantendo setRangeText</p>
-<div id="log"></div>
+<p>Adaptação do teste do commit cb56ebd para o PS4 (sem internals/testRunner).</p>
+<p>Cada botão tenta uma via diferente para aceder ao shadow root interno do input.</p>
+
+<button id="btn1">Option 1: caretRangeFromPoint</button>
+<button id="btn2">Option 2: execCommand + iframe</button>
+<button id="btn3">Option 3: MutationObserver</button>
+
+<div id="result">Aguardando…</div>
+
 <script>
-const logEl = document.getElementById("log");
-function out(msg) {
-    const p = document.createElement("p");
-    p.textContent = msg;
-    logEl.appendChild(p);
-}
+(function() {
+    'use strict';
 
-let host = null;
-function mutateHost() {
-    if (!host) return;
-    host.type = "button";
-    document.body.offsetWidth;
-}
+    const resultDiv = document.getElementById('result');
+    let mutated = false;
+    let host = null;
 
-function makeFrame() {
-    const frame = document.createElement("iframe");
-    frame.srcdoc = `<!doctype html><script>addEventListener("unload", () => parent.mutateHost());<\/script>`;
-    return frame;
-}
-
-function waitLoad(frame) {
-    return new Promise((resolve) => frame.addEventListener("load", resolve, { once: true }));
-}
-
-async function runVariant(label, attachFrameFn) {
-    out("INICIO: " + label);
-    const wrap = document.createElement("div");
-    host = document.createElement("input");
-    host.type = "search";
-    host.value = "before";
-    wrap.appendChild(host);
-    document.body.appendChild(wrap);
-    host.offsetWidth;
-
-    try {
-        const frame = makeFrame();
-        const loaded = waitLoad(frame);
-        await attachFrameFn(wrap, host, frame);
-        await loaded;
-
-        host.setRangeText("", 0, host.value.length, "preserve");
-        out("FIM: " + label + " | type=" + host.type + " | val=" + host.value);
-    } catch (err) {
-        out("ERRO: " + label + " | " + err);
-    } finally {
-        wrap.remove();
-        host = null;
+    function setResult(msg) {
+        resultDiv.textContent = msg;
+        console.log('[RESULT]', msg);
     }
-}
 
-(async () => {
-    // Alternativa 1: anexar direto no host (input e void element, mas testamos o comportamento)
-    await runVariant("direto-no-host", async (wrap, host, frame) => {
-        host.append(frame);
-    });
+    // Mesma função do teste original: destrói o InputType antigo durante setRangeText.
+    function mutateHost() {
+        if (mutated || !host) return;
+        mutated = true;
+        console.log('[mutateHost] altering type to "button"');
+        host.type = 'button';
+        document.body.offsetWidth; // força reflow, como no teste original
+    }
 
-    // Alternativa 2: elemento contenteditable="plaintext-only" irmao logo apos o host
-    await runVariant("irmao-plaintext-only", async (wrap, host, frame) => {
-        const editable = document.createElement("div");
-        editable.setAttribute("contenteditable", "plaintext-only");
-        editable.textContent = "before";
-        editable.append(frame);
-        wrap.appendChild(editable);
-    });
+    function cleanup() {
+        mutated = false;
+        if (host && host.parentNode) host.parentNode.removeChild(host);
+        host = null;
+        window.__mutate = undefined;
+    }
 
-    // Alternativa 3: shadowRoot aberto anexado pelo proprio script (nao e o user-agent shadow root)
-    await runVariant("open-shadow-no-host", async (wrap, host, frame) => {
-        const sr = host.attachShadow({ mode: "open" });
-        const editable = document.createElement("div");
-        editable.setAttribute("contenteditable", "plaintext-only");
-        editable.append(frame);
-        sr.appendChild(editable);
-    });
+    function createHost() {
+        host = document.createElement('input');
+        host.type = 'search';
+        host.value = 'before';
+        document.body.appendChild(host);
+        host.offsetWidth;
+        return host;
+    }
 
-    out("CONCLUIDO");
+    // ================================================================
+    // OPTION 1: caretRangeFromPoint
+    // Tenta obter um nó dentro do userAgentShadowRoot do input.
+    // ================================================================
+    function testOption1() {
+        cleanup();
+        createHost();
+        host.focus();
+        host.scrollIntoView({ block: 'center' });
+
+        const rect = host.getBoundingClientRect();
+        const x = rect.left + rect.width / 2;
+        const y = rect.top + rect.height / 2;
+        console.log('[opt1] caretRangeFromPoint at', x, y);
+
+        let range = null;
+        try { range = document.caretRangeFromPoint(x, y); } catch (e) {}
+
+        if (!range) {
+            setResult('Opt1 FAIL: caretRangeFromPoint returned null');
+            return;
+        }
+
+        const node = range.commonAncestorContainer;
+        console.log('[opt1] node:', node && node.nodeName, 'type=', node && node.nodeType);
+
+        // Se o nó estiver dentro de uma shadow tree, getRootNode() devolve o shadow root.
+        let shadowRoot = null;
+        if (node && node.getRootNode) {
+            const rn = node.getRootNode();
+            console.log('[opt1] rootNode type=', rn && rn.nodeType, 'host=', rn && rn.host && rn.host.nodeName);
+            if (rn && rn.nodeType === 11 && rn.host) shadowRoot = rn;
+        }
+
+        let innerText = null;
+        if (shadowRoot && shadowRoot.querySelector) {
+            innerText = shadowRoot.querySelector("[contenteditable='plaintext-only']");
+        }
+        if (!innerText) {
+            let p = node;
+            while (p) {
+                if (p.nodeType === 1 && p.getAttribute && p.getAttribute('contenteditable') === 'plaintext-only') {
+                    innerText = p;
+                    break;
+                }
+                p = p.parentNode;
+            }
+        }
+
+        if (!innerText) {
+            setResult('Opt1 FAIL: no contenteditable found. node=' + (node && node.nodeName) + ' shadowRoot=' + !!shadowRoot);
+            return;
+        }
+
+        console.log('[opt1] found contenteditable:', innerText);
+        window.__mutate = mutateHost;
+
+        const frame = document.createElement('iframe');
+        frame.srcdoc = '<!doctype html><script>addEventListener("unload", function(){ parent.__mutate && parent.__mutate(); });<\/script>';
+        innerText.appendChild(frame);
+
+        frame.addEventListener('load', function() {
+            console.log('[opt1] iframe loaded; calling setRangeText');
+            host.setRangeText('', 0, host.value.length, 'preserve');
+            setTimeout(function() {
+                setResult('Opt1: mutated=' + mutated + ' (page survived)');
+            }, 100);
+        }, { once: true });
+
+        setTimeout(function() {
+            if (!mutated) setResult('Opt1: iframe did not trigger. mutated=false');
+        }, 3000);
+    }
+
+    // ================================================================
+    // OPTION 2: execCommand('insertHTML') + iframe com onunload inline
+    // O iframe é inserido dentro do contenteditable interno pelo próprio
+    // motor de edição. O onunload inline chama parent.__mutate.
+    // ================================================================
+    function testOption2() {
+        cleanup();
+        createHost();
+        host.focus();
+
+        window.__mutate = mutateHost;
+        const html = '<iframe src="about:blank" onunload="parent.__mutate && parent.__mutate()"></iframe>';
+
+        try {
+            document.execCommand('insertHTML', false, html);
+        } catch (e) {
+            setResult('Opt2 FAIL: execCommand threw: ' + e);
+            return;
+        }
+
+        console.log('[opt2] execCommand done; calling setRangeText');
+        host.setRangeText('', 0, host.value.length, 'preserve');
+
+        setTimeout(function() {
+            setResult('Opt2: mutated=' + mutated + ' (page survived)');
+        }, 100);
+    }
+
+    // ================================================================
+    // OPTION 3: MutationObserver no próprio host
+    // Fallback: tenta detetar a mutação interna durante setRangeText.
+    // ================================================================
+    function testOption3() {
+        cleanup();
+        createHost();
+        host.focus();
+
+        const observer = new MutationObserver(function() {
+            if (mutated) return;
+            console.log('[opt3] mutation observed');
+            mutateHost();
+        });
+        observer.observe(host, {
+            attributes: true,
+            childList: true,
+            subtree: true,
+            characterData: true
+        });
+
+        host.setRangeText('', 0, host.value.length, 'preserve');
+
+        Promise.resolve().then(function() {
+            setTimeout(function() {
+                setResult('Opt3: mutated=' + mutated + ' (page survived)');
+                observer.disconnect();
+            }, 50);
+        });
+    }
+
+    document.getElementById('btn1').addEventListener('click', testOption1);
+    document.getElementById('btn2').addEventListener('click', testOption2);
+    document.getElementById('btn3').addEventListener('click', testOption3);
 })();
 </script>
 </body>
