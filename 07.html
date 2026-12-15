@@ -1,128 +1,112 @@
 <!DOCTYPE html>
 <html>
 <body>
-<pre id="output">Running lifecycle variants...</pre>
+<p>Testes alternativos sem internals, sem CSS e sem style</p>
+<div id="log"></div>
 <script>
-function gc() {
-    function gcRec(n) {
-        if (n < 1)
-            return {};
-        var temp = {i: "ab" + i + (i / 100000)};
-        temp += "foo";
-        gcRec(n - 1);
+const logEl = document.getElementById("log");
+function out(msg) {
+    const p = document.createElement("p");
+    p.textContent = msg;
+    logEl.appendChild(p);
+}
+
+let activeHost = null;
+function mutateType() {
+    if (!activeHost) return;
+    activeHost.type = "button";
+    document.body.offsetWidth;
+}
+
+function makeFrame(useSrcData) {
+    const frame = document.createElement("iframe");
+    const code = `<!doctype html><script>addEventListener("unload", () => parent.mutateType());<\/script>`;
+    if (useSrcData) {
+        frame.src = "data:text/html," + encodeURIComponent(code);
+    } else {
+        frame.srcdoc = code;
     }
-    for (var i = 0; i < 10000; i++)
-        gcRec(10);
+    return frame;
 }
 
-let survivor, child, list;
-let secondaryDocument; // Used only by Option 2.
-let results = [];
-
-function createSecondaryDocument() {
-    let d = document.implementation.createHTMLDocument();
-    d.body.innerHTML = '<input id="i"><label for="i"></label>';
-    return d;
+function waitLoad(frame) {
+    return new Promise((resolve) => {
+        frame.addEventListener("load", resolve, { once: true });
+    });
 }
 
-function record(message) {
-    results.push(message);
-}
+async function runCase(name, setupAndTrigger) {
+    out("INICIO: " + name);
+    const box = document.createElement("div");
+    const host = document.createElement("input");
+    host.type = "search";
+    host.value = "before";
+    box.appendChild(host);
+    document.body.appendChild(box);
+    host.offsetWidth;
+    activeHost = host;
 
-/*
- * Runs the same lifetime sequence for each setup strategy:
- * 1. Keep the labels collection and orphan nodes.
- * 2. Run GC while the labels collection is still referenced.
- * 3. Release the labels collection.
- * 4. Run GC again.
- * 5. Use the surviving nodes after the document wrapper may have been collected.
- */
-function runLifecycle(name, setup) {
-    record('');
-    record('=== ' + name + ' ===');
-
-    setup();
-
-    if (!list || !list[0])
-        record('FAIL: expected the labels list to find the <label>.');
-    else
-        record('labels[0]: available');
-
-    gc();
-    gc();
-    gc();
-    record('GC phase 1 complete (list still referenced)');
-
-    list = null;
-    record('list = null');
-
-    gc();
-    gc();
-    gc();
-    record('GC phase 2 complete (list released)');
-
-    survivor.appendChild(child);
-    record('survivor.appendChild(child): completed');
-
-    // Release this iteration's remaining references before the next variant.
-    survivor = null;
-    child = null;
-    list = null;
-    secondaryDocument = null;
-    gc();
-    gc();
-}
-
-function setupOption1() {
-    // Option 1: the document wrapper is held only in this function's local scope.
-    (function setup() {
-        let secondaryDocument = createSecondaryDocument();
-
-        list = secondaryDocument.getElementById('i').labels;
-        survivor = secondaryDocument.createElement('div');
-        child = secondaryDocument.createElement('span');
-    })();
-}
-
-function setupOption2() {
-    // Option 2: create outside the setup function, then explicitly release the reference.
-    secondaryDocument = createSecondaryDocument();
-
-    list = secondaryDocument.getElementById('i').labels;
-    survivor = secondaryDocument.createElement('div');
-    child = secondaryDocument.createElement('span');
-
-    secondaryDocument = null;
-}
-
-function setupOption3() {
-    // Option 3: obtain the document from a factory, then discard the local reference
-    // when this IIFE returns.
-    function makeDoc() {
-        let d = createSecondaryDocument();
-        return d;
+    try {
+        await setupAndTrigger(box, host);
+        out("FIM: " + name + " | type=" + host.type + " | val=" + host.value);
+    } catch (err) {
+        out("ERRO: " + name + " | " + err);
+    } finally {
+        box.remove();
+        activeHost = null;
     }
-
-    (function setup() {
-        let secondaryDocument = makeDoc();
-
-        list = secondaryDocument.getElementById('i').labels;
-        survivor = secondaryDocument.createElement('div');
-        child = secondaryDocument.createElement('span');
-    })();
 }
 
-try {
-    runLifecycle('OPTION 1 — function-local document', setupOption1);
-    runLifecycle('OPTION 2 — external variable, then null', setupOption2);
-    runLifecycle('OPTION 3 — factory + IIFE', setupOption3);
-    record('');
-    record('TEST SEQUENCE FINISHED');
-} catch (e) {
-    record('JavaScript exception: ' + e);
-}
+(async () => {
+    // 1. iframe irmao logo apos o input (srcdoc), removido antes de setRangeText
+    await runCase("irmao-srcdoc-antes", async (box, host) => {
+        const frame = makeFrame(false);
+        host.after(frame);
+        await waitLoad(frame);
+        frame.remove();
+        host.setRangeText("", 0, host.value.length, "preserve");
+    });
 
-document.getElementById('output').textContent = results.join('\n');
+    // 2. iframe irmao (src data:), removido durante evento input
+    await runCase("irmao-data-no-evento-input", async (box, host) => {
+        const frame = makeFrame(true);
+        box.appendChild(frame);
+        await waitLoad(frame);
+        host.addEventListener("input", () => frame.remove(), { once: true });
+        host.setRangeText("", 0, host.value.length, "preserve");
+    });
+
+    // 3. iframe dentro de container proprio, substituido por outro iframe durante focus/blur
+    await runCase("substituicao-iframe-em-blur", async (box, host) => {
+        const slot = document.createElement("div");
+        box.appendChild(slot);
+        const f1 = makeFrame(false);
+        slot.appendChild(f1);
+        await waitLoad(f1);
+        host.focus();
+        host.addEventListener("blur", () => {
+            const f2 = makeFrame(false);
+            slot.replaceChildren(f2);
+        }, { once: true });
+        host.setRangeText("", 0, host.value.length, "preserve");
+        host.blur();
+    });
+
+    // 4. iframe movido de lugar (reparenting) e removido em DOMSubtreeModified / mutacao de value
+    await runCase("reparent-e-setRangeText", async (box, host) => {
+        const slotA = document.createElement("div");
+        const slotB = document.createElement("div");
+        box.append(slotA, slotB);
+        const frame = makeFrame(false);
+        slotA.appendChild(frame);
+        await waitLoad(frame);
+        slotB.appendChild(frame);
+        frame.remove();
+        host.setRangeText("x", 0, host.value.length, "preserve");
+    });
+
+    out("TODOS CONCLUIDOS");
+})();
 </script>
 </body>
 </html>
