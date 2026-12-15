@@ -1,86 +1,140 @@
 <!DOCTYPE html>
 <html>
-<head>
-<meta charset="utf-8">
-</head>
 <body>
+<p>Testes de rotas alternativas de setValue sem internals, sem CSS e sem style</p>
+<div id="log"></div>
 <script>
-// Fallback GC retirado do gc.js do WebKit
-if (!window.gc) {
-    window.gc = function() {
-        if (window.GCController)
-            return GCController.collect();
-
-        function gcRec(n) {
-            if (n < 1)
-                return {};
-            var temp = {i: "ab" + i + (i / 100000)};
-            temp += "foo";
-            gcRec(n-1);
-        }
-        for (var i = 0; i < 10000; i++)
-            gcRec(10);
-    };
+const logEl = document.getElementById("log");
+function out(msg) {
+    const p = document.createElement("p");
+    p.textContent = msg;
+    logEl.appendChild(p);
 }
 
-// Pressiona o GC com várias rodadas + alocação extra entre elas.
-// Em motores com GC incremental, isso aumenta (mas não garante) a
-// probabilidade de uma coleta completa.
-function forceGC(rounds) {
-    for (let r = 0; r < rounds; r++) {
-        gc();
-        // Garbage extra para forçar mais ciclos de coleta
-        const junk = [];
-        for (let i = 0; i < 5000; i++) {
-            junk.push({ a: i, b: 'x'.repeat(64), c: [i, i+1, i+2] });
-        }
-        gc();
+let activeHost = null;
+function mutateType() {
+    if (!activeHost) return;
+    activeHost.type = "button";
+    document.body.offsetWidth;
+}
+
+function makeFrame() {
+    const frame = document.createElement("iframe");
+    frame.srcdoc = `<!doctype html><script>addEventListener("unload", () => parent.mutateType());<\/script>`;
+    return frame;
+}
+
+function waitLoad(frame) {
+    return new Promise((resolve) => {
+        frame.addEventListener("load", resolve, { once: true });
+    });
+}
+
+async function runCase(name, fn) {
+    out("INICIO: " + name);
+    const form = document.createElement("form");
+    const host = document.createElement("input");
+    host.type = "search";
+    host.value = "abcdef";
+    form.appendChild(host);
+    document.body.appendChild(form);
+    host.offsetWidth;
+    activeHost = host;
+
+    try {
+        await fn(form, host);
+        out("FIM: " + name + " | type=" + host.type + " | val=" + host.value);
+    } catch (err) {
+        out("ERRO: " + name + " | " + err);
+    } finally {
+        form.remove();
+        activeHost = null;
     }
 }
 
-let survivor, child, list;
-let result = 'PASS if no crash.';
-let secondaryDocument;
+(async () => {
+    // 1. Setter value direto com mutacao em evento input/change e forca de layout
+    await runCase("value-setter-direto", async (form, host) => {
+        const slot = document.createElement("div");
+        form.appendChild(slot);
+        const frame = makeFrame();
+        slot.appendChild(frame);
+        await waitLoad(frame);
 
-(function setup() {
-    secondaryDocument = document.implementation.createHTMLDocument();
-    secondaryDocument.body.innerHTML = '<input id="i"><label for="i"></label>';
+        host.addEventListener("input", () => {
+            frame.remove();
+            host.offsetWidth;
+        }, { once: true });
 
-    const input = secondaryDocument.getElementById('i');
-    list = input.labels;
-    if (!list[0]) {
-        result = 'FAIL: expected the labels list to find the <label>.';
-        return;
-    }
+        host.value = "novo-valor-1234";
+        host.offsetWidth;
+    });
 
-    survivor = secondaryDocument.createElement('div');
-    child = secondaryDocument.createElement('span');
+    // 2. form.reset() chamando setValue({}) em input com storesValueSeparateFromAttribute
+    await runCase("form-reset-setValue", async (form, host) => {
+        const slot = document.createElement("div");
+        form.appendChild(slot);
+        const frame = makeFrame();
+        slot.appendChild(frame);
+        await waitLoad(frame);
+
+        host.value = "valor-sujo";
+        host.offsetWidth;
+
+        form.addEventListener("reset", () => {
+            frame.remove();
+            document.body.offsetWidth;
+        }, { once: true });
+
+        form.reset();
+        host.offsetWidth;
+    });
+
+    // 3. maxlength reduzido disparando updateValueIfNeeded() -> setValue()
+    await runCase("maxlength-updateValueIfNeeded", async (form, host) => {
+        const slot = document.createElement("div");
+        form.appendChild(slot);
+        const frame = makeFrame();
+        slot.appendChild(frame);
+        await waitLoad(frame);
+
+        host.value = "abcdefghij";
+        host.maxLength = 10;
+        host.offsetWidth;
+
+        host.addEventListener("input", () => {
+            frame.remove();
+            host.offsetWidth;
+        }, { once: true });
+
+        host.maxLength = 3;
+        host.offsetWidth;
+    });
+
+    // 4. minlength alterado disparando updateValueIfNeeded() com foco e blur
+    await runCase("minlength-foco-e-reset", async (form, host) => {
+        const slot = document.createElement("div");
+        form.appendChild(slot);
+        const frame = makeFrame();
+        slot.appendChild(frame);
+        await waitLoad(frame);
+
+        host.value = "ab";
+        host.minLength = 1;
+        host.focus();
+        host.offsetWidth;
+
+        host.addEventListener("blur", () => {
+            frame.remove();
+        }, { once: true });
+
+        host.minLength = 5;
+        host.blur();
+        form.reset();
+    });
+
+    out("TODOS CONCLUIDOS");
 })();
-
-// CRÍTICO: mantém o documento secundário fortemente vivo.
-// Sem isso, o documento inteiro é coletado no primeiro GC e o cenário do bug
-// (documento vivo + LabelsNodeList pendurada) nunca se forma.
-window.__secondaryDocument = secondaryDocument;
-window.__survivor = survivor;
-window.__child = child;
-
-// Primeiro GC: deveria coletar o <label> (que a lista segura só por WeakPtr)
-// e anular m_current. Sem GCController isso é não-determinístico.
-forceGC(5);
-
-// Solta a referência JS à lista: agora ela é coletável, mas ainda está
-// registrada por ponteiro bruto no documento.
-list = null;
-
-// Segundo GC: deveria coletar a lista. O destrutor vê hasValidCache()==false
-// (m_current nulo), pula a deregistration e deixa ponteiro pendurado no doc.
-forceGC(5);
-
-// Dispara invalidação no documento secundário ? deve atingir o ponteiro pendurado.
-survivor.appendChild(child);
-secondaryDocument.body.setAttribute('data-invalidate', '1');
-
-document.body.textContent = result;
 </script>
 </body>
 </html>
