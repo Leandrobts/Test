@@ -2,21 +2,23 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<title>probe v4: UA shadow leak</title>
+<title>probe v5: spin (setas) + dispatch + type change</title>
 <style>
   body { font: 14px monospace; background: #fff; color: #000; padding: 8px; }
   pre { white-space: pre-wrap; }
   .ok { color: #070; } .bad { color: #a00; } .warn { color: #b60; } .skip { color: #666; }
-  input { font: 14px monospace; width: 260px; }
+  input { font: 14px monospace; width: 200px; }
   button { margin: 4px 0; }
 </style>
 </head>
 <body>
-<p>probe v4 (UA shadow leak, cb56ebd). Sem testRunner/internals.</p>
-<p>Parte A roda sozinha. Parte B exige interação: foque o campo abaixo com o controle e digite/aperte setas.</p>
-<input id="target" type="number" value="1.5" step="1">
-<br>
-<button id="rerunA">rodar parte A de novo</button>
+<p>probe v5 (spin + dispatch, cb56ebd). Sem testRunner/internals.</p>
+<p>Instruções: foque o campo CONTROLE e aperte Cima/Baixo. Depois foque o campo TESTE e aperte Cima. Depois use "recriar TESTE" para repetir.</p>
+
+<div>CONTROLE (sem troca de type): <input id="ctrl" type="number" step="1" value="1.5"></div>
+<div id="slot">TESTE (troca type no input): </div>
+<button id="recreate">recriar TESTE</button>
+
 <pre id="log">[boot] script carregado</pre>
 <script>
 "use strict";
@@ -39,118 +41,76 @@ window.addEventListener("unhandledrejection", (ev) => {
 
 log("[boot] UA: " + navigator.userAgent);
 
-// Descreve um nó sem tocar em propriedades que possam ser proibidas.
-function describe(n) {
-  if (n === null || n === undefined) return String(n);
-  try {
-    const name = n.nodeName || "?";
-    const id = n.id ? "#" + n.id : "";
-    const type = n.nodeType;
-    return name + id + "(type=" + type + ")";
-  } catch (e) {
-    return "throw:" + e;
+// Churn de heap para aumentar a chance de o bloco liberado ser reutilizado.
+function pressure(rounds) {
+  const keep = [];
+  for (let r = 0; r < rounds; r++) {
+    const a = new Array(256);
+    for (let i = 0; i < a.length; i++) a[i] = { i: i, s: "x" + i + r };
+    keep.push(a);
+    if (keep.length > 64) keep.shift();
   }
+  return keep.length;
 }
 
-const input = document.getElementById("target");
+let seq = 0;
 
-// ---------------------------------------------------------------------------
-// Parte A: checagens sem interação.
-// ---------------------------------------------------------------------------
-function partA() {
-  log("== Parte A ==", "ok");
+// Liveness: após cada evento, um setTimeout confirma que o JS continua rodando.
+function liveness(tag) {
+  setTimeout(() => {
+    log("   [alive after " + tag + "] ok", "ok");
+  }, 0);
+}
 
-  // A1: shadowRoot exposto? Deve ser null para UA shadow.
-  try {
-    log("[A1] input.shadowRoot = " + describe(input.shadowRoot));
-  } catch (e) { log("[A1] throw: " + e, "warn"); }
+// Registra uma execução de handler e o tipo do elemento neste momento.
+function onEvent(kind, el, isControl) {
+  return (ev) => {
+    if (!ev.isTrusted) return;
+    const id = ++seq;
+    let typeNow = "?";
+    try { typeNow = el.type; } catch (e) { typeNow = "throw:" + e; }
+    log("[#" + id + " " + (isControl ? "CTRL" : "TESTE") + " " + kind + "] trusted, type=" + typeNow + " value=" + el.value, isControl ? "ok" : "warn");
 
-  // A2: filhos na light DOM. Deve ser zero, o inner text é UA.
-  log("[A2] childNodes.length = " + input.childNodes.length +
-      " firstChild = " + describe(input.firstChild));
-
-  // A3: getRootNode composed. Se vazar, pode retornar um ShadowRoot interno.
-  try {
-    const root = input.getRootNode({ composed: true });
-    log("[A3] getRootNode({composed:true}) = " + describe(root));
-  } catch (e) { log("[A3] throw: " + e, "warn"); }
-
-  // A4: attachShadow em input deve falhar (control).
-  try {
-    input.attachShadow({ mode: "open" });
-    log("[A4] attachShadow em input: permitido (inesperado)", "warn");
-  } catch (e) {
-    log("[A4] attachShadow em input bloqueado: " + e.name, "ok");
-  }
-
-  // A5: Range dentro do input. Se UA nodes forem expostos, cloneContents mostra algo.
-  try {
-    const r = document.createRange();
-    r.selectNodeContents(input);
-    const frag = r.cloneContents();
-    log("[A5] Range.cloneContents childNodes = " + frag.childNodes.length);
-  } catch (e) { log("[A5] throw: " + e, "warn"); }
-
-  // A6: selection após focus + select. anchorNode pode apontar para o inner text.
-  try {
-    input.focus();
-    input.select();
-    const sel = window.getSelection();
-    log("[A6] selection.anchorNode = " + describe(sel.anchorNode) +
-        " anchorOffset = " + sel.anchorOffset +
-        " rangeCount = " + sel.rangeCount);
-    if (sel.anchorNode) {
-      let p = sel.anchorNode, chain = [];
-      for (let i = 0; i < 6 && p; i++) { chain.push(describe(p)); p = p.parentNode; }
-      log("[A6] cadeia de parentNode: " + chain.join(" <- "));
+    if (!isControl) {
+      // Troca o type durante o dispatch e força churn de heap.
+      el.type = "text";
+      pressure(300);
+      log("   [#" + id + "] type trocado para text, churn feito", "warn");
     }
-  } catch (e) { log("[A6] throw: " + e, "warn"); }
-
-  // A7: cliques/eventos sintéticos não passam pelo UA shadow, então isto é controle.
-  let synthPath = null;
-  input.addEventListener("input", (ev) => {
-    synthPath = ev.composedPath().map(describe);
-  }, { once: true });
-  input.dispatchEvent(new Event("input"));
-  log("[A7] composedPath em evento sintético: " + (synthPath ? synthPath.join(" > ") : "null"));
-
-  log("== fim parte A ==", "ok");
+    liveness("#" + id);
+  };
 }
 
-// ---------------------------------------------------------------------------
-// Parte B: eventos reais de UI. Só registram; a interação é manual.
-// ---------------------------------------------------------------------------
-let uiCount = 0;
-const UI_MAX = 6;
-function logUiPath(kind, ev) {
-  if (uiCount >= UI_MAX) return;
-  uiCount++;
-  try {
-    const path = ev.composedPath().map(describe);
-    log("[B:" + kind + "] composedPath (" + path.length + "): " + path.join(" > "), "warn");
-    if (path.length > 0) {
-      const first = ev.composedPath()[0];
-      log("[B:" + kind + "] target=" + describe(ev.target) +
-          " first=" + describe(first) +
-          " isTrusted=" + ev.isTrusted);
-    }
-  } catch (e) { log("[B:" + kind + "] throw: " + e, "bad"); }
+// Campo de controle, só registra.
+const ctrl = document.getElementById("ctrl");
+ctrl.addEventListener("input", onEvent("input", ctrl, true));
+ctrl.addEventListener("change", onEvent("change", ctrl, true));
+ctrl.addEventListener("keydown", (ev) => log("[CTRL keydown " + ev.key + "] trusted=" + ev.isTrusted, "skip"));
+
+// Campo de teste, recriado sob demanda (depois da troca de type ele deixa de ser number).
+function makeTest() {
+  const slot = document.getElementById("slot");
+  const old = document.getElementById("test");
+  if (old) old.remove();
+  const el = document.createElement("input");
+  el.id = "test";
+  el.type = "number";
+  el.step = "1";
+  el.value = "1.5";
+  el.addEventListener("input", onEvent("input", el, false));
+  el.addEventListener("change", onEvent("change", el, false));
+  el.addEventListener("keydown", (ev) => log("[TESTE keydown " + ev.key + "] trusted=" + ev.isTrusted, "skip"));
+  slot.appendChild(el);
+  log("[boot] campo TESTE criado (type=number, value=1.5, step=1)");
 }
 
-input.addEventListener("focus", (ev) => logUiPath("focus", ev));
-input.addEventListener("keydown", (ev) => logUiPath("keydown:" + ev.key, ev));
-input.addEventListener("beforeinput", (ev) => logUiPath("beforeinput", ev));
-input.addEventListener("input", (ev) => {
-  if (ev.isTrusted) logUiPath("input", ev);
-});
-
-document.getElementById("rerunA").onclick = () => {
-  log("---- rerun ----");
-  partA();
+document.getElementById("recreate").onclick = () => {
+  log("---- recriar TESTE ----");
+  makeTest();
 };
 
-log("[B] aguardando interação: foque o campo e aperte setas/digite");
-setTimeout(partA, 0);
+makeTest();
+log("[boot] pronto. Foque CONTROLE e aperte Cima/Baixo.");
 </script>
 </body>
 </html>
