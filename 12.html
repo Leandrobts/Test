@@ -1,133 +1,117 @@
 <!DOCTYPE html>
-<html>
+<html lang="pt-BR">
 <head>
-<title>labels-list-destroyed-after-label-collected-crash-v2</title>
+<meta charset="utf-8">
+<title>probe v7: keydown sintético + reclaim</title>
+<style>
+  body { font: 14px monospace; background: #fff; color: #000; padding: 8px; }
+  pre { white-space: pre-wrap; }
+  .ok { color: #070; } .bad { color: #a00; } .warn { color: #b60; } .skip { color: #666; }
+  input { font: 14px monospace; width: 200px; }
+  button { margin: 4px 0; }
+</style>
 </head>
 <body>
-<p>Test v2: use-after-free via C++ WTF::WeakPtr — path: label.remove() antes do GC</p>
-<pre id="log"></pre>
+<p>probe v7 (cb56ebd). Sem testRunner/internals.</p>
+<p>Parte A roda sozinha: keydown sintético (JS) sobre um number. Parte B: foque TESTE e aperte Cima (controle real).</p>
+
+<div>CONTROLE: <input id="ctrl" type="number" step="1" value="1.5"></div>
+<div id="slot">TESTE: </div>
+<div id="reclaim" style="display:none"></div>
+<button id="recreate">recriar TESTE</button>
+<button id="synth">rodar A de novo</button>
+
+<pre id="log">[boot] script carregado</pre>
 <script>
-// gc() extraído de WebKit/LayoutTests/resources/gc.js
-function gc() {
-    function gcRec(n) {
-        if (n < 1)
-            return {};
-        var temp = { i: "ab" + i + (i / 100000) };
-        temp += "foo";
-        gcRec(n - 1);
+"use strict";
+
+const logEl = document.getElementById("log");
+function log(msg, cls) {
+  const line = document.createElement("span");
+  line.className = cls || "";
+  line.textContent = msg + "\n";
+  logEl.appendChild(line);
+  try { console.log(msg); } catch (e) {}
+}
+
+window.addEventListener("error", (ev) => {
+  log("[erro] " + ev.message + " @" + ev.lineno + ":" + ev.colno, "bad");
+});
+window.addEventListener("unhandledrejection", (ev) => {
+  log("[promise] " + String(ev.reason), "bad");
+});
+
+log("[boot] UA: " + navigator.userAgent);
+
+function pressure(rounds) {
+  const keep = [];
+  for (let r = 0; r < rounds; r++) {
+    const a = new Array(256);
+    for (let i = 0; i < a.length; i++) a[i] = { i: i, s: "x" + i + r };
+    keep.push(a);
+    if (keep.length > 64) keep.shift();
+  }
+  return keep.length;
+}
+
+// Parte A: keydown sintético. Se o default handler de spin rodar, o valor muda e um input confiável NÃO aparece (evento é não confiável), mas o valor muda.
+function partA() {
+  log("== Parte A: keydown sintético ==", "ok");
+  const el = document.createElement("input");
+  el.type = "number";
+  el.step = "1";
+  el.value = "1.5";
+  document.body.appendChild(el);
+  let inputs = 0;
+  el.addEventListener("input", () => { inputs++; });
+  el.focus();
+  const before = el.value;
+  el.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", keyCode: 38, bubbles: true, cancelable: true }));
+  log("[A] antes=" + before + " depois=" + el.value + " inputs=" + inputs +
+      (el.value !== before ? " -> spin ACIONADO por keydown sintético" : " -> sem spin"),
+      el.value !== before ? "warn" : "ok");
+  el.remove();
+}
+
+// Parte B: TESTE com troca de type no dispatch e reclaim de classe de tamanho parecida.
+let seq = 0;
+function makeTest() {
+  const slot = document.getElementById("slot");
+  const old = document.getElementById("test");
+  if (old) old.remove();
+  const el = document.createElement("input");
+  el.id = "test";
+  el.type = "number";
+  el.step = "1";
+  el.value = "1.5";
+  el.addEventListener("input", (ev) => {
+    if (!ev.isTrusted) return;
+    const id = ++seq;
+    log("[#" + id + " TESTE input] type=" + el.type + " value=" + el.value, "warn");
+    el.type = "text";
+    log("   [#" + id + "] type trocado para text", "warn");
+    // Reclaim: cria muitos inputs (alocam objetos InputType de tamanho parecido) para reocupar o bloco liberado.
+    const box = document.getElementById("reclaim");
+    for (let i = 0; i < 400; i++) {
+      const t = document.createElement("input");
+      t.type = (i % 2) ? "text" : "number";
+      box.appendChild(t);
     }
-    for (var i = 0; i < 10000; i++)
-        gcRec(10);
+    log("   [#" + id + "] 400 inputs criados para reclaim", "warn");
+    pressure(100);
+    setTimeout(() => { log("   [alive after #" + id + "] ok", "ok"); }, 0);
+  });
+  el.addEventListener("keydown", (ev) => log("[TESTE keydown " + ev.key + "] trusted=" + ev.isTrusted, "skip"));
+  slot.appendChild(el);
+  log("[boot] campo TESTE criado (number, step=1, value=1.5)");
 }
 
-function log(msg) {
-    document.getElementById('log').textContent += msg + '\n';
-}
+document.getElementById("recreate").onclick = () => { log("---- recriar TESTE ----"); document.getElementById("reclaim").innerHTML = ""; makeTest(); };
+document.getElementById("synth").onclick = () => { partA(); };
 
-// ---------------------------------------------------------------------------
-// DIAGNÓSTICO DO CAMINHO ALTERNATIVO (C++ WTF::WeakPtr)
-//
-// No test v1, gc() #1 NÃO anulou m_current porque o objeto C++ do <label>
-// ainda estava vivo no DOM tree (body → label via RefPtr C++).
-// O gc() do gc.js apenas cria pressão no GC JSC; isso não destrói objetos
-// C++ ref-counted que tenham refs do DOM tree.
-//
-// Caminho alternativo: destruir o C++ object do label explicitamente via
-// label.remove() ANTES do GC, dropando a ref do DOM tree sem que
-// invalidateCacheForDocument() veja hasValidCache() == true.
-//
-// Isso só funciona se LabelsNodeList NÃO escutar structural changes (ChildList):
-//
-//   CASO A — LabelsNodeList NÃO escuta ChildList:
-//     label.remove() → sem chamada a invalidateCacheForDocument()
-//     m_current ainda aponta para label C++ (vivo via JS ref temporariamente)
-//     label = null + gc() → label C++ RefCount = 0 → destrutor
-//       → WTF::WeakPtr m_current se anula → hasValidCache() = false
-//     LabelsNodeList ainda registrado! → continuar para UAF
-//
-//   CASO B — LabelsNodeList ESCUTA ChildList:
-//     label.remove() → invalidateCacheForDocument() chamado
-//     hasValidCache() == true (label C++ vivo via JS ref 'label')
-//     → Corretamente desregistra → bug não ativável por este path
-//     → Resultado: PASSOU (mesmo comportamento do v1)
-// ---------------------------------------------------------------------------
-
-var secondaryDocument = document.implementation.createHTMLDocument('');
-secondaryDocument.body.innerHTML = '<input id="i"><label for="i">label</label>';
-
-var input = secondaryDocument.getElementById('i');
-var label = secondaryDocument.querySelector('label[for="i"]');
-
-// [1] Prime m_current: acessa labels[0] sem salvar resultado.
-// Após esta linha: LabelsNodeList registrado em secondaryDocument,
-// m_current = WTF::WeakPtr → label C++ object (vivo, em DOM tree).
-input.labels[0];
-
-log('[1] labels[0] acessado — LabelsNodeList registrado, m_current primed');
-
-// [2] Remove o label do DOM tree.
-//
-// Neste momento: label C++ refs = {DOM tree (body→label)} + {JS wrapper de 'label'}
-// Após label.remove(): DOM tree libera RefPtr → label C++ refs = {JS wrapper de 'label'}
-// label C++ RefCount > 0 → label C++ AINDA VIVO.
-//
-// CASO A: LabelsNodeList ignora ChildList → sem invalidateCacheForDocument() aqui.
-//         m_current WTF::WeakPtr ainda válido (aponta para label C++ vivo).
-// CASO B: LabelsNodeList escuta ChildList → invalidateCacheForDocument() chamado.
-//         hasValidCache() == true (m_current não nulo, label C++ vivo via JS ref)
-//         → corretamente desregistra → bug inatingível por este path.
-label.remove();
-
-log('[2] label.remove() executado');
-log('    label C++ ainda vivo via JS ref "label" (RefCount >= 1)');
-
-// [3] Drop JS ref + GC.
-//
-// CASO A continuation:
-//   label = null → JS wrapper sem referência JS direta.
-//   gc() → JSC coleta o JS wrapper do label → C++ ref do JSC liberada
-//          → label C++ RefCount = 0 → destrutor de Element executa
-//          → WTF::WeakPtrFactory<Element>::~WeakPtrFactory() anula todas WeakPtrs
-//          → m_current == nullptr → hasValidCache() = false
-//   NENHUMA mutação DOM ocorreu → LabelsNodeList ainda registrado.
-//
-// CASO B: lista já desregistrada em [2], gc() apenas destrói label C++ sem efeito
-//         no registry.
-label = null;
-gc();
-
-log('[3] label = null + gc() — WTF::WeakPtr deveria ter anulado (Caso A)');
-
-// [4] Mutação DOM no secondaryDocument.
-//
-// CASO A: invalidateCacheForDocument() chamado.
-//         hasValidCache() == false → retorno antecipado → sem unregister.
-//         LabelsNodeList permanece registrado (ponteiro stale após destruição em [5]).
-//
-// Remove input do DOM para permitir destruição do C++ object em [5].
-secondaryDocument.body.innerHTML = '';
-input = null;
-
-log('[4] body.innerHTML="" — DOM mutation com hasValidCache()=false esperado (Caso A)');
-
-// [5] GC: input C++ destruído → NodeListsNodeData destruído
-//         → LabelsNodeList refcount → 0 → destrutor.
-//         hasValidCache() == false → pula deregistration.
-//         Ponteiro bruto LiveNodeList* permanece em m_listsInvalidatedAtDocument.
-gc();
-
-log('[5] gc() — LabelsNodeList destruído (esperado sem deregistration no Caso A)');
-
-// [6] Trigger UAF.
-// Document::invalidateNodeListAndCollectionCaches() percorre m_listsInvalidatedAtDocument
-// e dereferencia o ponteiro liberado → use-after-free → crash (Caso A).
-// Se PASSOU: Caso B confirmado (LabelsNodeList escuta ChildList, bug inatingível por DOM API).
-secondaryDocument.body.appendChild(secondaryDocument.createElement('div'));
-
-log('[6] PASSOU: sem crash');
-log('    Interpretacao: LabelsNodeList escuta ChildList (Caso B), ou WeakPtr');
-log('    nao foi anulado. Verificar no binario se invalidateCacheForDocument');
-log('    foi chamado em [2] com hasValidCache()==true.');
+makeTest();
+setTimeout(partA, 0);
+log("[boot] pronto. Foque TESTE e aperte Cima para a parte B.");
 </script>
 </body>
 </html>
