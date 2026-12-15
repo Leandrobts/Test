@@ -1,116 +1,239 @@
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
-<meta charset="utf-8">
-<title>probe v5: spin (setas) + dispatch + type change</title>
-<style>
-  body { font: 14px monospace; background: #fff; color: #000; padding: 8px; }
-  pre { white-space: pre-wrap; }
-  .ok { color: #070; } .bad { color: #a00; } .warn { color: #b60; } .skip { color: #666; }
-  input { font: 14px monospace; width: 200px; }
-  button { margin: 4px 0; }
-</style>
+  <meta charset="UTF-8">
+  <title>Diagnóstico WebKit - IndexedDB & Worker</title>
+  <style>
+    body {
+      font-family: monospace;
+      background: #121212;
+      color: #e0e0e0;
+      padding: 20px;
+      line-height: 1.5;
+    }
+    h1 { font-size: 1.2rem; color: #4fc3f7; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 15px;
+      background: #1e1e1e;
+    }
+    th, td {
+      border: 1px solid #333;
+      padding: 10px;
+      text-align: left;
+    }
+    th { background: #252525; }
+    .ok { color: #81c784; font-weight: bold; }
+    .fail { color: #e57373; font-weight: bold; }
+    .warn { color: #ffb74d; font-weight: bold; }
+    pre {
+      background: #1e1e1e;
+      padding: 10px;
+      border: 1px solid #333;
+      overflow-x: auto;
+      font-size: 0.85rem;
+    }
+  </style>
 </head>
 <body>
-<p>probe v5 (spin + dispatch, cb56ebd). Sem testRunner/internals.</p>
-<p>InstruÃ§Ãµes: foque o campo CONTROLE e aperte Cima/Baixo. Depois foque o campo TESTE e aperte Cima. Depois use "recriar TESTE" para repetir.</p>
+  <h1>Diagnóstico de Pré-requisitos (WebKit IDBRequest / Cursor UAF)</h1>
+  <div><strong>User-Agent:</strong> <span id="ua"></span></div>
 
-<div>CONTROLE (sem troca de type): <input id="ctrl" type="number" step="1" value="1.5"></div>
-<div id="slot">TESTE (troca type no input): </div>
-<button id="recreate">recriar TESTE</button>
+  <table>
+    <thead>
+      <tr>
+        <th>Componente / API</th>
+        <th>Status</th>
+        <th>Detalhes</th>
+      </tr>
+    </thead>
+    <tbody id="results"></tbody>
+  </table>
 
-<pre id="log">[boot] script carregado</pre>
-<script>
-"use strict";
+  <h2>Log Detalhado</h2>
+  <pre id="log"></pre>
 
-const logEl = document.getElementById("log");
-function log(msg, cls) {
-  const line = document.createElement("span");
-  line.className = cls || "";
-  line.textContent = msg + "\n";
-  logEl.appendChild(line);
-  try { console.log(msg); } catch (e) {}
-}
+  <script>
+    const resultsEl = document.getElementById('results');
+    const logEl = document.getElementById('log');
+    document.getElementById('ua').textContent = navigator.userAgent;
 
-window.addEventListener("error", (ev) => {
-  log("[erro] " + ev.message + " @" + ev.lineno + ":" + ev.colno, "bad");
-});
-window.addEventListener("unhandledrejection", (ev) => {
-  log("[promise] " + String(ev.reason), "bad");
-});
-
-log("[boot] UA: " + navigator.userAgent);
-
-// Churn de heap para aumentar a chance de o bloco liberado ser reutilizado.
-function pressure(rounds) {
-  const keep = [];
-  for (let r = 0; r < rounds; r++) {
-    const a = new Array(256);
-    for (let i = 0; i < a.length; i++) a[i] = { i: i, s: "x" + i + r };
-    keep.push(a);
-    if (keep.length > 64) keep.shift();
-  }
-  return keep.length;
-}
-
-let seq = 0;
-
-// Liveness: apÃ³s cada evento, um setTimeout confirma que o JS continua rodando.
-function liveness(tag) {
-  setTimeout(() => {
-    log("   [alive after " + tag + "] ok", "ok");
-  }, 0);
-}
-
-// Registra uma execuÃ§Ã£o de handler e o tipo do elemento neste momento.
-function onEvent(kind, el, isControl) {
-  return (ev) => {
-    if (!ev.isTrusted) return;
-    const id = ++seq;
-    let typeNow = "?";
-    try { typeNow = el.type; } catch (e) { typeNow = "throw:" + e; }
-    log("[#" + id + " " + (isControl ? "CTRL" : "TESTE") + " " + kind + "] trusted, type=" + typeNow + " value=" + el.value, isControl ? "ok" : "warn");
-
-    if (!isControl) {
-      // Troca o type durante o dispatch e forÃ§a churn de heap.
-      el.type = "text";
-      pressure(300);
-      log("   [#" + id + "] type trocado para text, churn feito", "warn");
+    function log(msg) {
+      logEl.textContent += `[${new Date().toISOString().split('T')[1].slice(0, -1)}] ${msg}\n`;
     }
-    liveness("#" + id);
-  };
-}
 
-// Campo de controle, sÃ³ registra.
-const ctrl = document.getElementById("ctrl");
-ctrl.addEventListener("input", onEvent("input", ctrl, true));
-ctrl.addEventListener("change", onEvent("change", ctrl, true));
-ctrl.addEventListener("keydown", (ev) => log("[CTRL keydown " + ev.key + "] trusted=" + ev.isTrusted, "skip"));
+    function addRow(name, statusClass, statusText, detail) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td>${name}</td>
+        <td class="${statusClass}">${statusText}</td>
+        <td>${detail}</td>
+      `;
+      resultsEl.appendChild(tr);
+    }
 
-// Campo de teste, recriado sob demanda (depois da troca de type ele deixa de ser number).
-function makeTest() {
-  const slot = document.getElementById("slot");
-  const old = document.getElementById("test");
-  if (old) old.remove();
-  const el = document.createElement("input");
-  el.id = "test";
-  el.type = "number";
-  el.step = "1";
-  el.value = "1.5";
-  el.addEventListener("input", onEvent("input", el, false));
-  el.addEventListener("change", onEvent("change", el, false));
-  el.addEventListener("keydown", (ev) => log("[TESTE keydown " + ev.key + "] trusted=" + ev.isTrusted, "skip"));
-  slot.appendChild(el);
-  log("[boot] campo TESTE criado (type=number, value=1.5, step=1)");
-}
+    function checkIndexedDBMainThread() {
+      const idb = window.indexedDB || window.webkitIndexedDB || window.mozIndexedDB;
+      if (!idb) {
+        addRow('IndexedDB (Main Thread)', 'fail', 'AUSENTE', 'Nenhuma interface indexedDB ou webkitIndexedDB encontrada.');
+        return Promise.resolve(false);
+      }
 
-document.getElementById("recreate").onclick = () => {
-  log("---- recriar TESTE ----");
-  makeTest();
-};
+      const prefix = window.indexedDB ? 'Padrão (window.indexedDB)' : 'Prefixado (webkitIndexedDB)';
+      addRow('Interface IndexedDB (Main)', 'ok', 'PRESENTE', prefix);
 
-makeTest();
-log("[boot] pronto. Foque CONTROLE e aperte Cima/Baixo.");
-</script>
+      return new Promise((resolve) => {
+        try {
+          const req = idb.open('diag_test_db', 1);
+          req.onupgradeneeded = (e) => {
+            const db = e.target.result;
+            if (!db.objectStoreNames.contains('store')) {
+              db.createObjectStore('store');
+            }
+          };
+          req.onsuccess = (e) => {
+            const db = e.target.result;
+            db.close();
+            try { idb.deleteDatabase('diag_test_db'); } catch (_) {}
+            addRow('Abertura/Escrita IDB (Main)', 'ok', 'FUNCIONAL', 'Banco aberto e fechado com sucesso.');
+            resolve(true);
+          };
+          req.onerror = (e) => {
+            addRow('Abertura/Escrita IDB (Main)', 'fail', 'ERRO', e.target.error ? e.target.error.message : 'Falha ao abrir banco');
+            resolve(false);
+          };
+          req.onblocked = () => {
+            addRow('Abertura/Escrita IDB (Main)', 'warn', 'BLOQUEADO', 'Evento onblocked disparado.');
+            resolve(false);
+          };
+        } catch (err) {
+          addRow('Abertura/Escrita IDB (Main)', 'fail', 'EXCEÇÃO', err.message);
+          resolve(false);
+        }
+      });
+    }
+
+    function checkWorkerAndWorkerIDB() {
+      if (typeof Worker === 'undefined') {
+        addRow('Web Workers', 'fail', 'AUSENTE', 'API Worker não suportada.');
+        return Promise.resolve();
+      }
+
+      const workerCode = `
+        self.onmessage = function() {
+          const idb = self.indexedDB || self.webkitIndexedDB;
+          const hasCursor = typeof self.IDBCursor !== 'undefined';
+          const hasRequest = typeof self.IDBRequest !== 'undefined';
+
+          if (!idb) {
+            self.postMessage({
+              workerOk: true,
+              idbOk: false,
+              detail: 'Worker ativo, mas self.indexedDB é undefined (IDBCursor: ' + hasCursor + ', IDBRequest: ' + hasRequest + ')'
+            });
+            return;
+          }
+
+          try {
+            const req = idb.open('diag_worker_db', 1);
+            req.onupgradeneeded = (e) => {
+              const db = e.target.result;
+              const store = db.createObjectStore('s');
+              store.add({ v: 1 }, 'k1');
+            };
+            req.onsuccess = (e) => {
+              const db = e.target.result;
+              const tx = db.transaction('s', 'readwrite');
+              const cReq = tx.objectStore('s').openCursor();
+              cReq.onsuccess = (ev) => {
+                const cursor = ev.target.result;
+                if (cursor) {
+                  const hasUpdate = typeof cursor.update === 'function';
+                  const hasContinue = typeof cursor.continue === 'function';
+                  db.close();
+                  try { idb.deleteDatabase('diag_worker_db'); } catch (_) {}
+                  self.postMessage({
+                    workerOk: true,
+                    idbOk: true,
+                    detail: 'IDB + IDBCursor funcionais no Worker (update: ' + hasUpdate + ', continue: ' + hasContinue + ')'
+                  });
+                } else {
+                  db.close();
+                  self.postMessage({ workerOk: true, idbOk: false, detail: 'Cursor retornou nulo.' });
+                }
+              };
+              cReq.onerror = () => {
+                self.postMessage({ workerOk: true, idbOk: false, detail: 'Erro ao abrir cursor no Worker.' });
+              };
+            };
+            req.onerror = (e) => {
+              self.postMessage({
+                workerOk: true,
+                idbOk: false,
+                detail: 'Erro ao abrir IDB no Worker: ' + (e.target.error ? e.target.error.message : 'desconhecido')
+              });
+            };
+          } catch (err) {
+            self.postMessage({ workerOk: true, idbOk: false, detail: 'Exceção no Worker: ' + err.message });
+          }
+        };
+      `;
+
+      return new Promise((resolve) => {
+        let worker;
+        let url;
+        try {
+          const blob = new Blob([workerCode], { type: 'application/javascript' });
+          url = URL.createObjectURL(blob);
+          worker = new Worker(url);
+        } catch (err) {
+          addRow('Web Workers (Blob URL)', 'fail', 'BLOQUEADO', `Falha ao instanciar Worker via Blob: ${err.message}`);
+          resolve();
+          return;
+        }
+
+        const timeout = setTimeout(() => {
+          addRow('Web Workers / IDB no Worker', 'warn', 'TIMEOUT', 'Worker não respondeu em 4 segundos.');
+          worker.terminate();
+          URL.revokeObjectURL(url);
+          resolve();
+        }, 4000);
+
+        worker.onmessage = (e) => {
+          clearTimeout(timeout);
+          const data = e.data;
+          addRow('Web Workers (Blob URL)', 'ok', 'FUNCIONAL', 'Instanciado e respondeu a mensagens.');
+          addRow('IndexedDB + IDBCursor no Worker', data.idbOk ? 'ok' : 'fail', data.idbOk ? 'FUNCIONAL' : 'INDISPONÍVEL', data.detail);
+
+          const hasTerminate = typeof worker.terminate === 'function';
+          addRow('worker.terminate()', hasTerminate ? 'ok' : 'fail', hasTerminate ? 'PRESENTE' : 'AUSENTE', 'Necessário para destruir o heap do Worker.');
+
+          worker.terminate();
+          URL.revokeObjectURL(url);
+          resolve();
+        };
+
+        worker.onerror = (err) => {
+          clearTimeout(timeout);
+          addRow('Web Workers', 'fail', 'ERRO', err.message || 'Erro de execução no Worker.');
+          URL.revokeObjectURL(url);
+          resolve();
+        };
+
+        worker.postMessage('start');
+      });
+    }
+
+    (async function runDiagnostics() {
+      log('Iniciando diagnóstico...');
+      addRow('JSON.parse (Pinning de Thread)', typeof JSON.parse === 'function' ? 'ok' : 'fail', 'PRESENTE', 'Usado para manter a thread do Worker ocupada.');
+      addRow('Blob / URL.createObjectURL', (typeof Blob !== 'undefined' && typeof URL !== 'undefined') ? 'ok' : 'fail', 'PRESENTE', 'Permite criar Workers inline sem arquivo externo.');
+
+      await checkIndexedDBMainThread();
+      await checkWorkerAndWorkerIDB();
+      log('Diagnóstico concluído.');
+    })();
+  </script>
 </body>
 </html>
