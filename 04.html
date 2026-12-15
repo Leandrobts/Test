@@ -2,27 +2,18 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<title>probe: setValue dispatch + type change</title>
+<title>probe v3: setValue dispatch + type change</title>
 <style>
   body { font: 14px monospace; background: #fff; color: #000; padding: 8px; }
   pre { white-space: pre-wrap; }
-  .ok { color: #070; } .bad { color: #a00; } .skip { color: #666; }
+  .ok { color: #070; } .bad { color: #a00; } .skip { color: #666; } .warn { color: #b60; }
 </style>
 </head>
 <body>
-<p>probe setValue dispatch / type-change (cb56ebd). Não requer testRunner nem internals.</p>
-<pre id="log"></pre>
+<p>probe v3 (cb56ebd). Sem testRunner/internals. Cada teste registra se o handler rodou.</p>
+<pre id="log">[boot] script carregado</pre>
 <script>
 "use strict";
-
-// ---------------------------------------------------------------------------
-// Crash recovery: o browser do PS4 recarrega a página no mesmo processo após
-// um crash. Antes de cada teste gravamos "started"; se a página recarregar e
-// encontrar um teste "started" sem "done", ele é marcado como CRASH e pulado.
-// ---------------------------------------------------------------------------
-const STORE_KEY = "probe-setvalue-dispatch:v1";
-const state = JSON.parse(localStorage.getItem(STORE_KEY) || "{}");
-const save = () => localStorage.setItem(STORE_KEY, JSON.stringify(state));
 
 const logEl = document.getElementById("log");
 function log(msg, cls) {
@@ -30,126 +21,186 @@ function log(msg, cls) {
   line.className = cls || "";
   line.textContent = msg + "\n";
   logEl.appendChild(line);
-  console.log(msg);
+  try { console.log(msg); } catch (e) {}
 }
 
-// Pressão de alocação entre o trigger e a leitura pós-liberação, para
-// aumentar a chance de o bloco liberado ser reutilizado.
+window.addEventListener("error", (ev) => {
+  log("[erro] " + ev.message + " @" + ev.lineno + ":" + ev.colno, "bad");
+});
+window.addEventListener("unhandledrejection", (ev) => {
+  log("[promise] " + String(ev.reason), "bad");
+});
+
+log("[boot] UA: " + navigator.userAgent);
+
+// ---------------------------------------------------------------------------
+// Storage com fallback (mesma lógica da v2).
+// ---------------------------------------------------------------------------
+const STORE_KEY = "probe-setvalue-dispatch:v3";
+let storage = null;
+try {
+  storage = window.localStorage;
+  storage.setItem("__probe_test", "1");
+  storage.removeItem("__probe_test");
+  log("[boot] localStorage disponível");
+} catch (e) {
+  storage = null;
+  log("[boot] localStorage indisponível: " + e, "skip");
+}
+
+let state = {};
+try {
+  if (storage) state = JSON.parse(storage.getItem(STORE_KEY) || "{}");
+} catch (e) {
+  log("[boot] estado inválido, reiniciando: " + e, "skip");
+  state = {};
+}
+
+const save = () => {
+  if (!storage) return;
+  try { storage.setItem(STORE_KEY, JSON.stringify(state)); }
+  catch (e) { log("[save] falhou: " + e, "skip"); }
+};
+
 function pressure(rounds) {
-  let keep = [];
+  const keep = [];
   for (let r = 0; r < rounds; r++) {
     const a = new Array(256);
-    for (let i = 0; i < a.length; i++) a[i] = { i, s: "x" + i + r };
+    for (let i = 0; i < a.length; i++) a[i] = { i: i, s: "x" + i + r };
     keep.push(a);
     if (keep.length > 64) keep.shift();
   }
   return keep.length;
 }
 
-// Cada teste recebe { build(), trigger(input), check(input) }.
-// build cria o elemento; trigger executa a chamada que pode disparar o handler;
-// check roda depois para confirmar que a página ainda responde.
+// Contador de execuções de handler; reiniciado em cada teste.
+let ran = 0;
+const bump = () => { ran++; };
+
+// Handler padrão: conta a execução e troca o type para outro InputType.
+function makeHandler(el, newType, extra) {
+  return () => {
+    bump();
+    el.type = newType;
+    if (extra) extra();
+  };
+}
+
 const tests = [];
 
-// Controle: sem evento. Deve sempre passar.
+// Auto-teste do harness: dispatchEvent manual DEVE acionar o handler.
+// Se ran continuar 0 aqui, o contador ou os handlers estão quebrados.
 tests.push({
-  id: "C1_value_setter_no_event",
-  desc: "control: value= (DispatchNoEvent), handler muda type",
+  id: "H0_harness_selfcheck",
+  desc: "harness: dispatchEvent('input') deve acionar o handler (ran=1)",
   build() {
     const el = document.createElement("input");
     el.type = "text";
-    el.oninput = el.onchange = () => { el.type = "button"; };
+    el.oninput = bump;
+    return el;
+  },
+  trigger(el) { el.dispatchEvent(new Event("input")); },
+  expectRan: 1,
+});
+
+tests.push({
+  id: "C1_value_setter_no_event",
+  desc: "control: value= (DispatchNoEvent)",
+  build() {
+    const el = document.createElement("input");
+    el.type = "text";
+    el.oninput = el.onchange = makeHandler(el, "button");
     return el;
   },
   trigger(el) { el.value = "abc"; },
+  expectRan: 0,
 });
 
-// Controle: setRangeText (DispatchNoEvent).
 tests.push({
   id: "C2_setRangeText_no_event",
-  desc: "control: setRangeText (DispatchNoEvent), handler muda type",
+  desc: "control: setRangeText (DispatchNoEvent)",
   build() {
     const el = document.createElement("input");
     el.type = "text";
     el.value = "before";
-    el.oninput = el.onchange = () => { el.type = "button"; };
+    el.oninput = el.onchange = makeHandler(el, "button");
     return el;
   },
   trigger(el) { el.setRangeText("", 0, el.value.length, "preserve"); },
+  expectRan: 0,
 });
 
-// Caminho com DispatchInputAndChangeEvent: stepUp em number com mismatch.
-// Passa por InputType::applyStep, que tem Ref protectedThis: esperado seguro.
+// Hipótese da spec: stepUp/stepDown por script NÃO disparam input/change.
 tests.push({
-  id: "S1_stepUp_mismatch_dispatch",
-  desc: "stepUp(1) number, valor fora do step -> input+change, handler muda type",
+  id: "S1_stepUp_mismatch",
+  desc: "stepUp(1) number, valor fora do step",
   build() {
     const el = document.createElement("input");
     el.type = "number";
     el.step = "1";
     el.value = "1.5";
-    el.oninput = el.onchange = () => { el.type = "text"; };
+    el.oninput = el.onchange = makeHandler(el, "text");
     return el;
   },
   trigger(el) { el.stepUp(1); },
+  expectRan: 0,
 });
 
-// Mesmo caminho, out-of-range -> DispatchInputAndChangeEvent em setValueAsDecimal.
 tests.push({
-  id: "S2_stepUp_clamp_dispatch",
-  desc: "stepUp(1) number acima do max, handler muda type",
+  id: "S2_stepUp_clamp",
+  desc: "stepUp(1) number acima do max",
   build() {
     const el = document.createElement("input");
     el.type = "number";
     el.max = "5";
     el.value = "10";
-    el.oninput = el.onchange = () => { el.type = "text"; };
+    el.oninput = el.onchange = makeHandler(el, "text");
     return el;
   },
   trigger(el) { el.stepUp(1); },
+  expectRan: 0,
 });
 
-// Mesmo caminho com handler que muda type e depois aloca memória.
 tests.push({
-  id: "S3_stepUp_mismatch_dispatch_pressure",
-  desc: "S1 + pressão de alocação no handler",
+  id: "S3_stepDown_mismatch_pressure",
+  desc: "stepDown(1) number mismatch + pressão no handler",
   build() {
     const el = document.createElement("input");
     el.type = "number";
     el.step = "1";
     el.value = "2.5";
-    el.oninput = el.onchange = () => { el.type = "text"; pressure(200); };
+    el.oninput = el.onchange = makeHandler(el, "text", () => pressure(200));
     return el;
   },
   trigger(el) { el.stepDown(1); },
+  expectRan: 0,
 });
 
-// Variante com type trocado para email (outro InputType que herda de TextField).
 tests.push({
-  id: "S4_stepUp_then_email",
+  id: "S4_stepUp_neg_email",
   desc: "stepUp(-1) number, handler troca para email",
   build() {
     const el = document.createElement("input");
     el.type = "number";
     el.step = "1";
     el.value = "0.5";
-    el.onchange = () => { el.type = "email"; };
+    el.onchange = makeHandler(el, "email");
     return el;
   },
   trigger(el) { el.stepUp(-1); },
+  expectRan: 0,
 });
 
-// Reset de form (DispatchNoEvent), handler muda type durante innerText update.
 tests.push({
   id: "R1_form_reset",
-  desc: "form.reset() com input text, handler muda type",
+  desc: "form.reset() com input text (DispatchNoEvent)",
   build() {
     const form = document.createElement("form");
     const el = document.createElement("input");
     el.type = "text";
     el.defaultValue = "d";
     el.value = "changed";
-    el.oninput = el.onchange = () => { el.type = "button"; };
+    el.oninput = el.onchange = makeHandler(el, "button");
     form.appendChild(el);
     document.body.appendChild(form);
     el.__form = form;
@@ -157,15 +208,13 @@ tests.push({
   },
   trigger(el) { el.__form.reset(); },
   cleanup(el) { el.__form.remove(); },
+  expectRan: 0,
 });
 
 function runTest(t) {
+  ran = 0;
   const el = t.build();
-  const cleanup = () => {
-    if (t.cleanup) t.cleanup(el);
-    else if (el.isConnected) el.remove();
-  };
-  if (!el.isConnected) document.body.appendChild(el);
+  if (!el.isConnected && !t.cleanup) document.body.appendChild(el);
 
   let threw = null;
   try {
@@ -176,13 +225,27 @@ function runTest(t) {
 
   pressure(50);
 
-  // Leituras pós-chamada. Se `this` do InputType foi liberado e acessado,
-  // o comportamento é indefinido: a página pode cair ou retornar lixo.
   let typeAfter = "?";
-  try { typeAfter = el.type; } catch (e) { typeAfter = "throw:" + e.message; }
-  const survived = true;
-  cleanup();
-  return { threw: threw ? String(threw) : null, typeAfter, survived };
+  try { typeAfter = el.type; } catch (e) { typeAfter = "throw:" + e; }
+  let valueAfter = "?";
+  try { valueAfter = el.value; } catch (e) { valueAfter = "throw:" + e; }
+
+  if (t.cleanup) t.cleanup(el);
+  else if (el.isConnected) el.remove();
+
+  return {
+    ran: ran,
+    expectRan: t.expectRan,
+    typeAfter: typeAfter,
+    valueAfter: valueAfter,
+    threw: threw ? String(threw) : null,
+  };
+}
+
+function verdict(r) {
+  if (r.threw) return "EXCEÇÃO";
+  if (r.ran === r.expectRan) return "como esperado";
+  return "DIVERGE da spec (ran=" + r.ran + ")";
 }
 
 function main() {
@@ -212,25 +275,30 @@ function main() {
     log("[" + t.id + "] " + t.desc);
 
     const r = runTest(t);
+    const v = verdict(r);
+    const cls = v === "como esperado" ? "ok" : "warn";
+    const result =
+      "ran=" + r.ran + " esperado=" + r.expectRan +
+      " type=" + r.typeAfter + " value=" + r.valueAfter +
+      (r.threw ? " threw=" + r.threw : "");
 
-    state[t.id] = {
-      status: "done",
-      result: "typeAfter=" + r.typeAfter + (r.threw ? " threw=" + r.threw : ""),
-    };
+    state[t.id] = { status: "done", result: result };
     save();
-    log("   -> sobreviveu. " + state[t.id].result, "ok");
+    log("   -> sobreviveu. " + result + " [" + v + "]", cls);
     setTimeout(next, 0);
   };
   next();
 }
 
-// Botão para zerar o estado entre execuções limpas.
-const reset = document.createElement("button");
-reset.textContent = "zerar estado";
-reset.onclick = () => { localStorage.removeItem(STORE_KEY); location.reload(); };
-document.body.insertBefore(reset, logEl);
+const resetBtn = document.createElement("button");
+resetBtn.textContent = "zerar estado";
+resetBtn.onclick = () => {
+  if (storage) { try { storage.removeItem(STORE_KEY); } catch (e) {} }
+  location.reload();
+};
+document.body.insertBefore(resetBtn, logEl);
 
-main();
+setTimeout(main, 0);
 </script>
 </body>
 </html>
