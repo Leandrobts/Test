@@ -2,15 +2,21 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<title>probe v3: setValue dispatch + type change</title>
+<title>probe v4: UA shadow leak</title>
 <style>
   body { font: 14px monospace; background: #fff; color: #000; padding: 8px; }
   pre { white-space: pre-wrap; }
-  .ok { color: #070; } .bad { color: #a00; } .skip { color: #666; } .warn { color: #b60; }
+  .ok { color: #070; } .bad { color: #a00; } .warn { color: #b60; } .skip { color: #666; }
+  input { font: 14px monospace; width: 260px; }
+  button { margin: 4px 0; }
 </style>
 </head>
 <body>
-<p>probe v3 (cb56ebd). Sem testRunner/internals. Cada teste registra se o handler rodou.</p>
+<p>probe v4 (UA shadow leak, cb56ebd). Sem testRunner/internals.</p>
+<p>Parte A roda sozinha. Parte B exige interação: foque o campo abaixo com o controle e digite/aperte setas.</p>
+<input id="target" type="number" value="1.5" step="1">
+<br>
+<button id="rerunA">rodar parte A de novo</button>
 <pre id="log">[boot] script carregado</pre>
 <script>
 "use strict";
@@ -33,272 +39,118 @@ window.addEventListener("unhandledrejection", (ev) => {
 
 log("[boot] UA: " + navigator.userAgent);
 
-// ---------------------------------------------------------------------------
-// Storage com fallback (mesma lógica da v2).
-// ---------------------------------------------------------------------------
-const STORE_KEY = "probe-setvalue-dispatch:v3";
-let storage = null;
-try {
-  storage = window.localStorage;
-  storage.setItem("__probe_test", "1");
-  storage.removeItem("__probe_test");
-  log("[boot] localStorage disponível");
-} catch (e) {
-  storage = null;
-  log("[boot] localStorage indisponível: " + e, "skip");
-}
-
-let state = {};
-try {
-  if (storage) state = JSON.parse(storage.getItem(STORE_KEY) || "{}");
-} catch (e) {
-  log("[boot] estado inválido, reiniciando: " + e, "skip");
-  state = {};
-}
-
-const save = () => {
-  if (!storage) return;
-  try { storage.setItem(STORE_KEY, JSON.stringify(state)); }
-  catch (e) { log("[save] falhou: " + e, "skip"); }
-};
-
-function pressure(rounds) {
-  const keep = [];
-  for (let r = 0; r < rounds; r++) {
-    const a = new Array(256);
-    for (let i = 0; i < a.length; i++) a[i] = { i: i, s: "x" + i + r };
-    keep.push(a);
-    if (keep.length > 64) keep.shift();
-  }
-  return keep.length;
-}
-
-// Contador de execuções de handler; reiniciado em cada teste.
-let ran = 0;
-const bump = () => { ran++; };
-
-// Handler padrão: conta a execução e troca o type para outro InputType.
-function makeHandler(el, newType, extra) {
-  return () => {
-    bump();
-    el.type = newType;
-    if (extra) extra();
-  };
-}
-
-const tests = [];
-
-// Auto-teste do harness: dispatchEvent manual DEVE acionar o handler.
-// Se ran continuar 0 aqui, o contador ou os handlers estão quebrados.
-tests.push({
-  id: "H0_harness_selfcheck",
-  desc: "harness: dispatchEvent('input') deve acionar o handler (ran=1)",
-  build() {
-    const el = document.createElement("input");
-    el.type = "text";
-    el.oninput = bump;
-    return el;
-  },
-  trigger(el) { el.dispatchEvent(new Event("input")); },
-  expectRan: 1,
-});
-
-tests.push({
-  id: "C1_value_setter_no_event",
-  desc: "control: value= (DispatchNoEvent)",
-  build() {
-    const el = document.createElement("input");
-    el.type = "text";
-    el.oninput = el.onchange = makeHandler(el, "button");
-    return el;
-  },
-  trigger(el) { el.value = "abc"; },
-  expectRan: 0,
-});
-
-tests.push({
-  id: "C2_setRangeText_no_event",
-  desc: "control: setRangeText (DispatchNoEvent)",
-  build() {
-    const el = document.createElement("input");
-    el.type = "text";
-    el.value = "before";
-    el.oninput = el.onchange = makeHandler(el, "button");
-    return el;
-  },
-  trigger(el) { el.setRangeText("", 0, el.value.length, "preserve"); },
-  expectRan: 0,
-});
-
-// Hipótese da spec: stepUp/stepDown por script NÃO disparam input/change.
-tests.push({
-  id: "S1_stepUp_mismatch",
-  desc: "stepUp(1) number, valor fora do step",
-  build() {
-    const el = document.createElement("input");
-    el.type = "number";
-    el.step = "1";
-    el.value = "1.5";
-    el.oninput = el.onchange = makeHandler(el, "text");
-    return el;
-  },
-  trigger(el) { el.stepUp(1); },
-  expectRan: 0,
-});
-
-tests.push({
-  id: "S2_stepUp_clamp",
-  desc: "stepUp(1) number acima do max",
-  build() {
-    const el = document.createElement("input");
-    el.type = "number";
-    el.max = "5";
-    el.value = "10";
-    el.oninput = el.onchange = makeHandler(el, "text");
-    return el;
-  },
-  trigger(el) { el.stepUp(1); },
-  expectRan: 0,
-});
-
-tests.push({
-  id: "S3_stepDown_mismatch_pressure",
-  desc: "stepDown(1) number mismatch + pressão no handler",
-  build() {
-    const el = document.createElement("input");
-    el.type = "number";
-    el.step = "1";
-    el.value = "2.5";
-    el.oninput = el.onchange = makeHandler(el, "text", () => pressure(200));
-    return el;
-  },
-  trigger(el) { el.stepDown(1); },
-  expectRan: 0,
-});
-
-tests.push({
-  id: "S4_stepUp_neg_email",
-  desc: "stepUp(-1) number, handler troca para email",
-  build() {
-    const el = document.createElement("input");
-    el.type = "number";
-    el.step = "1";
-    el.value = "0.5";
-    el.onchange = makeHandler(el, "email");
-    return el;
-  },
-  trigger(el) { el.stepUp(-1); },
-  expectRan: 0,
-});
-
-tests.push({
-  id: "R1_form_reset",
-  desc: "form.reset() com input text (DispatchNoEvent)",
-  build() {
-    const form = document.createElement("form");
-    const el = document.createElement("input");
-    el.type = "text";
-    el.defaultValue = "d";
-    el.value = "changed";
-    el.oninput = el.onchange = makeHandler(el, "button");
-    form.appendChild(el);
-    document.body.appendChild(form);
-    el.__form = form;
-    return el;
-  },
-  trigger(el) { el.__form.reset(); },
-  cleanup(el) { el.__form.remove(); },
-  expectRan: 0,
-});
-
-function runTest(t) {
-  ran = 0;
-  const el = t.build();
-  if (!el.isConnected && !t.cleanup) document.body.appendChild(el);
-
-  let threw = null;
+// Descreve um nó sem tocar em propriedades que possam ser proibidas.
+function describe(n) {
+  if (n === null || n === undefined) return String(n);
   try {
-    t.trigger(el);
+    const name = n.nodeName || "?";
+    const id = n.id ? "#" + n.id : "";
+    const type = n.nodeType;
+    return name + id + "(type=" + type + ")";
   } catch (e) {
-    threw = e;
+    return "throw:" + e;
+  }
+}
+
+const input = document.getElementById("target");
+
+// ---------------------------------------------------------------------------
+// Parte A: checagens sem interação.
+// ---------------------------------------------------------------------------
+function partA() {
+  log("== Parte A ==", "ok");
+
+  // A1: shadowRoot exposto? Deve ser null para UA shadow.
+  try {
+    log("[A1] input.shadowRoot = " + describe(input.shadowRoot));
+  } catch (e) { log("[A1] throw: " + e, "warn"); }
+
+  // A2: filhos na light DOM. Deve ser zero, o inner text é UA.
+  log("[A2] childNodes.length = " + input.childNodes.length +
+      " firstChild = " + describe(input.firstChild));
+
+  // A3: getRootNode composed. Se vazar, pode retornar um ShadowRoot interno.
+  try {
+    const root = input.getRootNode({ composed: true });
+    log("[A3] getRootNode({composed:true}) = " + describe(root));
+  } catch (e) { log("[A3] throw: " + e, "warn"); }
+
+  // A4: attachShadow em input deve falhar (control).
+  try {
+    input.attachShadow({ mode: "open" });
+    log("[A4] attachShadow em input: permitido (inesperado)", "warn");
+  } catch (e) {
+    log("[A4] attachShadow em input bloqueado: " + e.name, "ok");
   }
 
-  pressure(50);
+  // A5: Range dentro do input. Se UA nodes forem expostos, cloneContents mostra algo.
+  try {
+    const r = document.createRange();
+    r.selectNodeContents(input);
+    const frag = r.cloneContents();
+    log("[A5] Range.cloneContents childNodes = " + frag.childNodes.length);
+  } catch (e) { log("[A5] throw: " + e, "warn"); }
 
-  let typeAfter = "?";
-  try { typeAfter = el.type; } catch (e) { typeAfter = "throw:" + e; }
-  let valueAfter = "?";
-  try { valueAfter = el.value; } catch (e) { valueAfter = "throw:" + e; }
+  // A6: selection após focus + select. anchorNode pode apontar para o inner text.
+  try {
+    input.focus();
+    input.select();
+    const sel = window.getSelection();
+    log("[A6] selection.anchorNode = " + describe(sel.anchorNode) +
+        " anchorOffset = " + sel.anchorOffset +
+        " rangeCount = " + sel.rangeCount);
+    if (sel.anchorNode) {
+      let p = sel.anchorNode, chain = [];
+      for (let i = 0; i < 6 && p; i++) { chain.push(describe(p)); p = p.parentNode; }
+      log("[A6] cadeia de parentNode: " + chain.join(" <- "));
+    }
+  } catch (e) { log("[A6] throw: " + e, "warn"); }
 
-  if (t.cleanup) t.cleanup(el);
-  else if (el.isConnected) el.remove();
+  // A7: cliques/eventos sintéticos não passam pelo UA shadow, então isto é controle.
+  let synthPath = null;
+  input.addEventListener("input", (ev) => {
+    synthPath = ev.composedPath().map(describe);
+  }, { once: true });
+  input.dispatchEvent(new Event("input"));
+  log("[A7] composedPath em evento sintético: " + (synthPath ? synthPath.join(" > ") : "null"));
 
-  return {
-    ran: ran,
-    expectRan: t.expectRan,
-    typeAfter: typeAfter,
-    valueAfter: valueAfter,
-    threw: threw ? String(threw) : null,
-  };
+  log("== fim parte A ==", "ok");
 }
 
-function verdict(r) {
-  if (r.threw) return "EXCEÇÃO";
-  if (r.ran === r.expectRan) return "como esperado";
-  return "DIVERGE da spec (ran=" + r.ran + ")";
+// ---------------------------------------------------------------------------
+// Parte B: eventos reais de UI. Só registram; a interação é manual.
+// ---------------------------------------------------------------------------
+let uiCount = 0;
+const UI_MAX = 6;
+function logUiPath(kind, ev) {
+  if (uiCount >= UI_MAX) return;
+  uiCount++;
+  try {
+    const path = ev.composedPath().map(describe);
+    log("[B:" + kind + "] composedPath (" + path.length + "): " + path.join(" > "), "warn");
+    if (path.length > 0) {
+      const first = ev.composedPath()[0];
+      log("[B:" + kind + "] target=" + describe(ev.target) +
+          " first=" + describe(first) +
+          " isTrusted=" + ev.isTrusted);
+    }
+  } catch (e) { log("[B:" + kind + "] throw: " + e, "bad"); }
 }
 
-function main() {
-  const start = Date.now();
-  let idx = 0;
-  const next = () => {
-    if (idx >= tests.length) {
-      save();
-      log("== fim (" + (Date.now() - start) + "ms) ==", "ok");
-      return;
-    }
-    const t = tests[idx++];
-    const rec = state[t.id] || {};
-    if (rec.status === "done") {
-      log("[" + t.id + "] já concluído: " + rec.result, "skip");
-      return next();
-    }
-    if (rec.status === "started") {
-      state[t.id] = { status: "crash" };
-      save();
-      log("[" + t.id + "] CRASH na execução anterior (pulado): " + t.desc, "bad");
-      return next();
-    }
+input.addEventListener("focus", (ev) => logUiPath("focus", ev));
+input.addEventListener("keydown", (ev) => logUiPath("keydown:" + ev.key, ev));
+input.addEventListener("beforeinput", (ev) => logUiPath("beforeinput", ev));
+input.addEventListener("input", (ev) => {
+  if (ev.isTrusted) logUiPath("input", ev);
+});
 
-    state[t.id] = { status: "started" };
-    save();
-    log("[" + t.id + "] " + t.desc);
-
-    const r = runTest(t);
-    const v = verdict(r);
-    const cls = v === "como esperado" ? "ok" : "warn";
-    const result =
-      "ran=" + r.ran + " esperado=" + r.expectRan +
-      " type=" + r.typeAfter + " value=" + r.valueAfter +
-      (r.threw ? " threw=" + r.threw : "");
-
-    state[t.id] = { status: "done", result: result };
-    save();
-    log("   -> sobreviveu. " + result + " [" + v + "]", cls);
-    setTimeout(next, 0);
-  };
-  next();
-}
-
-const resetBtn = document.createElement("button");
-resetBtn.textContent = "zerar estado";
-resetBtn.onclick = () => {
-  if (storage) { try { storage.removeItem(STORE_KEY); } catch (e) {} }
-  location.reload();
+document.getElementById("rerunA").onclick = () => {
+  log("---- rerun ----");
+  partA();
 };
-document.body.insertBefore(resetBtn, logEl);
 
-setTimeout(main, 0);
+log("[B] aguardando interação: foque o campo e aperte setas/digite");
+setTimeout(partA, 0);
 </script>
 </body>
 </html>
