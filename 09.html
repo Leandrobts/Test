@@ -1,328 +1,192 @@
-<!doctype html>
+<!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>PS4 WebKit - InputType reentrancy alternatives A-E</title>
+<style>
+#target { display:block; width:120px; height:40px; contain:strict; font-size:24px; text-decoration-line:underline; }
+button { font-size:18px; margin:3px; padding:6px 10px; }
+</style>
 </head>
 <body>
-<h1>PS4 WebKit - InputType reentrancy tests A-E</h1>
-<p>Run each test separately first. The buttons allow one test to be repeated without running the others.</p>
-<p>
-<button onclick="runA()">Run A - search to text during callback</button>
-<button onclick="runB()">Run B - nested setRangeText</button>
-<button onclick="runC()">Run C - iframe unload/navigation</button>
-<button onclick="runD()">Run D - value setter</button>
-<button onclick="runE()">Run E - other editor controls</button>
-<button onclick="runAll()">Run all A-E</button>
-<button onclick="clearLog()">Clear log</button>
-</p>
-<pre id="log">Ready. No test has run yet.</pre>
-
+<div id="rowF"></div>
+<div id="rowK"></div>
+<div id="rowT"></div>
+<div id="target"></div>
+<pre id="log"></pre>
 <script>
-(function () {
-    var output = document.getElementById("log");
-    var activeUnloadCallbacks = {};
+var out = function (m) { document.getElementById("log").textContent += m + "\n"; };
 
-    window.__ps4InputTypeUnload = function (label) {
-        log(label + ": iframe unload event fired");
-        var callback = activeUnloadCallbacks[label];
-        if (callback)
-            callback();
+// Linha do tempo persistida: sobrevive ao crash
+var mark = function (s) {
+  var prev = localStorage.getItem("timeline") || "";
+  localStorage.setItem("timeline", prev + Math.round(performance.now()) + " " + s + "\n");
+};
+
+function param(name, def) {
+  var m = location.search.match(new RegExp("[?&]" + name + "=([^&]+)"));
+  return m ? m[1] : def;
+}
+
+var F = param("f", "data");
+var K = param("k", "A");
+var T = param("t", "none");
+
+var FONTS = [["data", "Ahem (data:)"], ["local", "Helvetica (local)"]];
+var KEYS = [["A", "A: 1ch"], ["B", "B: from-font"], ["C", "C: 1px (controle)"]];
+var TRIGGERS = [
+  ["none", "nenhum"],
+  ["fonts", "document.fonts.status"],
+  ["anim", "Animation antes"],
+  ["computed", "getComputedStyle"],
+  ["layout", "offsetWidth"],
+  ["body", "body.offsetHeight"],
+  ["getanim", "getAnimations"],
+  ["nocommit", "sem commit"]
+];
+
+function mkButton(label, active, href) {
+  var b = document.createElement("button");
+  b.textContent = (active ? "> " : "") + label;
+  b.onclick = function () { location.href = href; };
+  return b;
+}
+
+// Cada botão troca só o seu grupo e mantém os outros
+function buildRow(id, items, selected, group) {
+  var row = document.getElementById(id);
+  for (var i = 0; i < items.length; i++) {
+    var v = items[i][0];
+    var href = "?f=" + (group === "f" ? v : F) +
+               "&k=" + (group === "k" ? v : K) +
+               "&t=" + (group === "t" ? v : T);
+    row.appendChild(mkButton(items[i][1], v === selected, href));
+  }
+}
+
+buildRow("rowF", FONTS, F, "f");
+buildRow("rowK", KEYS, K, "k");
+buildRow("rowT", TRIGGERS, T, "t");
+
+// Se a execução anterior não terminou, mostra onde parou
+var previous = localStorage.getItem("timeline");
+if (previous) {
+  out("EXECUÇÃO ANTERIOR NÃO TERMINOU. Linha do tempo:\n" + previous);
+  localStorage.removeItem("timeline");
+}
+
+function loadFontAsDataURL(path) {
+  return fetch(path)
+    .then(function (r) { return r.arrayBuffer(); })
+    .then(function (buffer) {
+      return new Promise(function (resolve, reject) {
+        var reader = new FileReader();
+        reader.onload = function (e) { resolve(e.target.result); };
+        reader.onerror = reject;
+        reader.readAsDataURL(new Blob([buffer], { type: "font/woff" }));
+      });
+    });
+}
+
+function fontSource() {
+  if (F === "local") return Promise.resolve('local("Helvetica")');
+  return loadFontAsDataURL("resources/Ahem.woff").then(function (d) {
+    return 'url("' + d + '")';
+  });
+}
+
+function runTest() {
+  mark("teste f=" + F + " k=" + K + " t=" + T);
+
+  fontSource().then(function (src) {
+    mark("fonte-pronta");
+
+    var target = document.getElementById("target");
+    target.style.fontFamily = '"KF", monospace';
+
+    var face = new FontFace("KF", src);
+    document.fonts.add(face);
+    mark("face-adicionada");
+
+    var look = {
+      A: { letterSpacing: "1ch" },
+      B: { textDecorationThickness: "from-font" },
+      C: { letterSpacing: "1px" }
+    }[K];
+    var k0 = { backgroundColor: "rgb(1, 2, 3)" };
+    for (var p in look) k0[p] = look[p];
+    var effect = new KeyframeEffect(target, [
+      k0,
+      { letterSpacing: "7px", backgroundColor: "rgb(4, 5, 6)" }
+    ], { duration: 1000, fill: "both" });
+    mark("effect-criado");
+
+    // A fase atual é gravada no momento da reentrada
+    var phase = "antes";
+    var fired = null;
+    Object.defineProperty(FontFace.prototype, "then", {
+      configurable: true,
+      get: function () {
+        if (fired) return undefined;
+        fired = phase;
+        mark("hook fase=" + phase);
+        effect.setKeyframes([]);
+        mark("setKeyframes-retornou");
+        return undefined;
+      }
+    });
+
+    var loaded = face.loaded;
+    mark("loaded-acessado");
+
+    var animation = null;
+    var makeAnim = function () {
+      animation = new Animation(effect, document.timeline);
+      animation.pause();
+      animation.currentTime = 500;
     };
 
-    window.__ps4InputTypeLog = function (message) {
-        log(message);
-    };
+    // Gatilho isolado, antes do commit
+    phase = "pre:" + T;
+    mark("pre-inicio " + T);
+    try {
+      if (T === "fonts") { void document.fonts.status; }
+      else if (T === "anim") { makeAnim(); }
+      else if (T === "computed") { void getComputedStyle(target).letterSpacing; }
+      else if (T === "layout") { void target.offsetWidth; }
+      else if (T === "body") { void document.body.offsetHeight; }
+      else if (T === "getanim") {
+        if (target.getAnimations) void target.getAnimations().length;
+        else mark("getAnimations-indisponivel");
+      }
+    } catch (e) { mark("excecao-pre " + e); }
+    mark("pre-fim");
 
-    function log(message) {
-        output.textContent += "\n" + message;
+    if (!animation) makeAnim();
+
+    phase = "commit";
+    if (T !== "nocommit") {
+      mark("commit-entra");
+      try { animation.commitStyles(); } catch (e) { mark("excecao-commit " + e); }
+      mark("commit-retorna");
     }
 
-    function section(name) {
-        log("");
-        log("========== " + name + " ==========");
-    }
+    phase = "post";
+    out("f=" + F + " k=" + K + " t=" + T + " | face=" + face.status + " | hook fase=" + fired);
+    setTimeout(function () {
+      mark("fim");
+      out("2s: face=" + face.status + " hook fase=" + fired);
+      localStorage.removeItem("timeline");
+    }, 2000);
+  }).catch(function (e) {
+    out("erro: " + e);
+  });
+}
 
-    function makeInput(type, value) {
-        var input = document.createElement("input");
-        input.type = type;
-        input.value = value || "abcdef";
-        document.body.appendChild(input);
-        return input;
-    }
-
-    function safeRemove(element) {
-        if (element && element.parentNode)
-            element.parentNode.removeChild(element);
-    }
-
-    function createUnloadFrame(label, callback) {
-        return new Promise(function (resolve) {
-            var frame = document.createElement("iframe");
-            activeUnloadCallbacks[label] = callback;
-            frame.addEventListener("load", function () {
-                log(label + ": initial iframe document loaded");
-                resolve(frame);
-            }, false);
-            frame.srcdoc = '<!doctype html><script>window.addEventListener("unload",function(){parent.__ps4InputTypeUnload("' + label + '");},false);<\/script>';
-            document.body.appendChild(frame);
-        });
-    }
-
-    function observeEvents(input, label, state) {
-        var names = ["beforeinput", "input", "change", "select"];
-        for (var i = 0; i < names.length; ++i) {
-            (function (eventName) {
-                input.addEventListener(eventName, function () {
-                    state.eventCount++;
-                    log(label + ": event '" + eventName + "' observed; operationActive=" + !!state.operationActive);
-                    if (state.onEvent)
-                        state.onEvent(eventName);
-                }, false);
-            })(names[i]);
-        }
-    }
-
-    window.runA = async function () {
-        section("A - change search to text from a synchronous event callback");
-        var input = makeInput("search", "abcdef");
-        var state = { operationActive: false, eventCount: 0, changed: false };
-        observeEvents(input, "A", state);
-        input.addEventListener("input", function () {
-            if (state.operationActive && !state.changed) {
-                state.changed = true;
-                log("A: changing type from search to text inside the input event callback");
-                try {
-                    input.type = "text";
-                    log("A: type after change=" + input.type);
-                } catch (error) {
-                    log("A: type change threw: " + error);
-                }
-            }
-        }, false);
-
-        log("A: before call; type=" + input.type + "; value=" + input.value);
-        state.operationActive = true;
-        try {
-            input.setRangeText("X", 1, 2, "preserve");
-            log("A: setRangeText returned; type=" + input.type + "; value=" + input.value);
-        } catch (error) {
-            log("A: setRangeText threw: " + error);
-        }
-        state.operationActive = false;
-        log("A: events observed=" + state.eventCount + "; typeChangedInsideOperation=" + state.changed);
-        safeRemove(input);
-    };
-
-    window.runB = async function () {
-        section("B - nested setRangeText from a synchronous event callback");
-        var input = makeInput("search", "abcdef");
-        var state = { operationActive: false, eventCount: 0, nestedStarted: false, nestedReturned: false };
-        observeEvents(input, "B", state);
-        input.addEventListener("input", function () {
-            if (state.operationActive && !state.nestedStarted) {
-                state.nestedStarted = true;
-                log("B: starting nested setRangeText while the outer call is active");
-                try {
-                    input.setRangeText("N", 0, 0, "preserve");
-                    state.nestedReturned = true;
-                    log("B: nested setRangeText returned; value=" + input.value);
-                } catch (error) {
-                    log("B: nested setRangeText threw: " + error);
-                }
-            }
-        }, false);
-
-        state.operationActive = true;
-        try {
-            input.setRangeText("O", 1, 2, "preserve");
-            log("B: outer setRangeText returned; value=" + input.value);
-        } catch (error) {
-            log("B: outer setRangeText threw: " + error);
-        }
-        state.operationActive = false;
-        log("B: events observed=" + state.eventCount + "; nestedStarted=" + state.nestedStarted + "; nestedReturned=" + state.nestedReturned);
-        safeRemove(input);
-    };
-
-    window.runC = async function () {
-        section("C1 - remove iframe from a callback during setRangeText");
-        var input1 = makeInput("search", "abcdef");
-        var state1 = { operationActive: false, eventCount: 0, unloadDuringOperation: false, unloadCount: 0 };
-        var frame1 = await createUnloadFrame("C1", function () {
-            state1.unloadCount++;
-            state1.unloadDuringOperation = !!state1.operationActive;
-            log("C1: unload callback; operationActive=" + !!state1.operationActive);
-            try {
-                log("C1: changing input type search -> text from unload");
-                input1.type = "text";
-                log("C1: input type is now " + input1.type);
-            } catch (error) {
-                log("C1: type change threw: " + error);
-            }
-        });
-        input1.addEventListener("input", function () {
-            if (state1.operationActive && frame1.parentNode) {
-                log("C1: input event callback removing iframe");
-                safeRemove(frame1);
-            }
-        }, false);
-        state1.operationActive = true;
-        try {
-            input1.setRangeText("X", 1, 2, "preserve");
-            log("C1: setRangeText returned; type=" + input1.type + "; value=" + input1.value);
-        } catch (error) {
-            log("C1: setRangeText threw: " + error);
-        }
-        state1.operationActive = false;
-        safeRemove(frame1);
-        log("C1: final unloadCount=" + state1.unloadCount + "; unloadDuringSetRangeText=" + state1.unloadDuringOperation);
-        safeRemove(input1);
-        delete activeUnloadCallbacks.C1;
-
-        section("C2 - navigate iframe by replacing srcdoc from a callback during setRangeText");
-        var input2 = makeInput("search", "abcdef");
-        var state2 = { operationActive: false, eventCount: 0, unloadDuringOperation: false, unloadCount: 0 };
-        var frame2 = await createUnloadFrame("C2", function () {
-            state2.unloadCount++;
-            if (state2.operationActive)
-                state2.unloadDuringOperation = true;
-            log("C2: unload callback; operationActive=" + !!state2.operationActive);
-            try {
-                input2.type = "text";
-                log("C2: input type after unload callback=" + input2.type);
-            } catch (error) {
-                log("C2: type change threw: " + error);
-            }
-        });
-        input2.addEventListener("input", function () {
-            if (state2.operationActive && !state2.navigationRequested) {
-                state2.navigationRequested = true;
-                log("C2: input event callback replacing iframe srcdoc");
-                frame2.srcdoc = '<!doctype html><p>replacement iframe document</p>';
-            }
-        }, false);
-        state2.operationActive = true;
-        try {
-            input2.setRangeText("X", 1, 2, "preserve");
-            log("C2: setRangeText returned; type=" + input2.type + "; value=" + input2.value);
-        } catch (error) {
-            log("C2: setRangeText threw: " + error);
-        }
-        state2.operationActive = false;
-        await new Promise(function (resolve) { setTimeout(resolve, 150); });
-        safeRemove(frame2);
-        log("C2: final unloadCount=" + state2.unloadCount + "; unloadDuringSetRangeText=" + state2.unloadDuringOperation + "; navigationRequested=" + !!state2.navigationRequested);
-        safeRemove(input2);
-        delete activeUnloadCallbacks.C2;
-    };
-
-    window.runD = async function () {
-        section("D - value property setter with event and iframe-unload observation");
-        var input = makeInput("search", "before");
-        var state = { operationActive: false, eventCount: 0, unloadDuringOperation: false, unloadCount: 0 };
-        observeEvents(input, "D", state);
-        var frame = await createUnloadFrame("D", function () {
-            state.unloadCount++;
-            if (state.operationActive)
-                state.unloadDuringOperation = true;
-            log("D: unload callback; valueSetterActive=" + !!state.operationActive);
-            try {
-                input.type = "text";
-                log("D: input type after unload callback=" + input.type);
-            } catch (error) {
-                log("D: type change threw: " + error);
-            }
-        });
-
-        state.operationActive = true;
-        try {
-            log("D: assigning input.value while valueSetterActive=true");
-            input.value = "replacement value";
-            log("D: value setter returned; type=" + input.type + "; value=" + input.value);
-        } catch (error) {
-            log("D: value setter threw: " + error);
-        }
-        state.operationActive = false;
-        log("D: events observed during setter=" + state.eventCount + "; unloadCount during setter=" + state.unloadCount);
-        log("D: removing iframe now, after value setter has returned");
-        safeRemove(frame);
-        log("D: final unloadCount=" + state.unloadCount + "; unloadDuringValueSetter=" + state.unloadDuringOperation);
-        safeRemove(input);
-        delete activeUnloadCallbacks.D;
-    };
-
-    window.runE = async function () {
-        section("E - compare other input types and editor-like controls");
-        var types = ["search", "text", "tel", "url", "password", "email", "number", "range", "date", "time", "color"];
-        for (var i = 0; i < types.length; ++i) {
-            var type = types[i];
-            var input = makeInput(type, "12345");
-            var shadowRootResult = "not checked";
-            var selectionResult = "not checked";
-            try {
-                shadowRootResult = input.shadowRoot ? "accessible" : "null/inaccessible";
-            } catch (error) {
-                shadowRootResult = "getter threw: " + error;
-            }
-            try {
-                selectionResult = "selectionStart=" + input.selectionStart;
-            } catch (error) {
-                selectionResult = "selectionStart threw: " + error;
-            }
-            log("E: input type=" + type + "; shadowRoot=" + shadowRootResult + "; " + selectionResult);
-            try {
-                input.setRangeText("X", 1, 3, "preserve");
-                log("E:   setRangeText succeeded; value=" + input.value);
-            } catch (error) {
-                log("E:   setRangeText threw: " + error);
-            }
-            safeRemove(input);
-        }
-
-        var textarea = document.createElement("textarea");
-        textarea.value = "12345";
-        document.body.appendChild(textarea);
-        try {
-            textarea.setRangeText("X", 1, 3, "preserve");
-            log("E: textarea setRangeText succeeded; value=" + textarea.value + " (different element implementation from HTMLInputElement)");
-        } catch (error) {
-            log("E: textarea setRangeText threw: " + error);
-        }
-        safeRemove(textarea);
-
-        var editable = document.createElement("div");
-        editable.contentEditable = "plaintext-only";
-        editable.textContent = "editable area";
-        document.body.appendChild(editable);
-        log("E: contenteditable plaintext-only available=" + (editable.contentEditable === "plaintext-only"));
-        log("E: contenteditable is an ordinary DOM editing host, not an input's internal editor");
-        safeRemove(editable);
-    };
-
-    window.runAll = async function () {
-        section("RUN ALL A-E");
-        var tests = [
-            ["A", window.runA],
-            ["B", window.runB],
-            ["C", window.runC],
-            ["D", window.runD],
-            ["E", window.runE]
-        ];
-        for (var i = 0; i < tests.length; ++i) {
-            try {
-                await tests[i][1]();
-            } catch (error) {
-                log("RUN ALL: test " + tests[i][0] + " ended with an uncaught error: " + error);
-            }
-        }
-        section("ALL TESTS FINISHED");
-    };
-
-    window.clearLog = function () {
-        output.textContent = "Log cleared.";
-    };
-})();
+if (location.search.indexOf("t=") >= 0) {
+  runTest();
+} else {
+  out("Escolha fonte, variante e gatilho nos botões acima.");
+}
 </script>
 </body>
 </html>
