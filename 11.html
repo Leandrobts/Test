@@ -1,112 +1,174 @@
 <!DOCTYPE html>
-<html lang="pt-BR">
+<html>
 <head>
 <meta charset="utf-8">
-<title>probe v6: spin + datalist oracle + type change</title>
 <style>
-  body { font: 14px monospace; background: #fff; color: #000; padding: 8px; }
-  pre { white-space: pre-wrap; }
-  .ok { color: #070; } .bad { color: #a00; } .warn { color: #b60; } .skip { color: #666; }
-  input { font: 14px monospace; width: 200px; }
-  button { margin: 4px 0; }
+#target { display:block; width:120px; height:40px; contain:strict; font-size:24px; text-decoration-line:underline; }
+button { font-size:18px; margin:3px; padding:6px 10px; }
 </style>
 </head>
 <body>
-<p>probe v6 (spin + datalist oracle, cb56ebd). Sem testRunner/internals.</p>
-<p>Passo 1: foque CONTROLE e aperte Cima. Observe se aparece a lista de sugestões (datalist) embaixo do campo. Anote SIM/NÃO.</p>
-<p>Passo 2: foque TESTE e aperte Cima. Anote se a lista aparece e se a página continua respondendo.</p>
-
-<div>CONTROLE (sem troca de type): <input id="ctrl" type="number" step="1" value="1.5" list="dl"></div>
-<div id="slot">TESTE (troca type no dispatch): </div>
-<datalist id="dl"><option value="1"><option value="2"><option value="3"></datalist>
-<button id="recreate">recriar TESTE</button>
-
-<pre id="log">[boot] script carregado</pre>
+<div id="row_f"></div>
+<div id="row_g"></div>
+<div id="row_t"></div>
+<div id="target"></div>
+<pre id="log"></pre>
 <script>
-"use strict";
+var out = function (m) { document.getElementById("log").textContent += m + "\n"; };
 
-const logEl = document.getElementById("log");
-function log(msg, cls) {
-  const line = document.createElement("span");
-  line.className = cls || "";
-  line.textContent = msg + "\n";
-  logEl.appendChild(line);
-  try { console.log(msg); } catch (e) {}
-}
-
-window.addEventListener("error", (ev) => {
-  log("[erro] " + ev.message + " @" + ev.lineno + ":" + ev.colno, "bad");
-});
-window.addEventListener("unhandledrejection", (ev) => {
-  log("[promise] " + String(ev.reason), "bad");
-});
-
-log("[boot] UA: " + navigator.userAgent);
-log("[boot] datalist suportado: " + ("list" in document.createElement("input")));
-
-function pressure(rounds) {
-  const keep = [];
-  for (let r = 0; r < rounds; r++) {
-    const a = new Array(256);
-    for (let i = 0; i < a.length; i++) a[i] = { i: i, s: "x" + i + r };
-    keep.push(a);
-    if (keep.length > 64) keep.shift();
-  }
-  return keep.length;
-}
-
-let seq = 0;
-
-function liveness(tag) {
-  setTimeout(() => { log("   [alive after " + tag + "] ok", "ok"); }, 0);
-}
-
-// Registra o evento confiável, o tipo atual e, se for TESTE, troca o type no dispatch.
-function onEvent(kind, el, isControl) {
-  return (ev) => {
-    if (!ev.isTrusted) return;
-    const id = ++seq;
-    let typeNow = "?";
-    try { typeNow = el.type; } catch (e) { typeNow = "throw:" + e; }
-    log("[#" + id + " " + (isControl ? "CTRL" : "TESTE") + " " + kind + "] type=" + typeNow + " value=" + el.value, isControl ? "ok" : "warn");
-    if (!isControl) {
-      el.type = "text";
-      pressure(300);
-      log("   [#" + id + "] type trocado para text, churn feito", "warn");
-    }
-    liveness("#" + id);
-  };
-}
-
-const ctrl = document.getElementById("ctrl");
-ctrl.addEventListener("input", onEvent("input", ctrl, true));
-ctrl.addEventListener("change", onEvent("change", ctrl, true));
-ctrl.addEventListener("keydown", (ev) => log("[CTRL keydown " + ev.key + "] trusted=" + ev.isTrusted, "skip"));
-
-function makeTest() {
-  const slot = document.getElementById("slot");
-  const old = document.getElementById("test");
-  if (old) old.remove();
-  const el = document.createElement("input");
-  el.id = "test";
-  el.type = "number";
-  el.step = "1";
-  el.value = "1.5";
-  el.setAttribute("list", "dl");
-  el.addEventListener("input", onEvent("input", el, false));
-  el.addEventListener("change", onEvent("change", el, false));
-  el.addEventListener("keydown", (ev) => log("[TESTE keydown " + ev.key + "] trusted=" + ev.isTrusted, "skip"));
-  slot.appendChild(el);
-  log("[boot] campo TESTE recriado (number, list=dl)");
-}
-
-document.getElementById("recreate").onclick = () => {
-  log("---- recriar TESTE ----");
-  makeTest();
+var mark = function (s) {
+  var prev = localStorage.getItem("timeline") || "";
+  localStorage.setItem("timeline", prev + Math.round(performance.now()) + " " + s + "\n");
 };
 
-makeTest();
-log("[boot] pronto. Passo 1: foque CONTROLE e aperte Cima.");
+var GROUPS = {
+  f: { items: [["data", "Ahem (data:)"], ["local", "Helvetica (local)"]] },
+  g: { items: [["noop", "G0: nada"], ["clear", "G1: setKeyframes([])"], ["reset", "G2: setKeyframes(mesmos)"]] },
+  t: { items: [["none", "nenhum"], ["fonts", "document.fonts.status"], ["anim", "Animation antes"], ["computed", "getComputedStyle"], ["layout", "offsetWidth"], ["body", "body.offsetHeight"], ["getanim", "getAnimations"], ["nocommit", "sem commit"]] }
+};
+var DEFAULTS = { f: "data", g: "clear", t: "none" };
+
+var SEL = {};
+(function () {
+  for (var key in DEFAULTS) {
+    var m = location.search.match(new RegExp("[?&]" + key + "=([^&]+)"));
+    SEL[key] = m ? m[1] : DEFAULTS[key];
+  }
+})();
+var HAS_QUERY = location.search.indexOf("t=") >= 0;
+
+function queryFor(group, value) {
+  var parts = [];
+  for (var key in SEL) parts.push(key + "=" + (key === group ? value : SEL[key]));
+  return "?" + parts.join("&");
+}
+
+function makeRow(g) {
+  var row = document.getElementById("row_" + g);
+  GROUPS[g].items.forEach(function (item) {
+    var b = document.createElement("button");
+    b.textContent = (SEL[g] === item[0] ? "> " : "") + item[1];
+    b.onclick = (function (href) {
+      return function () { location.href = href; };
+    })(queryFor(g, item[0]));
+    row.appendChild(b);
+  });
+}
+for (var g in GROUPS) makeRow(g);
+
+// Se a execução anterior não terminou, mostra onde parou
+var previous = localStorage.getItem("timeline");
+if (previous) {
+  out("EXECUÇÃO ANTERIOR NÃO TERMINOU. Linha do tempo:\n" + previous);
+  localStorage.removeItem("timeline");
+}
+
+// Variante fixa: 1ch
+var KEYFRAME_A = { letterSpacing: "1ch" };
+
+function loadFontAsDataURL(path) {
+  return fetch(path)
+    .then(function (r) { return r.arrayBuffer(); })
+    .then(function (buffer) {
+      return new Promise(function (resolve, reject) {
+        var reader = new FileReader();
+        reader.onload = function (e) { resolve(e.target.result); };
+        reader.onerror = reject;
+        reader.readAsDataURL(new Blob([buffer], { type: "font/woff" }));
+      });
+    });
+}
+
+function fontSource() {
+  if (SEL.f === "local") return Promise.resolve('local("Helvetica")');
+  return loadFontAsDataURL("resources/Ahem.woff").then(function (d) {
+    return 'url("' + d + '")';
+  });
+}
+
+function runTest() {
+  mark("teste f=" + SEL.f + " g=" + SEL.g + " t=" + SEL.t);
+
+  fontSource().then(function (src) {
+    mark("fonte-pronta");
+
+    var target = document.getElementById("target");
+    target.style.fontFamily = '"KF", monospace';
+
+    var face = new FontFace("KF", src);
+    document.fonts.add(face);
+    mark("face-adicionada");
+
+    var k0 = { backgroundColor: "rgb(1, 2, 3)" };
+    for (var p in KEYFRAME_A) k0[p] = KEYFRAME_A[p];
+    var k1 = { letterSpacing: "7px", backgroundColor: "rgb(4, 5, 6)" };
+    var effect = new KeyframeEffect(target, [k0, k1], { duration: 1000, fill: "both" });
+    mark("effect-criado");
+
+    var phase = "antes";
+    var fired = null;
+    Object.defineProperty(FontFace.prototype, "then", {
+      configurable: true,
+      get: function () {
+        if (fired) return undefined;
+        fired = phase;
+        mark("hook fase=" + phase + " g=" + SEL.g);
+        if (SEL.g === "clear") effect.setKeyframes([]);
+        else if (SEL.g === "reset") effect.setKeyframes([k0, k1]);
+        mark("getter-retornou");
+        return undefined;
+      }
+    });
+
+    var loaded = face.loaded;
+    mark("loaded-acessado");
+
+    var animation = null;
+    var makeAnim = function () {
+      animation = new Animation(effect, document.timeline);
+      animation.pause();
+      animation.currentTime = 500;
+    };
+
+    phase = "pre:" + SEL.t;
+    mark("pre-inicio " + SEL.t);
+    try {
+      if (SEL.t === "fonts") void document.fonts.status;
+      else if (SEL.t === "anim") makeAnim();
+      else if (SEL.t === "computed") void getComputedStyle(target).letterSpacing;
+      else if (SEL.t === "layout") void target.offsetWidth;
+      else if (SEL.t === "body") void document.body.offsetHeight;
+      else if (SEL.t === "getanim") {
+        if (target.getAnimations) void target.getAnimations().length;
+        else mark("getAnimations-indisponivel");
+      }
+    } catch (e) { mark("excecao-pre " + e); }
+    mark("pre-fim");
+
+    if (!animation) makeAnim();
+
+    phase = "commit";
+    if (SEL.t !== "nocommit") {
+      mark("commit-entra");
+      try { animation.commitStyles(); } catch (e) { mark("excecao-commit " + e); }
+      mark("commit-retorna");
+    }
+
+    phase = "post";
+    out("f=" + SEL.f + " variante=1ch g=" + SEL.g + " t=" + SEL.t +
+        " | face=" + face.status + " | hook fase=" + fired);
+    setTimeout(function () {
+      mark("fim");
+      out("2s: face=" + face.status + " hook fase=" + fired);
+      localStorage.removeItem("timeline");
+    }, 2000);
+  }).catch(function (e) {
+    out("erro: " + e);
+  });
+}
+
+if (HAS_QUERY) runTest();
+else out("Escolha a fonte, o getter e o gatilho nos botões acima.");
 </script>
 </body>
 </html>
