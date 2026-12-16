@@ -2,179 +2,157 @@
 <html>
 <head>
 <meta charset="utf-8">
-<style>
-#target { display:block; width:120px; height:40px; contain:strict; font-size:24px; text-decoration-line:underline; }
-button { font-size:18px; margin:3px; padding:6px 10px; }
-</style>
+<title>IndexedDB cursor continuePrimaryKey reentrant key conversion</title>
 </head>
 <body>
-<div id="row_f"></div>
-<div id="row_k"></div>
-<div id="row_g"></div>
-<div id="row_t"></div>
-<div id="target"></div>
-<pre id="log"></pre>
+
+<!-- 1. Bundle local do fake-indexeddb (fakeIndexedDB.js) -->
+<script src="fakeIndexedDB.js"></script>
+
+<!-- 2. Injeta as APIs do fake-indexeddb no escopo global -->
 <script>
-var out = function (m) { document.getElementById("log").textContent += m + "\n"; };
-
-var mark = function (s) {
-  var prev = localStorage.getItem("timeline") || "";
-  localStorage.setItem("timeline", prev + Math.round(performance.now()) + " " + s + "\n");
-};
-
-var GROUPS = {
-  f: { items: [["data", "Ahem (data:)"], ["local", "Helvetica (local)"]] },
-  k: { items: [["A", "A: 1ch"], ["B", "B: from-font"], ["C", "C: 1px"]] },
-  g: { items: [["noop", "G0: nada"], ["clear", "G1: setKeyframes([])"], ["reset", "G2: setKeyframes(mesmos)"]] },
-  t: { items: [["none", "nenhum"], ["fonts", "document.fonts.status"], ["anim", "Animation antes"], ["computed", "getComputedStyle"], ["layout", "offsetWidth"], ["body", "body.offsetHeight"], ["getanim", "getAnimations"], ["nocommit", "sem commit"]] }
-};
-var DEFAULTS = { f: "data", k: "A", g: "clear", t: "none" };
-
-var SEL = {};
 (function () {
-  for (var key in DEFAULTS) {
-    var m = location.search.match(new RegExp("[?&]" + key + "=([^&]+)"));
-    SEL[key] = m ? m[1] : DEFAULTS[key];
-  }
-})();
-var HAS_QUERY = location.search.indexOf("t=") >= 0;
+    if (typeof fakeIndexedDB === "undefined")
+        return;
 
-function queryFor(group, value) {
-  var parts = [];
-  for (var key in SEL) parts.push(key + "=" + (key === group ? value : SEL[key]));
-  return "?" + parts.join("&");
-}
+    var f = fakeIndexedDB;
+    if (typeof window.indexedDB === "undefined")
+        window.indexedDB = f.indexedDB || f;
 
-function makeRow(g) {
-  var row = document.getElementById("row_" + g);
-  GROUPS[g].items.forEach(function (item) {
-    var b = document.createElement("button");
-    b.textContent = (SEL[g] === item[0] ? "> " : "") + item[1];
-    b.onclick = (function (href) {
-      return function () { location.href = href; };
-    })(queryFor(g, item[0]));
-    row.appendChild(b);
-  });
-}
-for (var g in GROUPS) makeRow(g);
+    var names = [
+        "IDBKeyRange",
+        "IDBCursor",
+        "IDBCursorWithValue",
+        "IDBTransaction",
+        "IDBRequest",
+        "IDBOpenDBRequest",
+        "IDBDatabase",
+        "IDBObjectStore",
+        "IDBIndex",
+        "IDBVersionChangeEvent"
+    ];
 
-// Se a execução anterior não terminou, mostra onde parou
-var previous = localStorage.getItem("timeline");
-if (previous) {
-  out("EXECUÇÃO ANTERIOR NÃO TERMINOU. Linha do tempo:\n" + previous);
-  localStorage.removeItem("timeline");
-}
-
-var LOOKUP = {
-  A: { letterSpacing: "1ch" },
-  B: { textDecorationThickness: "from-font" },
-  C: { letterSpacing: "1px" }
-};
-
-function loadFontAsDataURL(path) {
-  return fetch(path)
-    .then(function (r) { return r.arrayBuffer(); })
-    .then(function (buffer) {
-      return new Promise(function (resolve, reject) {
-        var reader = new FileReader();
-        reader.onload = function (e) { resolve(e.target.result); };
-        reader.onerror = reject;
-        reader.readAsDataURL(new Blob([buffer], { type: "font/woff" }));
-      });
-    });
-}
-
-function fontSource() {
-  if (SEL.f === "local") return Promise.resolve('local("Helvetica")');
-  return loadFontAsDataURL("resources/Ahem.woff").then(function (d) {
-    return 'url("' + d + '")';
-  });
-}
-
-function runTest() {
-  mark("teste f=" + SEL.f + " k=" + SEL.k + " g=" + SEL.g + " t=" + SEL.t);
-
-  fontSource().then(function (src) {
-    mark("fonte-pronta");
-
-    var target = document.getElementById("target");
-    target.style.fontFamily = '"KF", monospace';
-
-    var face = new FontFace("KF", src);
-    document.fonts.add(face);
-    mark("face-adicionada");
-
-    var k0 = { backgroundColor: "rgb(1, 2, 3)" };
-    var look = LOOKUP[SEL.k];
-    for (var p in look) k0[p] = look[p];
-    var k1 = { letterSpacing: "7px", backgroundColor: "rgb(4, 5, 6)" };
-    var effect = new KeyframeEffect(target, [k0, k1], { duration: 1000, fill: "both" });
-    mark("effect-criado");
-
-    var phase = "antes";
-    var fired = null;
-    Object.defineProperty(FontFace.prototype, "then", {
-      configurable: true,
-      get: function () {
-        if (fired) return undefined;
-        fired = phase;
-        mark("hook fase=" + phase + " g=" + SEL.g);
-        if (SEL.g === "clear") effect.setKeyframes([]);
-        else if (SEL.g === "reset") effect.setKeyframes([k0, k1]);
-        mark("getter-retornou");
-        return undefined;
-      }
-    });
-
-    var loaded = face.loaded;
-    mark("loaded-acessado");
-
-    var animation = null;
-    var makeAnim = function () {
-      animation = new Animation(effect, document.timeline);
-      animation.pause();
-      animation.currentTime = 500;
-    };
-
-    phase = "pre:" + SEL.t;
-    mark("pre-inicio " + SEL.t);
-    try {
-      if (SEL.t === "fonts") void document.fonts.status;
-      else if (SEL.t === "anim") makeAnim();
-      else if (SEL.t === "computed") void getComputedStyle(target).letterSpacing;
-      else if (SEL.t === "layout") void target.offsetWidth;
-      else if (SEL.t === "body") void document.body.offsetHeight;
-      else if (SEL.t === "getanim") {
-        if (target.getAnimations) void target.getAnimations().length;
-        else mark("getAnimations-indisponivel");
-      }
-    } catch (e) { mark("excecao-pre " + e); }
-    mark("pre-fim");
-
-    if (!animation) makeAnim();
-
-    phase = "commit";
-    if (SEL.t !== "nocommit") {
-      mark("commit-entra");
-      try { animation.commitStyles(); } catch (e) { mark("excecao-commit " + e); }
-      mark("commit-retorna");
+    for (var i = 0; i < names.length; ++i) {
+        var name = names[i];
+        if (typeof window[name] === "undefined" && typeof f[name] !== "undefined")
+            window[name] = f[name];
     }
+})();
+</script>
 
-    phase = "post";
-    out("f=" + SEL.f + " k=" + SEL.k + " g=" + SEL.g + " t=" + SEL.t +
-        " | face=" + face.status + " | hook fase=" + fired);
-    setTimeout(function () {
-      mark("fim");
-      out("2s: face=" + face.status + " hook fase=" + fired);
-      localStorage.removeItem("timeline");
-    }, 2000);
-  }).catch(function (e) {
-    out("erro: " + e);
-  });
+<!-- 3. Harness de testes do WebKit -->
+<script src="resources/js-test.js"></script>
+
+<script>
+description("Tests that script run while converting the keys passed to IDBCursor.continuePrimaryKey() cannot abort the transaction or iterate the cursor out from under it.");
+jsTestIsAsync = true;
+
+function arrayKeyWithGetter(getter)
+{
+    const key = [0];
+    Object.defineProperty(key, 0, { get: getter });
+    return key;
 }
 
-if (HAS_QUERY) runTest();
-else out("Escolha fonte, variante, getter e gatilho nos botões acima.");
+function populate(db)
+{
+    const store = db.createObjectStore("store");
+    store.createIndex("index", "value");
+    store.put({ value: 1 }, 1);
+    store.put({ value: 1 }, 2);
+    store.put({ value: 1 }, 3);
+}
+
+function openDatabase(name, onUpgrade)
+{
+    return new Promise(resolve => {
+        const deleteRequest = indexedDB.deleteDatabase(name);
+        deleteRequest.onsuccess = () => {
+            const openRequest = indexedDB.open(name);
+            openRequest.onupgradeneeded = event => onUpgrade(event, resolve);
+            openRequest.onsuccess = () => resolve(openRequest.result);
+            openRequest.onerror = () => resolve(null);
+        };
+    });
+}
+
+function runInTransaction(db, callback)
+{
+    return new Promise(resolve => {
+        const transaction = db.transaction("store", "readwrite");
+        let firstCursor = true;
+        const request = transaction.objectStore("store").index("index").openCursor();
+        request.onsuccess = () => {
+            const cursor = request.result;
+            if (!cursor || !firstCursor)
+                return;
+            firstCursor = false;
+            callback(transaction, cursor);
+        };
+        transaction.oncomplete = () => resolve("complete");
+        transaction.onabort = () => resolve("abort");
+    });
+}
+
+async function abortInGetter()
+{
+    debug("Abort from a key getter:");
+    const db = await openDatabase("cursor-continuePrimaryKey-reentrant-1", event => populate(event.target.result));
+    const result = await runInTransaction(db, (transaction, cursor) => {
+        window.cursor = cursor;
+        window.key = arrayKeyWithGetter(() => { transaction.abort(); return 1; });
+        shouldThrowErrorName("cursor.continuePrimaryKey(key, 2)", "TransactionInactiveError");
+    });
+    window.result = result;
+    shouldBeEqualToString("result", "abort");
+    db.close();
+}
+
+async function reentrantContinueInGetter()
+{
+    debug("");
+    debug("Reentrant continuePrimaryKey() from a key getter:");
+    const db = await openDatabase("cursor-continuePrimaryKey-reentrant-2", event => populate(event.target.result));
+    const result = await runInTransaction(db, (transaction, cursor) => {
+        window.cursor = cursor;
+        window.key = arrayKeyWithGetter(() => {
+            shouldNotThrow("cursor.continuePrimaryKey([1], 2)");
+            return 1;
+        });
+        shouldThrowErrorName("cursor.continuePrimaryKey(key, 2)", "InvalidStateError");
+    });
+    window.result = result;
+    shouldBeEqualToString("result", "complete");
+    db.close();
+}
+
+async function abortVersionChangeInGetter()
+{
+    debug("");
+    debug("Abort a version change transaction from a key getter:");
+    await openDatabase("cursor-continuePrimaryKey-reentrant-3", (event, resolve) => {
+        const transaction = event.target.transaction;
+        populate(event.target.result);
+        const request = transaction.objectStore("store").index("index").openCursor();
+        request.onsuccess = () => {
+            const cursor = request.result;
+            if (!cursor)
+                return;
+            request.onsuccess = null;
+            window.cursor = cursor;
+            window.key = arrayKeyWithGetter(() => { transaction.abort(); return 1; });
+            shouldThrowErrorName("cursor.continuePrimaryKey(key, 2)", "TransactionInactiveError");
+        };
+        transaction.onabort = () => resolve(null);
+    });
+}
+
+(async () => {
+    await abortInGetter();
+    await reentrantContinueInGetter();
+    await abortVersionChangeInGetter();
+    finishJSTest();
+})();
 </script>
 </body>
-</html>pode
+</html>
