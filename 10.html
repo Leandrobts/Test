@@ -1,194 +1,180 @@
 <!DOCTYPE html>
 <html>
 <head>
-<meta charset="UTF-8">
-<title>UAF HTMLInputElement - PS4 (sem internals)</title>
+<meta charset="utf-8">
+<style>
+#target { display:block; width:120px; height:40px; contain:strict; font-size:24px; text-decoration-line:underline; }
+button { font-size:18px; margin:3px; padding:6px 10px; }
+</style>
 </head>
 <body>
-<p>Adaptação do teste do commit cb56ebd para o PS4 (sem internals/testRunner).</p>
-<p>Cada botão tenta uma via diferente para aceder ao shadow root interno do input.</p>
-
-<button id="btn1">Option 1: caretRangeFromPoint</button>
-<button id="btn2">Option 2: execCommand + iframe</button>
-<button id="btn3">Option 3: MutationObserver</button>
-
-<div id="result">Aguardando…</div>
-
+<div id="row_f"></div>
+<div id="row_k"></div>
+<div id="row_g"></div>
+<div id="row_t"></div>
+<div id="target"></div>
+<pre id="log"></pre>
 <script>
-(function() {
-    'use strict';
+var out = function (m) { document.getElementById("log").textContent += m + "\n"; };
 
-    const resultDiv = document.getElementById('result');
-    let mutated = false;
-    let host = null;
+var mark = function (s) {
+  var prev = localStorage.getItem("timeline") || "";
+  localStorage.setItem("timeline", prev + Math.round(performance.now()) + " " + s + "\n");
+};
 
-    function setResult(msg) {
-        resultDiv.textContent = msg;
-        console.log('[RESULT]', msg);
-    }
+var GROUPS = {
+  f: { items: [["data", "Ahem (data:)"], ["local", "Helvetica (local)"]] },
+  k: { items: [["A", "A: 1ch"], ["B", "B: from-font"], ["C", "C: 1px"]] },
+  g: { items: [["noop", "G0: nada"], ["clear", "G1: setKeyframes([])"], ["reset", "G2: setKeyframes(mesmos)"]] },
+  t: { items: [["none", "nenhum"], ["fonts", "document.fonts.status"], ["anim", "Animation antes"], ["computed", "getComputedStyle"], ["layout", "offsetWidth"], ["body", "body.offsetHeight"], ["getanim", "getAnimations"], ["nocommit", "sem commit"]] }
+};
+var DEFAULTS = { f: "data", k: "A", g: "clear", t: "none" };
 
-    // Mesma função do teste original: destrói o InputType antigo durante setRangeText.
-    function mutateHost() {
-        if (mutated || !host) return;
-        mutated = true;
-        console.log('[mutateHost] altering type to "button"');
-        host.type = 'button';
-        document.body.offsetWidth; // força reflow, como no teste original
-    }
-
-    function cleanup() {
-        mutated = false;
-        if (host && host.parentNode) host.parentNode.removeChild(host);
-        host = null;
-        window.__mutate = undefined;
-    }
-
-    function createHost() {
-        host = document.createElement('input');
-        host.type = 'search';
-        host.value = 'before';
-        document.body.appendChild(host);
-        host.offsetWidth;
-        return host;
-    }
-
-    // ================================================================
-    // OPTION 1: caretRangeFromPoint
-    // Tenta obter um nó dentro do userAgentShadowRoot do input.
-    // ================================================================
-    function testOption1() {
-        cleanup();
-        createHost();
-        host.focus();
-        host.scrollIntoView({ block: 'center' });
-
-        const rect = host.getBoundingClientRect();
-        const x = rect.left + rect.width / 2;
-        const y = rect.top + rect.height / 2;
-        console.log('[opt1] caretRangeFromPoint at', x, y);
-
-        let range = null;
-        try { range = document.caretRangeFromPoint(x, y); } catch (e) {}
-
-        if (!range) {
-            setResult('Opt1 FAIL: caretRangeFromPoint returned null');
-            return;
-        }
-
-        const node = range.commonAncestorContainer;
-        console.log('[opt1] node:', node && node.nodeName, 'type=', node && node.nodeType);
-
-        // Se o nó estiver dentro de uma shadow tree, getRootNode() devolve o shadow root.
-        let shadowRoot = null;
-        if (node && node.getRootNode) {
-            const rn = node.getRootNode();
-            console.log('[opt1] rootNode type=', rn && rn.nodeType, 'host=', rn && rn.host && rn.host.nodeName);
-            if (rn && rn.nodeType === 11 && rn.host) shadowRoot = rn;
-        }
-
-        let innerText = null;
-        if (shadowRoot && shadowRoot.querySelector) {
-            innerText = shadowRoot.querySelector("[contenteditable='plaintext-only']");
-        }
-        if (!innerText) {
-            let p = node;
-            while (p) {
-                if (p.nodeType === 1 && p.getAttribute && p.getAttribute('contenteditable') === 'plaintext-only') {
-                    innerText = p;
-                    break;
-                }
-                p = p.parentNode;
-            }
-        }
-
-        if (!innerText) {
-            setResult('Opt1 FAIL: no contenteditable found. node=' + (node && node.nodeName) + ' shadowRoot=' + !!shadowRoot);
-            return;
-        }
-
-        console.log('[opt1] found contenteditable:', innerText);
-        window.__mutate = mutateHost;
-
-        const frame = document.createElement('iframe');
-        frame.srcdoc = '<!doctype html><script>addEventListener("unload", function(){ parent.__mutate && parent.__mutate(); });<\/script>';
-        innerText.appendChild(frame);
-
-        frame.addEventListener('load', function() {
-            console.log('[opt1] iframe loaded; calling setRangeText');
-            host.setRangeText('', 0, host.value.length, 'preserve');
-            setTimeout(function() {
-                setResult('Opt1: mutated=' + mutated + ' (page survived)');
-            }, 100);
-        }, { once: true });
-
-        setTimeout(function() {
-            if (!mutated) setResult('Opt1: iframe did not trigger. mutated=false');
-        }, 3000);
-    }
-
-    // ================================================================
-    // OPTION 2: execCommand('insertHTML') + iframe com onunload inline
-    // O iframe é inserido dentro do contenteditable interno pelo próprio
-    // motor de edição. O onunload inline chama parent.__mutate.
-    // ================================================================
-    function testOption2() {
-        cleanup();
-        createHost();
-        host.focus();
-
-        window.__mutate = mutateHost;
-        const html = '<iframe src="about:blank" onunload="parent.__mutate && parent.__mutate()"></iframe>';
-
-        try {
-            document.execCommand('insertHTML', false, html);
-        } catch (e) {
-            setResult('Opt2 FAIL: execCommand threw: ' + e);
-            return;
-        }
-
-        console.log('[opt2] execCommand done; calling setRangeText');
-        host.setRangeText('', 0, host.value.length, 'preserve');
-
-        setTimeout(function() {
-            setResult('Opt2: mutated=' + mutated + ' (page survived)');
-        }, 100);
-    }
-
-    // ================================================================
-    // OPTION 3: MutationObserver no próprio host
-    // Fallback: tenta detetar a mutação interna durante setRangeText.
-    // ================================================================
-    function testOption3() {
-        cleanup();
-        createHost();
-        host.focus();
-
-        const observer = new MutationObserver(function() {
-            if (mutated) return;
-            console.log('[opt3] mutation observed');
-            mutateHost();
-        });
-        observer.observe(host, {
-            attributes: true,
-            childList: true,
-            subtree: true,
-            characterData: true
-        });
-
-        host.setRangeText('', 0, host.value.length, 'preserve');
-
-        Promise.resolve().then(function() {
-            setTimeout(function() {
-                setResult('Opt3: mutated=' + mutated + ' (page survived)');
-                observer.disconnect();
-            }, 50);
-        });
-    }
-
-    document.getElementById('btn1').addEventListener('click', testOption1);
-    document.getElementById('btn2').addEventListener('click', testOption2);
-    document.getElementById('btn3').addEventListener('click', testOption3);
+var SEL = {};
+(function () {
+  for (var key in DEFAULTS) {
+    var m = location.search.match(new RegExp("[?&]" + key + "=([^&]+)"));
+    SEL[key] = m ? m[1] : DEFAULTS[key];
+  }
 })();
+var HAS_QUERY = location.search.indexOf("t=") >= 0;
+
+function queryFor(group, value) {
+  var parts = [];
+  for (var key in SEL) parts.push(key + "=" + (key === group ? value : SEL[key]));
+  return "?" + parts.join("&");
+}
+
+function makeRow(g) {
+  var row = document.getElementById("row_" + g);
+  GROUPS[g].items.forEach(function (item) {
+    var b = document.createElement("button");
+    b.textContent = (SEL[g] === item[0] ? "> " : "") + item[1];
+    b.onclick = (function (href) {
+      return function () { location.href = href; };
+    })(queryFor(g, item[0]));
+    row.appendChild(b);
+  });
+}
+for (var g in GROUPS) makeRow(g);
+
+// Se a execução anterior não terminou, mostra onde parou
+var previous = localStorage.getItem("timeline");
+if (previous) {
+  out("EXECUÇÃO ANTERIOR NÃO TERMINOU. Linha do tempo:\n" + previous);
+  localStorage.removeItem("timeline");
+}
+
+var LOOKUP = {
+  A: { letterSpacing: "1ch" },
+  B: { textDecorationThickness: "from-font" },
+  C: { letterSpacing: "1px" }
+};
+
+function loadFontAsDataURL(path) {
+  return fetch(path)
+    .then(function (r) { return r.arrayBuffer(); })
+    .then(function (buffer) {
+      return new Promise(function (resolve, reject) {
+        var reader = new FileReader();
+        reader.onload = function (e) { resolve(e.target.result); };
+        reader.onerror = reject;
+        reader.readAsDataURL(new Blob([buffer], { type: "font/woff" }));
+      });
+    });
+}
+
+function fontSource() {
+  if (SEL.f === "local") return Promise.resolve('local("Helvetica")');
+  return loadFontAsDataURL("resources/Ahem.woff").then(function (d) {
+    return 'url("' + d + '")';
+  });
+}
+
+function runTest() {
+  mark("teste f=" + SEL.f + " k=" + SEL.k + " g=" + SEL.g + " t=" + SEL.t);
+
+  fontSource().then(function (src) {
+    mark("fonte-pronta");
+
+    var target = document.getElementById("target");
+    target.style.fontFamily = '"KF", monospace';
+
+    var face = new FontFace("KF", src);
+    document.fonts.add(face);
+    mark("face-adicionada");
+
+    var k0 = { backgroundColor: "rgb(1, 2, 3)" };
+    var look = LOOKUP[SEL.k];
+    for (var p in look) k0[p] = look[p];
+    var k1 = { letterSpacing: "7px", backgroundColor: "rgb(4, 5, 6)" };
+    var effect = new KeyframeEffect(target, [k0, k1], { duration: 1000, fill: "both" });
+    mark("effect-criado");
+
+    var phase = "antes";
+    var fired = null;
+    Object.defineProperty(FontFace.prototype, "then", {
+      configurable: true,
+      get: function () {
+        if (fired) return undefined;
+        fired = phase;
+        mark("hook fase=" + phase + " g=" + SEL.g);
+        if (SEL.g === "clear") effect.setKeyframes([]);
+        else if (SEL.g === "reset") effect.setKeyframes([k0, k1]);
+        mark("getter-retornou");
+        return undefined;
+      }
+    });
+
+    var loaded = face.loaded;
+    mark("loaded-acessado");
+
+    var animation = null;
+    var makeAnim = function () {
+      animation = new Animation(effect, document.timeline);
+      animation.pause();
+      animation.currentTime = 500;
+    };
+
+    phase = "pre:" + SEL.t;
+    mark("pre-inicio " + SEL.t);
+    try {
+      if (SEL.t === "fonts") void document.fonts.status;
+      else if (SEL.t === "anim") makeAnim();
+      else if (SEL.t === "computed") void getComputedStyle(target).letterSpacing;
+      else if (SEL.t === "layout") void target.offsetWidth;
+      else if (SEL.t === "body") void document.body.offsetHeight;
+      else if (SEL.t === "getanim") {
+        if (target.getAnimations) void target.getAnimations().length;
+        else mark("getAnimations-indisponivel");
+      }
+    } catch (e) { mark("excecao-pre " + e); }
+    mark("pre-fim");
+
+    if (!animation) makeAnim();
+
+    phase = "commit";
+    if (SEL.t !== "nocommit") {
+      mark("commit-entra");
+      try { animation.commitStyles(); } catch (e) { mark("excecao-commit " + e); }
+      mark("commit-retorna");
+    }
+
+    phase = "post";
+    out("f=" + SEL.f + " k=" + SEL.k + " g=" + SEL.g + " t=" + SEL.t +
+        " | face=" + face.status + " | hook fase=" + fired);
+    setTimeout(function () {
+      mark("fim");
+      out("2s: face=" + face.status + " hook fase=" + fired);
+      localStorage.removeItem("timeline");
+    }, 2000);
+  }).catch(function (e) {
+    out("erro: " + e);
+  });
+}
+
+if (HAS_QUERY) runTest();
+else out("Escolha fonte, variante, getter e gatilho nos botões acima.");
 </script>
 </body>
-</html>
+</html>pode
