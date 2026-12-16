@@ -1,174 +1,257 @@
 <!DOCTYPE html>
-<html>
+<html lang="pt-BR">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Diagnóstico IDB - PS4</title>
 <style>
-#target { display:block; width:120px; height:40px; contain:strict; font-size:24px; text-decoration-line:underline; }
-button { font-size:18px; margin:3px; padding:6px 10px; }
+  body { font-family: monospace; font-size: 14px; margin: 8px; background: #fff; color: #000; }
+  pre { white-space: pre-wrap; word-break: break-all; border: 1px solid #999; padding: 6px; }
+  button { font-size: 16px; padding: 6px 12px; margin: 4px 0; }
 </style>
 </head>
 <body>
-<div id="row_f"></div>
-<div id="row_g"></div>
-<div id="row_t"></div>
-<div id="target"></div>
-<pre id="log"></pre>
+<h3>Diagnóstico IndexedDB</h3>
+<button onclick="copiarResultado()">Copiar resultado</button>
+<button onclick="executar()">Executar de novo</button>
+<pre id="saida">executando...</pre>
+
 <script>
-var out = function (m) { document.getElementById("log").textContent += m + "\n"; };
-
-var mark = function (s) {
-  var prev = localStorage.getItem("timeline") || "";
-  localStorage.setItem("timeline", prev + Math.round(performance.now()) + " " + s + "\n");
-};
-
-var GROUPS = {
-  f: { items: [["data", "Ahem (data:)"], ["local", "Helvetica (local)"]] },
-  g: { items: [["noop", "G0: nada"], ["clear", "G1: setKeyframes([])"], ["reset", "G2: setKeyframes(mesmos)"]] },
-  t: { items: [["none", "nenhum"], ["fonts", "document.fonts.status"], ["anim", "Animation antes"], ["computed", "getComputedStyle"], ["layout", "offsetWidth"], ["body", "body.offsetHeight"], ["getanim", "getAnimations"], ["nocommit", "sem commit"]] }
-};
-var DEFAULTS = { f: "data", g: "clear", t: "none" };
-
-var SEL = {};
 (function () {
-  for (var key in DEFAULTS) {
-    var m = location.search.match(new RegExp("[?&]" + key + "=([^&]+)"));
-    SEL[key] = m ? m[1] : DEFAULTS[key];
+  var linhas = [];
+
+  function log(s) { linhas.push(s); }
+
+  function seguro(fn) {
+    try { return fn(); } catch (e) { return "EXC:" + (e && e.name ? e.name : String(e)); }
   }
-})();
-var HAS_QUERY = location.search.indexOf("t=") >= 0;
 
-function queryFor(group, value) {
-  var parts = [];
-  for (var key in SEL) parts.push(key + "=" + (key === group ? value : SEL[key]));
-  return "?" + parts.join("&");
-}
+  function tipo(valor) {
+    if (valor === undefined) return "undefined";
+    if (valor === null) return "null";
+    return typeof valor;
+  }
 
-function makeRow(g) {
-  var row = document.getElementById("row_" + g);
-  GROUPS[g].items.forEach(function (item) {
-    var b = document.createElement("button");
-    b.textContent = (SEL[g] === item[0] ? "> " : "") + item[1];
-    b.onclick = (function (href) {
-      return function () { location.href = href; };
-    })(queryFor(g, item[0]));
-    row.appendChild(b);
-  });
-}
-for (var g in GROUPS) makeRow(g);
+  // Lista de nomes globais a testar
+  var globais = [
+    "indexedDB", "webkitIndexedDB", "mozIndexedDB", "msIndexedDB",
+    "IDBFactory", "IDBDatabase", "IDBTransaction", "IDBObjectStore",
+    "IDBIndex", "IDBRequest", "IDBOpenDBRequest", "IDBCursor",
+    "IDBCursorWithValue", "IDBKeyRange", "IDBVersionChangeEvent"
+  ];
 
-// Se a execução anterior não terminou, mostra onde parou
-var previous = localStorage.getItem("timeline");
-if (previous) {
-  out("EXECUÇÃO ANTERIOR NÃO TERMINOU. Linha do tempo:\n" + previous);
-  localStorage.removeItem("timeline");
-}
+  // Métodos a testar em cada prototype
+  var metodosPorClasse = {
+    "IDBFactory": ["open", "deleteDatabase", "cmp", "databases"],
+    "IDBDatabase": ["transaction", "close", "createObjectStore", "deleteObjectStore"],
+    "IDBTransaction": ["abort", "commit", "objectStore"],
+    "IDBObjectStore": ["add", "put", "get", "getAll", "getAllKeys", "getKey", "delete",
+                       "clear", "count", "openCursor", "openKeyCursor", "createIndex",
+                       "deleteIndex", "index"],
+    "IDBIndex": ["get", "getKey", "getAll", "getAllKeys", "count", "openCursor", "openKeyCursor"],
+    "IDBCursor": ["advance", "continue", "continuePrimaryKey", "update", "delete"],
+    "IDBRequest": ["result", "error", "readyState", "transaction", "source"]
+  };
 
-// Variante fixa: 1ch
-var KEYFRAME_A = { letterSpacing: "1ch" };
+  // Métodos estáticos de IDBKeyRange
+  var metodosKeyRange = ["only", "lowerBound", "upperBound", "bound"];
 
-function loadFontAsDataURL(path) {
-  return fetch(path)
-    .then(function (r) { return r.arrayBuffer(); })
-    .then(function (buffer) {
-      return new Promise(function (resolve, reject) {
-        var reader = new FileReader();
-        reader.onload = function (e) { resolve(e.target.result); };
-        reader.onerror = reject;
-        reader.readAsDataURL(new Blob([buffer], { type: "font/woff" }));
-      });
-    });
-}
+  function secaoGlobais() {
+    log("=== 1. Objetos globais ===");
+    for (var i = 0; i < globais.length; i++) {
+      var nome = globais[i];
+      var valor = seguro(function () { return window[nome]; });
+      var t = (typeof valor === "string" && valor.indexOf("EXC:") === 0) ? valor : tipo(valor);
+      log((t === "undefined" ? "  [--] " : "  [OK] ") + nome + " : " + t);
+    }
+    log("");
+  }
 
-function fontSource() {
-  if (SEL.f === "local") return Promise.resolve('local("Helvetica")');
-  return loadFontAsDataURL("resources/Ahem.woff").then(function (d) {
-    return 'url("' + d + '")';
-  });
-}
-
-function runTest() {
-  mark("teste f=" + SEL.f + " g=" + SEL.g + " t=" + SEL.t);
-
-  fontSource().then(function (src) {
-    mark("fonte-pronta");
-
-    var target = document.getElementById("target");
-    target.style.fontFamily = '"KF", monospace';
-
-    var face = new FontFace("KF", src);
-    document.fonts.add(face);
-    mark("face-adicionada");
-
-    var k0 = { backgroundColor: "rgb(1, 2, 3)" };
-    for (var p in KEYFRAME_A) k0[p] = KEYFRAME_A[p];
-    var k1 = { letterSpacing: "7px", backgroundColor: "rgb(4, 5, 6)" };
-    var effect = new KeyframeEffect(target, [k0, k1], { duration: 1000, fill: "both" });
-    mark("effect-criado");
-
-    var phase = "antes";
-    var fired = null;
-    Object.defineProperty(FontFace.prototype, "then", {
-      configurable: true,
-      get: function () {
-        if (fired) return undefined;
-        fired = phase;
-        mark("hook fase=" + phase + " g=" + SEL.g);
-        if (SEL.g === "clear") effect.setKeyframes([]);
-        else if (SEL.g === "reset") effect.setKeyframes([k0, k1]);
-        mark("getter-retornou");
-        return undefined;
+  function secaoPrototypes() {
+    log("=== 2. Prototypes e métodos ===");
+    for (var classe in metodosPorClasse) {
+      if (!metodosPorClasse.hasOwnProperty(classe)) continue;
+      var ctor = seguro(function () { return window[classe]; });
+      if (typeof ctor !== "function") {
+        log("  [--] " + classe + " ausente");
+        continue;
       }
-    });
-
-    var loaded = face.loaded;
-    mark("loaded-acessado");
-
-    var animation = null;
-    var makeAnim = function () {
-      animation = new Animation(effect, document.timeline);
-      animation.pause();
-      animation.currentTime = 500;
-    };
-
-    phase = "pre:" + SEL.t;
-    mark("pre-inicio " + SEL.t);
-    try {
-      if (SEL.t === "fonts") void document.fonts.status;
-      else if (SEL.t === "anim") makeAnim();
-      else if (SEL.t === "computed") void getComputedStyle(target).letterSpacing;
-      else if (SEL.t === "layout") void target.offsetWidth;
-      else if (SEL.t === "body") void document.body.offsetHeight;
-      else if (SEL.t === "getanim") {
-        if (target.getAnimations) void target.getAnimations().length;
-        else mark("getAnimations-indisponivel");
+      var proto = seguro(function () { return ctor.prototype; });
+      log("  [OK] " + classe + " (prototype: " + tipo(proto) + ")");
+      var lista = metodosPorClasse[classe];
+      var presentes = [];
+      var ausentes = [];
+      for (var j = 0; j < lista.length; j++) {
+        var m = lista[j];
+        var existe = seguro(function () { return m in proto; });
+        if (existe === true) presentes.push(m); else ausentes.push(m);
       }
-    } catch (e) { mark("excecao-pre " + e); }
-    mark("pre-fim");
+      log("       presentes: " + (presentes.join(", ") || "(nenhum)"));
+      log("       ausentes : " + (ausentes.join(", ") || "(nenhum)"));
+    }
+    log("");
+  }
 
-    if (!animation) makeAnim();
+  function secaoKeyRange() {
+    log("=== 3. IDBKeyRange (estáticos) ===");
+    var kr = seguro(function () { return window.IDBKeyRange; });
+    if (typeof kr !== "function" && typeof kr !== "object") {
+      log("  [--] IDBKeyRange ausente");
+    } else {
+      for (var i = 0; i < metodosKeyRange.length; i++) {
+        var m = metodosKeyRange[i];
+        var t = seguro(function () { return tipo(kr[m]); });
+        log((t === "function" ? "  [OK] " : "  [--] ") + m + " : " + t);
+      }
+    }
+    log("");
+  }
 
-    phase = "commit";
-    if (SEL.t !== "nocommit") {
-      mark("commit-entra");
-      try { animation.commitStyles(); } catch (e) { mark("excecao-commit " + e); }
-      mark("commit-retorna");
+  function secaoFuncoesCompara() {
+    log("=== 4. Chamadas simples (sem abrir banco) ===");
+    var fabrica = seguro(function () { return window.indexedDB || window.webkitIndexedDB; });
+    if (!fabrica || typeof fabrica !== "object") {
+      log("  indexedDB não disponível como objeto: " + tipo(fabrica));
+      log("");
+      return;
+    }
+    var cmp = seguro(function () { return fabrica.cmp([1, 2], [1, 3]); });
+    log("  indexedDB.cmp([1,2],[1,3]) = " + cmp + "  (esperado -1)");
+    var cmpStr = seguro(function () { return fabrica.cmp("a", "b"); });
+    log("  indexedDB.cmp('a','b') = " + cmpStr + "  (esperado -1)");
+    var kr = seguro(function () { return window.IDBKeyRange; });
+    if (kr && typeof kr.only === "function") {
+      var only = seguro(function () { var r = kr.only(1); return r && r.lower; });
+      log("  IDBKeyRange.only(1).lower = " + only + "  (esperado 1)");
+    }
+    log("");
+  }
+
+  // Abre um banco de teste com timeout, reporta o resultado
+  function testeAbertura(cb) {
+    log("=== 5. Abertura de banco de teste ===");
+    var fabrica = seguro(function () { return window.indexedDB || window.webkitIndexedDB; });
+    if (!fabrica || typeof fabrica.open !== "function") {
+      log("  open() indisponível");
+      cb();
+      return;
+    }
+    var terminou = false;
+    var eventos = [];
+    var timer = setTimeout(function () {
+      if (terminou) return;
+      terminou = true;
+      log("  TIMEOUT (4s) sem success/error. Eventos: " + (eventos.join(" > ") || "nenhum"));
+      cb();
+    }, 4000);
+
+    function fim(msg) {
+      if (terminou) return;
+      terminou = true;
+      clearTimeout(timer);
+      log("  " + msg + ". Eventos: " + eventos.join(" > "));
+      cb();
     }
 
-    phase = "post";
-    out("f=" + SEL.f + " variante=1ch g=" + SEL.g + " t=" + SEL.t +
-        " | face=" + face.status + " | hook fase=" + fired);
-    setTimeout(function () {
-      mark("fim");
-      out("2s: face=" + face.status + " hook fase=" + fired);
-      localStorage.removeItem("timeline");
-    }, 2000);
-  }).catch(function (e) {
-    out("erro: " + e);
-  });
-}
+    var req;
+    try {
+      req = fabrica.open("diag_probe_ps4", 1);
+    } catch (e) {
+      clearTimeout(timer);
+      terminou = true;
+      log("  EXC ao chamar open(): " + (e && e.name) + " - " + (e && e.message));
+      cb();
+      return;
+    }
 
-if (HAS_QUERY) runTest();
-else out("Escolha a fonte, o getter e o gatilho nos botões acima.");
+    req.onupgradeneeded = function () {
+      eventos.push("upgradeneeded");
+      try {
+        req.result.createObjectStore("s", { keyPath: "id" });
+        eventos.push("createObjectStore ok");
+      } catch (e) {
+        eventos.push("createObjectStore EXC " + (e && e.name));
+      }
+    };
+    req.onsuccess = function () {
+      eventos.push("success");
+      try { req.result.close(); } catch (e) {}
+      fim("RESULTADO: success");
+    };
+    req.onerror = function (ev) {
+      eventos.push("error");
+      var nome = seguro(function () { return req.error && req.error.name; });
+      fim("RESULTADO: error (" + nome + ")");
+    };
+    req.onblocked = function () { eventos.push("blocked"); };
+  }
+
+  function limpeza(cb) {
+    var fabrica = seguro(function () { return window.indexedDB || window.webkitIndexedDB; });
+    if (!fabrica || typeof fabrica.deleteDatabase !== "function") { cb(); return; }
+    try {
+      var r = fabrica.deleteDatabase("diag_probe_ps4");
+      r.onsuccess = function () { log("  limpeza: banco de teste removido"); cb(); };
+      r.onerror = function () { log("  limpeza: erro ao remover"); cb(); };
+      r.onblocked = function () { log("  limpeza: bloqueado"); cb(); };
+    } catch (e) {
+      log("  limpeza EXC: " + (e && e.name));
+      cb();
+    }
+  }
+
+  function cabecalho() {
+    log("=== Ambiente ===");
+    log("  userAgent : " + seguro(function () { return navigator.userAgent; }));
+    log("  url       : " + seguro(function () { return location.href; }));
+    log("  data      : " + new Date().toString());
+    log("");
+  }
+
+  function render() {
+    document.getElementById("saida").textContent = linhas.join("\n");
+  }
+
+  window.executar = function () {
+    linhas = [];
+    document.getElementById("saida").textContent = "executando...";
+    try {
+      cabecalho();
+      secaoGlobais();
+      secaoPrototypes();
+      secaoKeyRange();
+      secaoFuncoesCompara();
+    } catch (e) {
+      log("ERRO FATAL seção estática: " + (e && e.name) + " " + (e && e.message));
+    }
+    render();
+    testeAbertura(function () {
+      limpeza(function () {
+        log("");
+        log("FIM");
+        render();
+      });
+    });
+  };
+
+  window.copiarResultado = function () {
+    var el = document.getElementById("saida");
+    var sel = window.getSelection();
+    var range = document.createRange();
+    range.selectNodeContents(el);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    try {
+      document.execCommand("copy");
+      alert("Copiado (ou selecionado para copiar manualmente).");
+    } catch (e) {
+      alert("Selecione o texto e copie manualmente.");
+    }
+  };
+
+  window.onload = window.executar;
+  if (document.readyState === "complete") window.executar();
+})();
 </script>
 </body>
 </html>
