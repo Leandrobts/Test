@@ -53,7 +53,7 @@ onmessage = function (event) {
     postMessage({ type: "status", message: "Rodada " + (round + 1) + ": iniciando importScripts..." });
     ++inSyncLoad;
     try {
-      const url = "payload.js?round=" + round + "&t=" + Date.now() + "&r=" + Math.random();
+      const url = "payload2.js?round=" + round + "&t=" + Date.now() + "&r=" + Math.random();
       importScripts(url);
     } catch (e) {
       postMessage({ type: "status", message: "Rodada " + (round + 1) + ": exceção em importScripts (" + e + ")" });
