@@ -1,52 +1,258 @@
 
 <!DOCTYPE html>
 <html>
+<head>
+<meta charset="utf-8">
+<title>WebKit IndexedDB Reentrancy Test</title>
+<style>
+body {
+    background: #111;
+    color: #ddd;
+    font-family: monospace;
+    padding: 12px;
+}
+#log {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+</style>
+</head>
 <body>
+
+<h3>IndexedDB Reentrancy / Array Getter</h3>
 <pre id="log"></pre>
+
 <script>
-const log = document.getElementById("log");
+(function () {
 
-function p(s) {
-    log.textContent += s + "\n";
+"use strict";
+
+var output = document.getElementById("log");
+
+function log(message) {
+    output.textContent += message + "\n";
 }
 
-p("=== IDBFactory CMP DIAGNOSTIC ===");
+function section(message) {
+    log("");
+    log("=== " + message + " ===");
+}
 
-const tests = [
-    ["prototype cmp", () =>
-        typeof IDBFactory.prototype.cmp],
+section("ENVIRONMENT");
 
-    ["call cmp without instance", () =>
-        IDBFactory.prototype.cmp.call(
-            {},
-            "A",
-            "B"
-        )],
+log("UserAgent: " + navigator.userAgent);
 
-    ["call cmp with null", () =>
-        IDBFactory.prototype.cmp.call(
-            null,
-            "A",
-            "B"
-        )],
+log("indexedDB: " + typeof window.indexedDB);
+log("webkitIndexedDB: " + typeof window.webkitIndexedDB);
+log("IDBFactory: " + typeof window.IDBFactory);
+log("IDBObjectStore.put: " +
+    typeof IDBObjectStore.prototype.put);
 
-    ["call cmp with undefined", () =>
-        IDBFactory.prototype.cmp.call(
-            undefined,
-            "A",
-            "B"
-        )]
-];
+var factory =
+    window.indexedDB ||
+    window.webkitIndexedDB;
 
-for (const [name, fn] of tests) {
+if (!factory || typeof factory.open !== "function") {
+    section("BLOCKED");
+
+    log("BLOCKED: Native IndexedDB instance unavailable.");
+    log("IDBFactory exists: " + (typeof IDBFactory));
+    log("Cannot reach native IDBObjectStore.put().");
+
+    return;
+}
+
+section("DATABASE SETUP");
+
+var dbName = "PS4_WebKit_8e79b5bf_Test";
+var request;
+
+try {
+    request = factory.open(dbName, 1);
+} catch (e) {
+    log("OPEN EXCEPTION: " + e.name + ": " + e.message);
+    return;
+}
+
+request.onupgradeneeded = function (event) {
+
+    log("Database upgrade started.");
+
+    var db = event.target.result;
+
+    var store = db.createObjectStore("records", {
+        keyPath: "id"
+    });
+
+    store.createIndex(
+        "arrayIndex",
+        "payload",
+        { unique: false }
+    );
+
+    log("ObjectStore created.");
+    log("Index created: payload");
+};
+
+request.onerror = function () {
+    log("DATABASE ERROR: " +
+        request.error);
+};
+
+request.onsuccess = function () {
+
+    section("DATABASE OPENED");
+
+    var db = request.result;
+
+    log("Database connection established.");
+
+    var tx;
+    var store;
+
     try {
-        p(name + ": " + fn());
-    } catch (e) {
-        p(name + ": " + e.name + ": " + e.message);
-    }
-}
+        tx = db.transaction(
+            ["records"],
+            "readwrite"
+        );
 
-p("=== END ===");
+        store = tx.objectStore("records");
+
+    } catch (e) {
+        log("TRANSACTION ERROR: " +
+            e.name + ": " + e.message);
+        db.close();
+        return;
+    }
+
+    var sparse = [];
+    sparse.length = 3;
+
+    sparse[0] = "first";
+    sparse[2] = "third";
+
+    var getterFired = false;
+    var abortAttempted = false;
+    var putReturned = false;
+
+    section("INSTALLING ARRAY PROTOTYPE GETTER");
+
+    Object.defineProperty(Array.prototype, "1", {
+        configurable: true,
+
+        get: function () {
+
+            if (this === sparse && !getterFired) {
+
+                getterFired = true;
+
+                log("[GETTER] Target sparse array accessed.");
+
+                // Remove getter before aborting.
+                try {
+                    delete Array.prototype[1];
+                    log("[GETTER] Prototype getter removed.");
+                } catch (e) {
+                    log("[GETTER] Cleanup error: " + e);
+                }
+
+                abortAttempted = true;
+
+                log("[GETTER] Calling transaction.abort().");
+
+                try {
+                    tx.abort();
+                    log("[GETTER] abort() returned.");
+                } catch (e) {
+                    log("[GETTER] abort exception: " +
+                        e.name + ": " + e.message);
+                }
+            }
+
+            return "inherited-value";
+        }
+    });
+
+    section("SPARSE ARRAY");
+
+    log("Array length: " + sparse.length);
+    log("Own property 0: " +
+        sparse.hasOwnProperty("0"));
+    log("Own property 1: " +
+        sparse.hasOwnProperty("1"));
+    log("Own property 2: " +
+        sparse.hasOwnProperty("2"));
+
+    var record = {
+        id: 1,
+        payload: sparse
+    };
+
+    section("EXECUTING NATIVE PUT");
+
+    try {
+
+        var putRequest = store.put(record);
+
+        putReturned = true;
+
+        log("put() returned successfully.");
+
+        putRequest.onsuccess = function () {
+            log("[PUT] Request success.");
+        };
+
+        putRequest.onerror = function () {
+            log("[PUT] Request error: " +
+                putRequest.error);
+        };
+
+    } catch (e) {
+
+        log("[PUT] Exception: " +
+            e.name + ": " + e.message);
+    }
+
+    tx.onabort = function () {
+        log("[TRANSACTION] ABORT event.");
+    };
+
+    tx.onerror = function () {
+        log("[TRANSACTION] ERROR event.");
+    };
+
+    tx.oncomplete = function () {
+        log("[TRANSACTION] COMPLETE event.");
+    };
+
+    tx.addEventListener("abort", function () {
+
+        section("FINAL DIAGNOSTICS");
+
+        log("Getter fired: " + getterFired);
+        log("Abort attempted: " + abortAttempted);
+        log("put returned: " + putReturned);
+
+        log("RESULT: Native operation reached.");
+
+        db.close();
+    });
+
+    tx.addEventListener("complete", function () {
+
+        section("FINAL DIAGNOSTICS");
+
+        log("Getter fired: " + getterFired);
+        log("Abort attempted: " + abortAttempted);
+
+        log("RESULT: Transaction completed.");
+
+        db.close();
+    });
+
+};
+
+})();
 </script>
 </body>
 </html>
