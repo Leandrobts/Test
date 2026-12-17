@@ -1,59 +1,96 @@
 <!DOCTYPE html>
-<style>
-#hidden { display: none; }
-</style>
-<div id="hidden"></div>
-<pre id="log"></pre>
+<html>
+<head>
+<meta charset="utf-8">
+<title>IndexedDB put index key reentrant prototype getter</title>
+</head>
+<body>
+
+<!-- Polyfill para WebKit antigo do PS4 -->
 <script>
-
-const target = document.createElement("p");
-target.style.setProperty("font-family", "StyleBuilderReentryFace");
-target.style.setProperty("font-size", "19px");
-target.style.setProperty("column-gap", "1ch");
-target.style.setProperty("rotate", "2 2 2 1deg");
-document.getElementById("hidden").appendChild(target);
-
-let insideGetComputedStyle = false;
-let reentered = false;
-let reenteredDuringStyleResolution = false;
-
-Object.defineProperty(FontFace.prototype, "then", {
-    configurable: true,
-    get() {
-        if (!reentered) {
-            reentered = true;
-            reenteredDuringStyleResolution = insideGetComputedStyle;
-            target.attributeStyleMap.delete("rotate");
-        }
-        return undefined;
-    },
-});
-
-function finish() {
-    if (!reentered)
-        log.textContent = "FAIL: font load promise was not resolved.";
-    else if (reenteredDuringStyleResolution)
-        log.textContent = "FAIL: script ran during style resolution.";
-    else
-        log.textContent = "PASS: script did not run during style resolution.";
-    
+if (typeof globalThis === "undefined") {
+    window.globalThis = window;
 }
-
-addEventListener("load", () => {
-    const face = new FontFace("StyleBuilderReentryFace", 'local("Helvetica")');
-    document.fonts.add(face);
-    void face.loaded;
-
-    insideGetComputedStyle = true;
-    getComputedStyle(target).getPropertyValue("rotate");
-    insideGetComputedStyle = false;
-
-    (function waitForReentry(turnsLeft) {
-        if (reentered || !turnsLeft) {
-            finish();
-            return;
-        }
-        setTimeout(() => waitForReentry(turnsLeft - 1), 0);
-    })(50);
-});
 </script>
+
+<!-- 1. Bundle UMD do fake-indexeddb -->
+<script src="resources/fakeIndexedDB.js"></script>
+
+<!-- 2. Harness de testes do WebKit -->
+<script src="resources/js-test.js"></script>
+
+<script>
+description("Tests that generating an index key for a stored value does not run a page-defined Array.prototype getter, so it cannot abort the transaction while the put operation is still using its arguments.");
+jsTestIsAsync = true;
+
+// Variáveis globais exigidas pelo js-test.js:
+// shouldBeFalse("getterFired") e shouldBeEqualToString("result", ...)
+window.getterFired = false;
+window.result = null;
+
+(function () {
+    // Usa o fake sem tentar atribuir em window.indexedDB (somente leitura no PS4).
+    var indexedDB = fakeIndexedDB.indexedDB;
+
+    var armed = false;
+    var currentTransaction = null;
+
+    Object.defineProperty(Array.prototype, 0, {
+        configurable: true,
+        get() {
+            if (!armed)
+                return undefined;
+            armed = false;
+            window.getterFired = true;
+            if (currentTransaction)
+                currentTransaction.abort();
+            return 1;
+        }
+    });
+
+    function openDatabase(name, onUpgrade)
+    {
+        return new Promise(resolve => {
+            const deleteRequest = indexedDB.deleteDatabase(name);
+            deleteRequest.onsuccess = () => {
+                const openRequest = indexedDB.open(name);
+                openRequest.onupgradeneeded = event => onUpgrade(event.target.result);
+                openRequest.onsuccess = () => resolve(openRequest.result);
+                openRequest.onerror = () => resolve(null);
+            };
+        });
+    }
+
+    function putSparseArrayValue(db)
+    {
+        return new Promise(resolve => {
+            const transaction = db.transaction("store", "readwrite");
+            currentTransaction = transaction;
+            window.getterFired = false;
+            armed = true;
+            // The indexed value is a sparse array; evaluating its index key reads index 0, which
+            // is a hole and would resolve to Array.prototype's getter if the key conversion did a
+            // prototype-chain [[Get]].
+            transaction.objectStore("store").put({ value: new Array(1) }, 1);
+            transaction.oncomplete = () => { armed = false; resolve("complete"); };
+            transaction.onabort = () => { armed = false; resolve("abort"); };
+        });
+    }
+
+    (async () => {
+        const db = await openDatabase("put-index-key-reentrant-prototype-getter", db => {
+            const store = db.createObjectStore("store");
+            store.createIndex("index", "value");
+        });
+
+        window.result = await putSparseArrayValue(db);
+        shouldBeEqualToString("result", "complete");
+        shouldBeFalse("getterFired");
+
+        db.close();
+        finishJSTest();
+    })();
+})();
+</script>
+</body>
+</html>
