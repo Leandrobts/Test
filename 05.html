@@ -6,46 +6,49 @@
 </head>
 <body>
 
-<!-- Polyfills para WebKit antigo do PS4 -->
-<script>
-if (typeof globalThis === "undefined") {
-    window.globalThis = window;
-}
-if (typeof queueMicrotask === "undefined") {
-    window.queueMicrotask = function (cb) {
-        Promise.resolve().then(cb);
-    };
-}
-</script>
-
-<!-- Carrega o bundle do fakeIndexedDB -->
+<!-- 1. Bundle UMD do fake-indexeddb (não mexe em window.indexedDB) -->
 <script src="resources/fakeIndexedDB.js"></script>
 
-<!-- Harness de testes do WebKit -->
+<!-- 2. Harness de testes do WebKit -->
 <script src="resources/js-test.js"></script>
 
 <script>
+description("Tests that generating an index key for a stored value does not run a page-defined Array.prototype getter, so it cannot abort the transaction while the put operation is still using its arguments.");
+jsTestIsAsync = true;
+
+// Usar var no escopo global para o js-test.js conseguir ler via eval()
+var armed = false;
+var getterFired = false;
+var result = null;
+var currentTransaction = null;
+
+Object.defineProperty(Array.prototype, 0, {
+    configurable: true,
+    get() {
+        if (!armed)
+            return undefined;
+        armed = false;
+        getterFired = true;
+        if (currentTransaction)
+            currentTransaction.abort();
+        return 1;
+    },
+    // Necessário para não quebrar [].push(...) em modo estrito dentro do fakeIndexedDB/js-test.js
+    set(value) {
+        if (this === Array.prototype)
+            return;
+        Object.defineProperty(this, 0, {
+            value: value,
+            writable: true,
+            enumerable: true,
+            configurable: true
+        });
+    }
+});
+
 (function () {
-    // Cria uma variável local "indexedDB" para contornar a propriedade global read-only do WebKit.
-    var indexedDB = window.fakeIndexedDB.indexedDB;
-
-    description("Tests that generating an index key for a stored value does not run a page-defined Array.prototype getter, so it cannot abort the transaction while the put operation is still using its arguments.");
-    jsTestIsAsync = true;
-
-    let armed = false;
-    let getterFired = false;
-
-    Object.defineProperty(Array.prototype, 0, {
-        configurable: true,
-        get() {
-            if (!armed)
-                return undefined;
-            armed = false;
-            getterFired = true;
-            globalThis.transaction.abort();
-            return 1;
-        }
-    });
+    // Não tenta sobrescrever window.indexedDB (somente leitura no PS4)
+    var indexedDB = fakeIndexedDB.indexedDB;
 
     function openDatabase(name, onUpgrade)
     {
@@ -64,15 +67,23 @@ if (typeof queueMicrotask === "undefined") {
     {
         return new Promise(resolve => {
             const transaction = db.transaction("store", "readwrite");
-            globalThis.transaction = transaction;
+            currentTransaction = transaction;
             getterFired = false;
             armed = true;
-            // O valor indexado é um array esparso; a avaliação da chave do índice lê o índice 0,
-            // que é um buraco e resolveria para o getter de Array.prototype se a conversão da chave
-            // fizesse um [[Get]] na cadeia de protótipos.
+            // The indexed value is a sparse array; evaluating its index key reads index 0, which
+            // is a hole and would resolve to Array.prototype's getter if the key conversion did a
+            // prototype-chain [[Get]].
             transaction.objectStore("store").put({ value: new Array(1) }, 1);
-            transaction.oncomplete = () => { armed = false; resolve("complete"); };
-            transaction.onabort = () => { armed = false; resolve("abort"); };
+            transaction.oncomplete = () => {
+                armed = false;
+                currentTransaction = null;
+                resolve("complete");
+            };
+            transaction.onabort = () => {
+                armed = false;
+                currentTransaction = null;
+                resolve("abort");
+            };
         });
     }
 
@@ -82,11 +93,15 @@ if (typeof queueMicrotask === "undefined") {
             store.createIndex("index", "value");
         });
 
-        globalThis.result = await putSparseArrayValue(db);
+        result = await putSparseArrayValue(db);
         shouldBeEqualToString("result", "complete");
         shouldBeFalse("getterFired");
 
         db.close();
+
+        // Limpa o getter definido em Array.prototype
+        try { delete Array.prototype[0]; } catch (e) {}
+
         finishJSTest();
     })();
 })();
