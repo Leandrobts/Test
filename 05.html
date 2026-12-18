@@ -1,347 +1,474 @@
-
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>KeyframeEffect Reentrancy Tests</title>
-
-<style>
-body {
-    font-family: sans-serif;
-    margin: 16px;
-}
-
-button {
-    display: block;
-    width: 100%;
-    padding: 12px;
-    margin: 8px 0;
-    font-size: 16px;
-}
-
-#log {
-    white-space: pre-wrap;
-    overflow-wrap: break-word;
-    background: #111;
-    color: #0f0;
-    padding: 12px;
-    min-height: 180px;
-    font-family: monospace;
-    font-size: 12px;
-}
-</style>
+<title>CSSAnimation getKeyframes Reentrancy Probe</title>
 </head>
-
 <body>
-
-<h3>KeyframeEffect Reentrancy Tests</h3>
-
-<p>
-Each test runs independently.
-A reentrant call to effect.setKeyframes([]) is attempted
-while the original keyframes are being processed.
-</p>
-
-<button onclick="runTest('A')">
-TEST A — offset getter
-</button>
-
-<button onclick="runTest('B')">
-TEST B — opacity getter
-</button>
-
-<button onclick="runTest('C')">
-TEST C — easing getter
-</button>
-
-<button onclick="runTest('D')">
-TEST D — custom iterator
-</button>
-
-<button onclick="runTest('E')">
-TEST E — Proxy getter
-</button>
-
-<button onclick="clearLog()">
-CLEAR LOG
-</button>
-
+<div id="stage"></div>
+<div id="buttons"></div>
 <pre id="log"></pre>
-
 <script>
-var logElement = document.getElementById("log");
+'use strict';
 
-function log(message) {
-    logElement.textContent += message + "\n";
+var logEl = document.getElementById('log');
+var buttonsDiv = document.getElementById('buttons');
+
+function log(msg, cls) {
+    var span = document.createElement('span');
+    if (cls) span.className = cls;
+    span.textContent = msg + '\n';
+    logEl.appendChild(span);
+    logEl.scrollTop = logEl.scrollHeight;
 }
 
-function clearLog() {
-    logElement.textContent = "";
+// Harness CSS
+(function () {
+    var hs = document.createElement('style');
+    hs.textContent =
+        'body { font-family: monospace; padding: 1em; background: #1e1e1e; color: #ddd; }\n' +
+        'button { display: block; margin: 0.35em 0; padding: 0.5em 1em; cursor: pointer; background: #2a2a2a; color: #ddd; border: 1px solid #444; border-radius: 4px; text-align: left; width: 55em; font-family: monospace; font-size: 12px; }\n' +
+        'button:hover { background: #3a3a3a; }\n' +
+        'button.emphasis { background: #4a1a1a; border-color: #8a3a3a; color: #faa; font-weight: bold; }\n' +
+        '#log { white-space: pre-wrap; background: #0a0a0a; color: #eee; padding: 1em; min-height: 260px; max-height: 600px; overflow-y: auto; border: 1px solid #333; font-size: 12px; }\n' +
+        '.ok { color: #6f6; } .warn { color: #fc6; } .fail { color: #f66; } .info { color: #88c; } .crash { color: #f0f; font-weight: bold; }\n';
+    document.head.appendChild(hs);
+})();
+
+// Crash detection across reloads
+var SS_RUNNING = 'csa_running';
+(function () {
+    var running = sessionStorage.getItem(SS_RUNNING);
+    if (running) {
+        log('╔══════════════════════════════════════════════════════════', 'crash');
+        log('║ CRASH DETETADO na sessão anterior: ' + running, 'crash');
+        log('╚══════════════════════════════════════════════════════════', 'crash');
+        sessionStorage.removeItem(SS_RUNNING);
+    }
+})();
+
+// Environment probe
+log('── Environment ─────────────────────────────────', 'info');
+log('FontFace          : ' + (typeof FontFace), 'info');
+log('KeyframeEffect    : ' + (typeof KeyframeEffect), 'info');
+log('Animation         : ' + (typeof Animation), 'info');
+log('ViewTimeline      : ' + (typeof ViewTimeline), 'info');
+log('Element.animate   : ' + (typeof document.body.animate), 'info');
+log('element.getAnimations: ' + (typeof document.body.getAnimations), 'info');
+log('', 'info');
+
+// Current state (set by runner, used by onGetter)
+var currentEffect = null;
+var currentAnimation = null;
+
+// ---------- Setup helper: CSSAnimation ----------
+function setupCSSAnimation(ctx, keyframeRule) {
+    var target = ctx.target;
+    var animName = 'anim_' + ctx.fontName;
+    var s = document.createElement('style');
+    s.textContent = '@keyframes ' + animName + ' { ' + keyframeRule + ' }';
+    document.head.appendChild(s);
+    ctx._styleEl = s;
+    target.style.animation = animName + ' 1s linear';
+
+    // Force style computation so CSSAnimation is materialized
+    var cs = getComputedStyle(target);
+    void cs.animationName;
+
+    var anims = target.getAnimations();
+    ctx.log('  > getAnimations(): ' + anims.length);
+    if (anims.length === 0) return {};
+
+    var anim = anims[0];
+    ctx.log('  > animation type: ' + (anim.animationName ? 'CSSAnimation' : 'WebAnimation'));
+    return { animation: anim, effect: anim.effect };
 }
 
-function makeFrames() {
-    return [
-        {
-            offset: 0,
-            opacity: 0
+// ---------- Variations ----------
+var variations = [
+    {
+        key: 'V1',
+        name: 'CSSAnimation + getKeyframes (font-size: 2ch)',
+        setup: function (ctx) {
+            return setupCSSAnimation(ctx,
+                'from { font-size: 2ch; } to { font-size: 4ch; }');
         },
-        {
-            offset: 1,
-            opacity: 1
+        trigger: function (ctx) {
+            if (!ctx.effect) return;
+            try {
+                var kf = ctx.effect.getKeyframes();
+                ctx.log('  > getKeyframes(): ' + kf.length + ' keyframes');
+            } catch (e) {
+                ctx.log('  > getKeyframes error: ' + e.message, 'warn');
+            }
         }
-    ];
-}
-
-function runTest(testName) {
-    log("");
-    log("================================");
-    log("TEST " + testName);
-    log("================================");
-
-    var target = document.createElement("div");
-    target.style.position = "absolute";
-    target.style.left = "-10000px";
-    target.style.width = "100px";
-    target.style.height = "100px";
-
-    document.body.appendChild(target);
-
-    var effect = null;
-    var reentered = false;
-    var nestedError = null;
-    var outerError = null;
-
-    try {
-        effect = new KeyframeEffect(
-            target,
-            [
+    },
+    {
+        key: 'V2',
+        name: 'CSSAnimation + pending style flush + getKeyframes (font-size: 2ch)',
+        setup: function (ctx) {
+            return setupCSSAnimation(ctx,
+                'from { font-size: 2ch; } to { font-size: 4ch; }');
+        },
+        trigger: function (ctx) {
+            if (!ctx.effect) return;
+            // Mark style dirty -> getKeyframes() calls flushPendingStyleChanges()
+            ctx.target.style.color = 'red';
+            try {
+                var kf = ctx.effect.getKeyframes();
+                ctx.log('  > getKeyframes(): ' + kf.length + ' keyframes');
+            } catch (e) {
+                ctx.log('  > getKeyframes error: ' + e.message, 'warn');
+            }
+        }
+    },
+    {
+        key: 'V3',
+        name: 'CSSAnimation + flush + getter reenters setKeyframes([])',
+        onGetter: function (ctx) {
+            if (currentEffect) {
+                try {
+                    currentEffect.setKeyframes([]);
+                    ctx.log('  > getter: setKeyframes([]) OK', 'ok');
+                } catch (e) {
+                    ctx.log('  > getter: setKeyframes error: ' + e.message, 'warn');
+                }
+            }
+        },
+        setup: function (ctx) {
+            return setupCSSAnimation(ctx,
+                'from { font-size: 2ch; } to { font-size: 4ch; }');
+        },
+        trigger: function (ctx) {
+            if (!ctx.effect) return;
+            ctx.target.style.color = 'red';
+            try {
+                var kf = ctx.effect.getKeyframes();
+                ctx.log('  > getKeyframes(): ' + kf.length + ' keyframes');
+            } catch (e) {
+                ctx.log('  > getKeyframes error: ' + e.message, 'warn');
+            }
+        }
+    },
+    {
+        key: 'V4',
+        name: 'CSSAnimation + flush + getter calls getComputedStyle',
+        onGetter: function (ctx) {
+            try {
+                var cs = getComputedStyle(ctx.target);
+                ctx.log('  > getter: getComputedStyle.fontSize=' + cs.fontSize);
+            } catch (e) {
+                ctx.log('  > getter: getComputedStyle error: ' + e.message, 'warn');
+            }
+        },
+        setup: function (ctx) {
+            return setupCSSAnimation(ctx,
+                'from { font-size: 2ch; } to { font-size: 4ch; }');
+        },
+        trigger: function (ctx) {
+            if (!ctx.effect) return;
+            ctx.target.style.color = 'red';
+            try {
+                var kf = ctx.effect.getKeyframes();
+                ctx.log('  > getKeyframes(): ' + kf.length + ' keyframes');
+            } catch (e) {
+                ctx.log('  > getKeyframes error: ' + e.message, 'warn');
+            }
+        }
+    },
+    {
+        key: 'V5',
+        name: 'CSSAnimation + flush + getter calls animation.cancel()',
+        onGetter: function (ctx) {
+            if (currentAnimation) {
+                try {
+                    currentAnimation.cancel();
+                    ctx.log('  > getter: animation.cancel() OK', 'ok');
+                } catch (e) {
+                    ctx.log('  > getter: cancel error: ' + e.message, 'warn');
+                }
+            }
+        },
+        setup: function (ctx) {
+            return setupCSSAnimation(ctx,
+                'from { font-size: 2ch; } to { font-size: 4ch; }');
+        },
+        trigger: function (ctx) {
+            if (!ctx.effect) return;
+            ctx.target.style.color = 'red';
+            try {
+                var kf = ctx.effect.getKeyframes();
+                ctx.log('  > getKeyframes(): ' + kf.length + ' keyframes');
+            } catch (e) {
+                ctx.log('  > getKeyframes error: ' + e.message, 'warn');
+            }
+        }
+    },
+    {
+        key: 'V6',
+        name: 'WebAnimation (KeyframeEffect) + getKeyframes (font-size: 2ch)',
+        setup: function (ctx) {
+            var effect = new KeyframeEffect(ctx.target, [
+                { fontSize: '2ch' },
+                { fontSize: '4ch' }
+            ], { duration: 1000 });
+            var animation = new Animation(effect, document.timeline);
+            animation.pause();
+            return { effect: effect, animation: animation };
+        },
+        trigger: function (ctx) {
+            if (!ctx.effect) return;
+            try {
+                var kf = ctx.effect.getKeyframes();
+                ctx.log('  > getKeyframes(): ' + kf.length + ' keyframes');
+            } catch (e) {
+                ctx.log('  > getKeyframes error: ' + e.message, 'warn');
+            }
+        }
+    },
+    {
+        key: 'V7',
+        name: 'Element.animate() + getKeyframes (font-size: 2ch)',
+        setup: function (ctx) {
+            var animation = ctx.target.animate([
+                { fontSize: '2ch' },
+                { fontSize: '4ch' }
+            ], { duration: 1000 });
+            animation.pause();
+            return { effect: animation.effect, animation: animation };
+        },
+        trigger: function (ctx) {
+            if (!ctx.effect) return;
+            try {
+                var kf = ctx.effect.getKeyframes();
+                ctx.log('  > getKeyframes(): ' + kf.length + ' keyframes');
+            } catch (e) {
+                ctx.log('  > getKeyframes error: ' + e.message, 'warn');
+            }
+        }
+    },
+    {
+        key: 'V8',
+        name: 'rangeStart="1ch" on document.timeline + getKeyframes',
+        setup: function (ctx) {
+            var effect = new KeyframeEffect(ctx.target, [
                 { opacity: 0 },
                 { opacity: 1 }
-            ],
-            { duration: 1000 }
-        );
+            ], { duration: 1000 });
+            var animation = new Animation(effect, document.timeline);
+            try {
+                animation.rangeStart = '1ch';
+                ctx.log('  > rangeStart set OK');
+            } catch (e) {
+                ctx.log('  > rangeStart set error: ' + e.message, 'warn');
+            }
+            animation.pause();
+            return { effect: effect, animation: animation };
+        },
+        trigger: function (ctx) {
+            if (!ctx.effect) return;
+            try {
+                var kf = ctx.effect.getKeyframes();
+                ctx.log('  > getKeyframes(): ' + kf.length + ' keyframes');
+            } catch (e) {
+                ctx.log('  > getKeyframes error: ' + e.message, 'warn');
+            }
+        }
+    }
+];
 
-        log("KeyframeEffect created");
+// ---------- Runner ----------
+function runVariation(v, iter) {
+    var id = v.key + '_' + Date.now() + '_' + iter;
+    var fontName = 'rf_' + id;
+    var stage = document.getElementById('stage');
+    var target = document.createElement('div');
+    target.textContent = 'TEXT';
+    target.style.fontSize = '16px';
+    target.style.fontFamily = fontName;
+    stage.appendChild(target);
 
+    log('\n═══ [' + v.key + '] iter ' + iter + ' - ' + v.name + ' ═══', 'info');
+    sessionStorage.setItem(SS_RUNNING, v.key + ' iter ' + iter);
+
+    // @font-face
+    var faceStyleEl = document.createElement('style');
+    faceStyleEl.textContent = '@font-face { font-family: ' + fontName + '; src: local("Helvetica"); }';
+    document.head.appendChild(faceStyleEl);
+
+    // Find FontFace created for this family
+    var face = null;
+    try {
+        var faces = document.fonts;
+        var facesArr = [];
+        try {
+            for (var fi = 0; fi < faces.length; fi++) facesArr.push(faces[fi]);
+        } catch (e2) {}
+        for (var j = 0; j < facesArr.length; j++) {
+            var f = facesArr[j];
+            var fam = String(f.family).replace(/"/g, '');
+            if (fam === fontName) { face = f; break; }
+        }
     } catch (e) {
-        log("SETUP ERROR: " + e);
-        target.parentNode.removeChild(target);
+        log('  > face lookup error: ' + e.message, 'warn');
+    }
+
+    if (!face) {
+        log('  > FontFace NOT found', 'warn');
+        try { sessionStorage.removeItem(SS_RUNNING); } catch (e) {}
+        try { faceStyleEl.remove(); } catch (e) {}
+        try { target.remove(); } catch (e) {}
         return;
     }
 
-    function triggerReentry(label) {
-        if (reentered)
-            return;
+    log('  > FontFace found: ' + face.family);
 
-        reentered = true;
-
-        log("REENTRY TRIGGERED: " + label);
-
-        try {
-            effect.setKeyframes([]);
-            log("Nested setKeyframes([]): returned");
-
-        } catch (e) {
-            nestedError = e;
-            log("Nested setKeyframes ERROR: " + e);
-        }
+    // Materialize loaded promise
+    try {
+        var loadedP = face.loaded;
+        log('  > face.loaded: ' + typeof loadedP);
+    } catch (e) {
+        log('  > face.loaded error: ' + e.message, 'warn');
     }
 
-    var input;
+    // Install then getter BEFORE setup (to catch fires during setup)
+    var getterFired = false;
+    var getterStack = null;
+    var origThen = null;
+    try {
+        origThen = Object.getOwnPropertyDescriptor(FontFace.prototype, 'then');
+    } catch (e) {}
 
     try {
-
-        /*
-         * TEST A
-         *
-         * Reentry while reading the offset
-         * property of an iterable keyframe.
-         */
-        if (testName === "A") {
-            var firstA = {
-                opacity: 0
-            };
-
-            Object.defineProperty(firstA, "offset", {
-                configurable: true,
-
-                get: function() {
-                    triggerReentry("A: offset getter");
-                    return 0;
-                }
-            });
-
-            input = [
-                firstA,
-                {
-                    offset: 1,
-                    opacity: 1
-                }
-            ];
-        }
-
-        /*
-         * TEST B
-         *
-         * Reentry while reading an animated
-         * property value.
-         */
-        else if (testName === "B") {
-            var firstB = {
-                offset: 0
-            };
-
-            Object.defineProperty(firstB, "opacity", {
-                configurable: true,
-
-                get: function() {
-                    triggerReentry("B: opacity getter");
-                    return 0;
-                }
-            });
-
-            input = [
-                firstB,
-                {
-                    offset: 1,
-                    opacity: 1
-                }
-            ];
-        }
-
-        /*
-         * TEST C
-         *
-         * Reentry while reading the easing
-         * property of a keyframe.
-         */
-        else if (testName === "C") {
-            var firstC = {
-                offset: 0,
-                opacity: 0
-            };
-
-            Object.defineProperty(firstC, "easing", {
-                configurable: true,
-
-                get: function() {
-                    triggerReentry("C: easing getter");
-                    return "linear";
-                }
-            });
-
-            input = [
-                firstC,
-                {
-                    offset: 1,
-                    opacity: 1
-                }
-            ];
-        }
-
-        /*
-         * TEST D
-         *
-         * Reentry from a custom iterator's
-         * next() method while keyframes
-         * are being consumed.
-         */
-        else if (testName === "D") {
-            var framesD = makeFrames();
-            var indexD = 0;
-            var firstNext = true;
-
-            input = {};
-
-            input[Symbol.iterator] = function() {
-                return {
-                    next: function() {
-                        if (firstNext) {
-                            firstNext = false;
-                            triggerReentry("D: iterator next()");
-                        }
-
-                        if (indexD < framesD.length) {
-                            return {
-                                value: framesD[indexD++],
-                                done: false
-                            };
-                        }
-
-                        return {
-                            value: undefined,
-                            done: true
-                        };
+        Object.defineProperty(FontFace.prototype, 'then', {
+            configurable: true,
+            get: function () {
+                if (!getterFired) {
+                    getterFired = true;
+                    try { getterStack = new Error().stack || ''; } catch (e) {}
+                    log('  > THEN GETTER FIRED', 'ok');
+                    if (v.onGetter) {
+                        try { v.onGetter({ target: target, face: face, log: log }); }
+                        catch (e) { log('  > onGetter error: ' + e.message, 'warn'); }
                     }
-                };
-            };
-        }
-
-        /*
-         * TEST E
-         *
-         * Reentry from a Proxy get trap
-         * while the offset property is read.
-         */
-        else if (testName === "E") {
-            var frameE = {
-                offset: 0,
-                opacity: 0
-            };
-
-            var proxyE = new Proxy(frameE, {
-                get: function(targetObject, property, receiver) {
-                    if (property === "offset") {
-                        triggerReentry("E: Proxy get(offset)");
-                    }
-
-                    return targetObject[property];
                 }
-            });
-
-            input = [
-                proxyE,
-                {
-                    offset: 1,
-                    opacity: 1
-                }
-            ];
-        }
-
-        log("Calling outer effect.setKeyframes()");
-
-        effect.setKeyframes(input);
-
-        log("Outer setKeyframes(): returned");
-
+                return undefined;
+            }
+        });
     } catch (e) {
-        outerError = e;
-        log("OUTER ERROR: " + e);
+        log('  > defineProperty error: ' + e.message, 'warn');
     }
 
-    log("--------------------------------");
+    // Setup
+    var effect = null, animation = null;
+    try {
+        var setupResult = v.setup({ target: target, fontName: fontName, face: face, log: log });
+        if (setupResult) {
+            effect = setupResult.effect || null;
+            animation = setupResult.animation || null;
+        }
+    } catch (e) {
+        log('  > setup error: ' + e.message, 'fail');
+    }
 
-    if (reentered) {
-        log("RESULT: REENTRY EXECUTED");
+    currentEffect = effect;
+    currentAnimation = animation;
+
+    log('  > after setup: getter fired = ' + getterFired);
+
+    // Trigger
+    try {
+        v.trigger({ target: target, effect: effect, animation: animation, face: face, log: log });
+    } catch (e) {
+        log('  > trigger error: ' + e.message, 'fail');
+    }
+
+    // Stress: reallocate freed memory
+    try {
+        for (var k = 0; k < 50000; k++) {
+            var arr = [k, k + 1, k + 2, k + 3, k + 4];
+            if (arr[0] < 0) log(arr.join());
+        }
+    } catch (e) {}
+
+    // Restore
+    try {
+        if (origThen) {
+            Object.defineProperty(FontFace.prototype, 'then', origThen);
+        } else {
+            delete FontFace.prototype.then;
+        }
+    } catch (e) {}
+
+    try { document.fonts.delete(face); } catch (e) {}
+    try { faceStyleEl.remove(); } catch (e) {}
+    try { target.remove(); } catch (e) {}
+    try { sessionStorage.removeItem(SS_RUNNING); } catch (e) {}
+
+    currentEffect = null;
+    currentAnimation = null;
+
+    if (getterFired) {
+        log('  > getter FIRED (see fire point below)', 'ok');
+        if (getterStack) {
+            log('  > fire point: ' + getterStack.split('\n').slice(0, 4).join(' | '), 'info');
+        }
     } else {
-        log("RESULT: REENTRY NOT EXECUTED");
-    }
-
-    if (nestedError)
-        log("Nested exception: " + nestedError);
-
-    if (outerError)
-        log("Outer exception: " + outerError);
-
-    log("TEST FINISHED");
-
-    try {
-        if (target.parentNode)
-            target.parentNode.removeChild(target);
-    } catch (e) {
+        log('  > getter did NOT fire', 'warn');
     }
 }
-</script>
 
+// ---------- UI ----------
+variations.forEach(function (v) {
+    var btn = document.createElement('button');
+    btn.textContent = '[' + v.key + '] ' + v.name;
+    btn.onclick = function () { runVariation(v, 1); };
+    buttonsDiv.appendChild(btn);
+});
+
+variations.forEach(function (v) {
+    var btn = document.createElement('button');
+    btn.textContent = '[' + v.key + '×5] repetir 5×';
+    btn.onclick = function () {
+        var i = 0;
+        (function next() {
+            if (i >= 5) return;
+            i++;
+            runVariation(v, i);
+            setTimeout(next, 100);
+        })();
+    };
+    buttonsDiv.appendChild(btn);
+});
+
+var runAllBtn = document.createElement('button');
+runAllBtn.className = 'emphasis';
+runAllBtn.textContent = '▶ Executar TODAS (sequencial)';
+runAllBtn.onclick = function () {
+    var idx = 0;
+    (function next() {
+        if (idx >= variations.length) {
+            log('\n═══ Fim ═══', 'info');
+            return;
+        }
+        runVariation(variations[idx], 1);
+        idx++;
+        setTimeout(next, 100);
+    })();
+};
+buttonsDiv.appendChild(runAllBtn);
+
+var cleanBtn = document.createElement('button');
+cleanBtn.textContent = '🗑 Limpar log + estado de crash';
+cleanBtn.onclick = function () {
+    logEl.textContent = '';
+    sessionStorage.removeItem(SS_RUNNING);
+    log('Limpo.', 'info');
+};
+buttonsDiv.appendChild(cleanBtn);
+
+log('Pronto. Cada botão testa uma variação do caminho CSSAnimation + getKeyframes.', 'info');
+log('Se crashar, recarrega → "CRASH DETETADO" mostra qual V foi.', 'info');
+</script>
 </body>
 </html>
