@@ -3,7 +3,7 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>CSSAnimation FontFace Reentrancy</title>
+<title>CSSAnimation - Early FontFace Reentrancy</title>
 
 <style>
 @font-face {
@@ -14,7 +14,7 @@
 #target {
     font-family: ReentryFont;
     font-size: 16px;
-    animation: fontProbe 2s linear infinite;
+    animation: none;
 }
 
 @keyframes fontProbe {
@@ -45,20 +45,23 @@
 
 <script>
 var output = document.getElementById("log");
-
-function log(message) {
-    output.textContent += message + "\n";
-}
-
 var target = document.getElementById("target");
 
 var originalThenDescriptor = null;
 var getterInstalled = false;
+
 var getterCalls = 0;
 var nestedCalls = 0;
 var reentered = false;
-var activeEffect = null;
+var getterPhase = "not started";
+
+var selectedFace = null;
 var activeAnimation = null;
+var activeEffect = null;
+
+function log(message) {
+    output.textContent += message + "\n";
+}
 
 function restoreGetter() {
     if (!getterInstalled)
@@ -81,6 +84,72 @@ function restoreGetter() {
     getterInstalled = false;
 }
 
+function findFontFace() {
+    var found = null;
+
+    document.fonts.forEach(function(face) {
+        var family = face.family.replace(/"/g, "");
+
+        if (family === "ReentryFont")
+            found = face;
+    });
+
+    return found;
+}
+
+function getCurrentAnimation() {
+    try {
+        var animations = target.getAnimations();
+
+        for (var i = 0; i < animations.length; i++) {
+            if (typeof CSSAnimation === "function" &&
+                animations[i] instanceof CSSAnimation) {
+                return animations[i];
+            }
+        }
+    } catch (e) {
+        log("Nested getAnimations error: " + e);
+    }
+
+    return null;
+}
+
+function triggerNestedOperation() {
+    if (reentered)
+        return;
+
+    reentered = true;
+    nestedCalls++;
+
+    log("REENTRY phase: " + getterPhase);
+
+    try {
+        var animation = getCurrentAnimation();
+
+        if (!animation) {
+            log("No CSSAnimation available inside getter");
+            return;
+        }
+
+        activeAnimation = animation;
+        activeEffect = animation.effect;
+
+        if (!activeEffect) {
+            log("Animation effect unavailable inside getter");
+            return;
+        }
+
+        log("Nested getKeyframes starting");
+
+        var frames = activeEffect.getKeyframes();
+
+        log("Nested getKeyframes returned: " + frames.length);
+
+    } catch (e) {
+        log("Nested operation exception: " + e);
+    }
+}
+
 function installGetter() {
     originalThenDescriptor =
         Object.getOwnPropertyDescriptor(
@@ -94,29 +163,14 @@ function installGetter() {
         get: function() {
             getterCalls++;
 
-            log("FontFace.prototype.then getter called");
+            log(
+                "FontFace.prototype.then getter called #" +
+                getterCalls +
+                " during " +
+                getterPhase
+            );
 
-            if (!reentered) {
-                reentered = true;
-
-                try {
-                    if (activeEffect) {
-                        nestedCalls++;
-
-                        log("Nested getKeyframes starting");
-
-                        var frames =
-                            activeEffect.getKeyframes();
-
-                        log(
-                            "Nested getKeyframes returned: " +
-                            frames.length
-                        );
-                    }
-                } catch (e) {
-                    log("Nested exception: " + e);
-                }
-            }
+            triggerNestedOperation();
 
             return undefined;
         }
@@ -125,14 +179,36 @@ function installGetter() {
     getterInstalled = true;
 }
 
+function describeFrames(frames) {
+    for (var i = 0; i < frames.length; i++) {
+        var frame = frames[i];
+
+        log(
+            "Frame " + i +
+            " offset=" + frame.computedOffset +
+            " fontSize=" + frame.fontSize +
+            " cssFontSize=" + frame["font-size"] +
+            " opacity=" + frame.opacity
+        );
+
+        try {
+            log("Frame keys: " + Object.keys(frame).join(", "));
+        } catch (e) {
+            log("Object.keys error: " + e);
+        }
+    }
+}
+
 function runTest() {
     output.textContent = "";
 
     getterCalls = 0;
     nestedCalls = 0;
     reentered = false;
-    activeEffect = null;
+    getterPhase = "setup";
+
     activeAnimation = null;
+    activeEffect = null;
 
     log("=== ENVIRONMENT ===");
 
@@ -140,31 +216,13 @@ function runTest() {
     log("Animation: " + typeof Animation);
     log("KeyframeEffect: " + typeof KeyframeEffect);
     log("FontFace: " + typeof FontFace);
-    log("document.fonts: " + typeof document.fonts);
 
     if (!document.fonts) {
-        log("ERROR: FontFaceSet unavailable");
+        log("ERROR: document.fonts unavailable");
         return;
     }
 
-    var faces = [];
-
-    document.fonts.forEach(function(face) {
-        faces.push(face);
-    });
-
-    log("FontFaceSet entries: " + faces.length);
-
-    var selectedFace = null;
-
-    for (var i = 0; i < faces.length; i++) {
-        var family = faces[i].family.replace(/"/g, "");
-
-        if (family === "ReentryFont") {
-            selectedFace = faces[i];
-            break;
-        }
-    }
+    selectedFace = findFontFace();
 
     if (!selectedFace) {
         log("ERROR: ReentryFont not found");
@@ -180,79 +238,94 @@ function runTest() {
         log("FontFace.loaded error: " + e);
     }
 
-    try {
-        target.style.animation = "none";
-        target.offsetHeight;
-
-        target.style.animation =
-            "fontProbe 2s linear infinite";
-
-        target.offsetHeight;
-
-        log("CSS animation activated");
-    } catch (e) {
-        log("Animation activation error: " + e);
-        return;
-    }
-
-    var animations = [];
+    // Keep the animation disabled while instrumentation is installed.
+    target.style.animation = "none";
 
     try {
-        animations = target.getAnimations();
-        log("getAnimations count: " + animations.length);
+        void target.offsetHeight;
+        log("Initial style flush completed");
     } catch (e) {
-        log("getAnimations error: " + e);
-        return;
+        log("Initial flush error: " + e);
     }
-
-    if (!animations.length) {
-        log("ERROR: no animation found");
-        return;
-    }
-
-    activeAnimation = animations[0];
-
-    log(
-        "Animation constructor: " +
-        (activeAnimation.constructor ?
-            activeAnimation.constructor.name :
-            "unknown")
-    );
-
-    activeEffect = activeAnimation.effect;
-
-    if (!activeEffect) {
-        log("ERROR: animation.effect unavailable");
-        return;
-    }
-
-    log(
-        "Effect constructor: " +
-        (activeEffect.constructor ?
-            activeEffect.constructor.name :
-            "unknown")
-    );
 
     installGetter();
 
+    log("Getter installed before animation activation");
+
+    // Activate the CSS animation only after installing the getter.
+    getterPhase = "animation activation";
+
     try {
-        log("Calling effect.getKeyframes");
+        target.style.animation =
+            "fontProbe 2s linear infinite";
 
-        var keyframes = activeEffect.getKeyframes();
+        log("Animation declaration applied");
+    } catch (e) {
+        log("Animation activation error: " + e);
+        restoreGetter();
+        return;
+    }
 
-        log("getKeyframes returned: " + keyframes.length);
+    // First style flush after activation.
+    getterPhase = "first style flush";
 
-        for (var j = 0; j < keyframes.length; j++) {
+    try {
+        void target.offsetHeight;
+        log("First style flush completed");
+    } catch (e) {
+        log("First style flush error: " + e);
+    }
+
+    // Inspect the actual CSSAnimation.
+    getterPhase = "getAnimations";
+
+    try {
+        var animations = target.getAnimations();
+
+        log("getAnimations count: " + animations.length);
+
+        for (var i = 0; i < animations.length; i++) {
             log(
-                "Frame " + j +
-                " offset=" + keyframes[j].computedOffset +
-                " fontSize=" + keyframes[j]["font-size"] +
-                " opacity=" + keyframes[j].opacity
+                "Animation " + i +
+                " constructor: " +
+                (animations[i].constructor ?
+                    animations[i].constructor.name :
+                    "unknown")
             );
         }
+
+        activeAnimation = getCurrentAnimation();
+
+        if (activeAnimation) {
+            activeEffect = activeAnimation.effect;
+            log("CSSAnimation found");
+        } else {
+            log("CSSAnimation not found");
+        }
+
     } catch (e) {
-        log("getKeyframes exception: " + e);
+        log("getAnimations error: " + e);
     }
+
+    // Explicit computed keyframe inspection.
+    getterPhase = "outer getKeyframes";
+
+    if (activeEffect) {
+        try {
+            log("Outer getKeyframes starting");
+
+            var frames = activeEffect.getKeyframes();
+
+            log("Outer getKeyframes returned: " + frames.length);
+
+            describeFrames(frames);
+
+        } catch (e) {
+            log("Outer getKeyframes exception: " + e);
+        }
+    }
+
+    getterPhase = "computed style";
 
     try {
         log(
