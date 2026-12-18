@@ -3,59 +3,345 @@
 <html>
 <head>
 <meta charset="utf-8">
+<title>KeyframeEffect Reentrancy Tests</title>
+
 <style>
-#hidden {
-    display: none;
+body {
+    font-family: sans-serif;
+    margin: 16px;
+}
+
+button {
+    display: block;
+    width: 100%;
+    padding: 12px;
+    margin: 8px 0;
+    font-size: 16px;
+}
+
+#log {
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    background: #111;
+    color: #0f0;
+    padding: 12px;
+    min-height: 180px;
+    font-family: monospace;
+    font-size: 12px;
 }
 </style>
 </head>
+
 <body>
 
-<div id="hidden"></div>
+<h3>KeyframeEffect Reentrancy Tests</h3>
+
+<p>
+Each test runs independently.
+A reentrant call to effect.setKeyframes([]) is attempted
+while the original keyframes are being processed.
+</p>
+
+<button onclick="runTest('A')">
+TEST A — offset getter
+</button>
+
+<button onclick="runTest('B')">
+TEST B — opacity getter
+</button>
+
+<button onclick="runTest('C')">
+TEST C — easing getter
+</button>
+
+<button onclick="runTest('D')">
+TEST D — custom iterator
+</button>
+
+<button onclick="runTest('E')">
+TEST E — Proxy getter
+</button>
+
+<button onclick="clearLog()">
+CLEAR LOG
+</button>
+
+<pre id="log"></pre>
 
 <script>
-const target = document.createElement("p");
+var logElement = document.getElementById("log");
 
-target.style.setProperty(
-    "font-family",
-    "StyleBuilderReentryFace"
-);
-target.style.setProperty("font-size", "19px");
-target.style.setProperty("column-gap", "1ch");
-target.style.setProperty("rotate", "2 2 2 1deg");
+function log(message) {
+    logElement.textContent += message + "\n";
+}
 
-document.getElementById("hidden").appendChild(target);
+function clearLog() {
+    logElement.textContent = "";
+}
 
-let done = false;
+function makeFrames() {
+    return [
+        {
+            offset: 0,
+            opacity: 0
+        },
+        {
+            offset: 1,
+            opacity: 1
+        }
+    ];
+}
 
-Object.defineProperty(FontFace.prototype, "then", {
-    configurable: true,
-    get() {
-        if (!done) {
-            done = true;
+function runTest(testName) {
+    log("");
+    log("================================");
+    log("TEST " + testName);
+    log("================================");
 
-            target.style.cssText = "";
-            document.fonts.delete(face);
-            target.remove();
+    var target = document.createElement("div");
+    target.style.position = "absolute";
+    target.style.left = "-10000px";
+    target.style.width = "100px";
+    target.style.height = "100px";
+
+    document.body.appendChild(target);
+
+    var effect = null;
+    var reentered = false;
+    var nestedError = null;
+    var outerError = null;
+
+    try {
+        effect = new KeyframeEffect(
+            target,
+            [
+                { opacity: 0 },
+                { opacity: 1 }
+            ],
+            { duration: 1000 }
+        );
+
+        log("KeyframeEffect created");
+
+    } catch (e) {
+        log("SETUP ERROR: " + e);
+        target.parentNode.removeChild(target);
+        return;
+    }
+
+    function triggerReentry(label) {
+        if (reentered)
+            return;
+
+        reentered = true;
+
+        log("REENTRY TRIGGERED: " + label);
+
+        try {
+            effect.setKeyframes([]);
+            log("Nested setKeyframes([]): returned");
+
+        } catch (e) {
+            nestedError = e;
+            log("Nested setKeyframes ERROR: " + e);
+        }
+    }
+
+    var input;
+
+    try {
+
+        /*
+         * TEST A
+         *
+         * Reentry while reading the offset
+         * property of an iterable keyframe.
+         */
+        if (testName === "A") {
+            var firstA = {
+                opacity: 0
+            };
+
+            Object.defineProperty(firstA, "offset", {
+                configurable: true,
+
+                get: function() {
+                    triggerReentry("A: offset getter");
+                    return 0;
+                }
+            });
+
+            input = [
+                firstA,
+                {
+                    offset: 1,
+                    opacity: 1
+                }
+            ];
         }
 
-        return undefined;
+        /*
+         * TEST B
+         *
+         * Reentry while reading an animated
+         * property value.
+         */
+        else if (testName === "B") {
+            var firstB = {
+                offset: 0
+            };
+
+            Object.defineProperty(firstB, "opacity", {
+                configurable: true,
+
+                get: function() {
+                    triggerReentry("B: opacity getter");
+                    return 0;
+                }
+            });
+
+            input = [
+                firstB,
+                {
+                    offset: 1,
+                    opacity: 1
+                }
+            ];
+        }
+
+        /*
+         * TEST C
+         *
+         * Reentry while reading the easing
+         * property of a keyframe.
+         */
+        else if (testName === "C") {
+            var firstC = {
+                offset: 0,
+                opacity: 0
+            };
+
+            Object.defineProperty(firstC, "easing", {
+                configurable: true,
+
+                get: function() {
+                    triggerReentry("C: easing getter");
+                    return "linear";
+                }
+            });
+
+            input = [
+                firstC,
+                {
+                    offset: 1,
+                    opacity: 1
+                }
+            ];
+        }
+
+        /*
+         * TEST D
+         *
+         * Reentry from a custom iterator's
+         * next() method while keyframes
+         * are being consumed.
+         */
+        else if (testName === "D") {
+            var framesD = makeFrames();
+            var indexD = 0;
+            var firstNext = true;
+
+            input = {};
+
+            input[Symbol.iterator] = function() {
+                return {
+                    next: function() {
+                        if (firstNext) {
+                            firstNext = false;
+                            triggerReentry("D: iterator next()");
+                        }
+
+                        if (indexD < framesD.length) {
+                            return {
+                                value: framesD[indexD++],
+                                done: false
+                            };
+                        }
+
+                        return {
+                            value: undefined,
+                            done: true
+                        };
+                    }
+                };
+            };
+        }
+
+        /*
+         * TEST E
+         *
+         * Reentry from a Proxy get trap
+         * while the offset property is read.
+         */
+        else if (testName === "E") {
+            var frameE = {
+                offset: 0,
+                opacity: 0
+            };
+
+            var proxyE = new Proxy(frameE, {
+                get: function(targetObject, property, receiver) {
+                    if (property === "offset") {
+                        triggerReentry("E: Proxy get(offset)");
+                    }
+
+                    return targetObject[property];
+                }
+            });
+
+            input = [
+                proxyE,
+                {
+                    offset: 1,
+                    opacity: 1
+                }
+            ];
+        }
+
+        log("Calling outer effect.setKeyframes()");
+
+        effect.setKeyframes(input);
+
+        log("Outer setKeyframes(): returned");
+
+    } catch (e) {
+        outerError = e;
+        log("OUTER ERROR: " + e);
     }
-});
 
-addEventListener("load", function() {
+    log("--------------------------------");
 
-    const face = new FontFace(
-        "StyleBuilderReentryFace",
-        'local("Helvetica")'
-    );
+    if (reentered) {
+        log("RESULT: REENTRY EXECUTED");
+    } else {
+        log("RESULT: REENTRY NOT EXECUTED");
+    }
 
-    document.fonts.add(face);
-    void face.loaded;
+    if (nestedError)
+        log("Nested exception: " + nestedError);
 
-    getComputedStyle(target).getPropertyValue("rotate");
+    if (outerError)
+        log("Outer exception: " + outerError);
 
-});
+    log("TEST FINISHED");
+
+    try {
+        if (target.parentNode)
+            target.parentNode.removeChild(target);
+    } catch (e) {
+    }
+}
 </script>
+
 </body>
 </html>
