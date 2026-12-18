@@ -3,133 +3,270 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>KeyframeEffect Reentrancy - Opacity Getter</title>
+<title>WebKit KeyframeEffect Reentrancy</title>
+
+<style>
+@font-face {
+    font-family: reentrantface;
+    src: local("Helvetica");
+}
+
+#scroller {
+    width: 320px;
+    height: 180px;
+    overflow-y: scroll;
+}
+
+.spacer {
+    height: 260px;
+}
+
+#subject {
+    height: 80px;
+}
+
+#target {
+    width: 10px;
+    height: 10px;
+    font-family: reentrantface;
+    font-size: 16px;
+}
+
+#log {
+    white-space: pre-wrap;
+}
+</style>
 </head>
+
 <body>
+
+<div id="scroller">
+    <div class="spacer"></div>
+    <div id="subject">
+        <div id="target"></div>
+    </div>
+    <div class="spacer"></div>
+</div>
+
 <pre id="log"></pre>
 
 <script>
-var output = document.getElementById("log");
+(function() {
 
-function log(message) {
-    output.textContent += message + "\n";
-}
+    var output = document.getElementById("log");
 
-function makeFrames() {
-    return [
-        { offset: 0, opacity: 0 },
-        { offset: 1, opacity: 1 }
-    ];
-}
+    function log(message) {
+        output.textContent += message + "\n";
+    }
 
-function makeGetterFrames(trigger) {
-    var first = { offset: 0 };
-    var second = { offset: 1, opacity: 1 };
+    var target = document.getElementById("target");
+    var subject = document.getElementById("subject");
+    var scroller = document.getElementById("scroller");
 
-    Object.defineProperty(first, "opacity", {
-        configurable: true,
-        enumerable: true,
-        get: function() {
-            trigger();
-            return 0;
-        }
-    });
-
-    return [first, second];
-}
-
-function runTest(variant) {
-    log("\n=== VARIATION " + variant + " ===");
-
-    var target = document.createElement("div");
-    document.body.appendChild(target);
-
-    var effect = new KeyframeEffect(
-        target,
-        makeFrames(),
-        { duration: 1000, fill: "both" }
-    );
-
-    var animation = new Animation(effect);
+    var face = null;
+    var effect = null;
+    var animation = null;
     var reentered = false;
-    var getterCalls = 0;
 
-    function triggerReentry() {
-        getterCalls++;
+    function findFontFace() {
+        if (!document.fonts ||
+            typeof document.fonts.forEach !== "function") {
+            log("FontFaceSet.forEach unavailable");
+            return null;
+        }
 
-        if (reentered)
-            return;
+        document.fonts.forEach(function(fontFace) {
+            var family = fontFace.family.replace(/"/g, "");
 
-        reentered = true;
-        log("Opacity getter triggered");
+            if (family === "reentrantface")
+                face = fontFace;
+        });
+
+        return face;
+    }
+
+    function makeKeyframes(useViewOffsets) {
+        var frames = [];
+
+        for (var i = 0; i < 12; ++i) {
+            var frame = {
+                offset: useViewOffsets
+                    ? "entry " + Math.floor(i * 100 / 11) + "%"
+                    : i / 11,
+
+                opacity: (i & 1) ? "0.25" : "0.75"
+            };
+
+            frames.push(frame);
+        }
+
+        return frames;
+    }
+
+    function installReentry() {
+        Object.defineProperty(FontFace.prototype, "then", {
+            configurable: true,
+
+            get: function() {
+                if (reentered)
+                    return undefined;
+
+                reentered = true;
+
+                log("FontFace.prototype.then getter triggered");
+
+                try {
+                    animation.effect = null;
+                    log("animation.effect = null");
+
+                    effect.setKeyframes([]);
+                    log("effect.setKeyframes([]) returned");
+
+                } catch (e) {
+                    log("Nested operation exception: " + e);
+                }
+
+                return undefined;
+            }
+        });
+    }
+
+    function prepareEnvironment() {
+        document.body.offsetHeight;
+        scroller.scrollTop = 220;
+        target.offsetHeight;
+
+        face = findFontFace();
+
+        if (!face) {
+            log("ERROR: reentrantface was not found");
+            return false;
+        }
+
+        log("FontFace found: " + face.family);
+
+        // Materialize the loaded promise before font realization.
+        try {
+            void face.loaded;
+            log("FontFace.loaded materialized");
+        } catch (e) {
+            log("FontFace.loaded error: " + e);
+            return false;
+        }
+
+        return true;
+    }
+
+    function runOriginal() {
+        log("=== ORIGINAL COMMIT PATH ===");
 
         try {
-            if (variant === 1) {
-                effect.setKeyframes(makeFrames());
-                log("Nested replacement returned");
-            }
+            var keyframes = makeKeyframes(true);
 
-            if (variant === 2) {
-                animation.effect = null;
-                log("Animation detached");
+            var timeline = new ViewTimeline({
+                subject: subject,
+                axis: "block"
+            });
 
-                effect.setKeyframes([]);
-                log("Nested clear returned");
-            }
-
-            if (variant === 3) {
-                animation.effect = null;
-                log("Animation detached");
-
-                effect.setKeyframes(makeFrames());
-                log("Nested replacement returned");
-            }
-        } catch (e) {
-            log("Nested exception: " + e);
-        }
-    }
-
-    var input = makeGetterFrames(triggerReentry);
-
-    try {
-        log("Starting outer setKeyframes");
-
-        effect.setKeyframes(input);
-
-        log("Outer setKeyframes returned");
-    } catch (e) {
-        log("Outer exception: " + e);
-    }
-
-    log("Getter calls: " + getterCalls);
-    log("Reentry reached: " + reentered);
-    log("Animation still attached: " + (animation.effect === effect));
-
-    try {
-        var finalFrames = effect.getKeyframes();
-
-        log("Final keyframes count: " + finalFrames.length);
-
-        for (var i = 0; i < finalFrames.length; i++) {
-            log(
-                "Frame " + i +
-                " offset=" + finalFrames[i].computedOffset +
-                " opacity=" + finalFrames[i].opacity
+            effect = new KeyframeEffect(
+                target,
+                keyframes,
+                {
+                    duration: 1000,
+                    fill: "both"
+                }
             );
+
+            animation = new Animation(effect, timeline);
+
+            try {
+                animation.rangeStart = "1ch";
+                log("rangeStart set to 1ch");
+            } catch (e) {
+                log("rangeStart exception: " + e);
+            }
+
+            installReentry();
+
+            log("Original setup complete");
+            log("Waiting for original range/keyframe processing");
+
+        } catch (e) {
+            log("ORIGINAL PATH FAILED: " + e);
+            return false;
         }
-    } catch (e) {
-        log("getKeyframes exception: " + e);
+
+        return true;
     }
 
-    animation.cancel();
-    target.remove();
-}
+    function runPS4CompatibilityProbe() {
+        log("");
+        log("=== PS4 COMPATIBILITY PROBE ===");
 
+        log("Using numeric offsets");
+        log("Using conventional Animation timeline");
+        log("This is NOT equivalent to the original ViewTimeline path");
+
+        try {
+            effect = new KeyframeEffect(
+                target,
+                makeKeyframes(false),
+                {
+                    duration: 1000,
+                    fill: "both"
+                }
+            );
+
+            animation = new Animation(effect);
+
+            try {
+                animation.rangeStart = "1ch";
+                log("rangeStart setter accepted");
+            } catch (e) {
+                log("rangeStart exception: " + e);
+            }
+
+            installReentry();
+
+            log("Calling effect.getKeyframes()");
+
+            var result = effect.getKeyframes();
+
+            log("getKeyframes returned: " + result.length);
+
+            log("Reentry reached: " + reentered);
+
+        } catch (e) {
+            log("Compatibility probe exception: " + e);
+        }
+    }
+
+    log("=== ENVIRONMENT ===");
+    log("ViewTimeline: " + typeof ViewTimeline);
+    log("ScrollTimeline: " + typeof ScrollTimeline);
+    log("FontFace: " + typeof FontFace);
+    log("KeyframeEffect: " + typeof KeyframeEffect);
+    log("Animation: " + typeof Animation);
+
+    if (!prepareEnvironment())
+        return;
+
+    if (typeof ViewTimeline === "function") {
+        if (!runOriginal()) {
+            log("Falling back to compatibility probe");
+            runPS4CompatibilityProbe();
+        }
+    } else {
+        log("ViewTimeline unavailable");
+        runPS4CompatibilityProbe();
+    }
+
+    log("");
+    log("=== TEST SETUP FINISHED ===");
+    log("Reentry observed: " + reentered);
+
+})();
 </script>
-
-<button onclick="runTest(1)">Variation 1 - Replace</button>
-<button onclick="runTest(2)">Variation 2 - Detach + Clear</button>
-<button onclick="runTest(3)">Variation 3 - Detach + Replace</button>
 
 </body>
 </html>
