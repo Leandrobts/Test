@@ -1,8 +1,327 @@
-<p id=t style="font-family:X;rotate:1deg"></p>
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+#scroller { width: 320px; height: 180px; overflow-y: scroll; }
+.spacer { height: 260px; }
+#subject { height: 80px; }
+#target { width: 10px; height: 10px; font-size: 16px; }
+</style>
+</head>
+<body>
+<div id="scroller">
+  <div class="spacer"></div>
+  <div id="subject"><div id="target"></div></div>
+  <div class="spacer"></div>
+</div>
+<div id="buttons"></div>
+<pre id="log"></pre>
 <script>
-Object.defineProperty(FontFace.prototype,'then',{configurable:true,get(){document.fonts.delete(f)}});
-var f=new FontFace('X','local("Arial")');
-document.fonts.add(f);
-void f.loaded;
-getComputedStyle(t).getPropertyValue('rotate');
+'use strict';
+
+const logEl = document.getElementById('log');
+
+// Harness CSS
+const hs = document.createElement('style');
+hs.textContent = `
+  body { font-family: monospace; padding: 1em; background: #1e1e1e; color: #ddd; }
+  button {
+    display: block; margin: 0.35em 0; padding: 0.6em 1em; cursor: pointer;
+    background: #2a2a2a; color: #ddd; border: 1px solid #444;
+    border-radius: 4px; text-align: left; width: 50em; font-family: monospace;
+    font-size: 13px;
+  }
+  button:hover { background: #3a3a3a; }
+  button.emphasis { background: #4a1a1a; border-color: #8a3a3a; font-weight: bold; color: #faa; }
+  button.emphasis:hover { background: #5a2a2a; }
+  #log {
+    white-space: pre-wrap; background: #0a0a0a; color: #eee; padding: 1em;
+    min-height: 260px; max-height: 600px; overflow-y: auto;
+    border: 1px solid #333; font-size: 12px;
+  }
+  #log .crash { color: #f0f; font-weight: bold; }
+  #log .info { color: #88c; }
+  #log .warn { color: #fc6; }
+  #log .ok { color: #6f6; }
+  #log .fail { color: #f66; }
+`;
+document.head.appendChild(hs);
+
+function log(msg, cls) {
+  const span = document.createElement('span');
+  if (cls) span.className = cls;
+  span.textContent = msg + '\n';
+  logEl.appendChild(span);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+// ---------------------------------------------------------------
+// Deteção de crash entre reloads
+// ---------------------------------------------------------------
+const SS_RUNNING   = 'kf_uaf_running';
+const SS_CRASH_LOG = 'kf_uaf_crash_log';
+
+(function detectPreviousCrash() {
+  const running = sessionStorage.getItem(SS_RUNNING);
+  if (running) {
+    log('+----------------------------------------------------------', 'crash');
+    log(`¦  CRASH DETETADO na sessão anterior`, 'crash');
+    log(`¦  Variação: ${running}`, 'crash');
+    log('+----------------------------------------------------------', 'crash');
+    try {
+      const arr = JSON.parse(sessionStorage.getItem(SS_CRASH_LOG) || '[]');
+      arr.push({ variant: running, time: new Date().toISOString() });
+      sessionStorage.setItem(SS_CRASH_LOG, JSON.stringify(arr));
+    } catch (e) {}
+    sessionStorage.removeItem(SS_RUNNING);
+  }
+})();
+
+// ---------------------------------------------------------------
+// Variações — todas usam o mesmo gatilho, só muda a ação no getter
+// ---------------------------------------------------------------
+const variations = [
+  {
+    key: 'V1',
+    name: 'Baseline (teste original): animation.effect=null + effect.setKeyframes([])',
+    action(animation, effect) {
+      animation.effect = null;
+      effect.setKeyframes([]);
+    }
+  },
+  {
+    key: 'V2',
+    name: 'Só setKeyframes([]) — limpa o vetor m_parsedKeyframes',
+    action(animation, effect) {
+      effect.setKeyframes([]);
+    }
+  },
+  {
+    key: 'V3',
+    name: 'Só animation.effect=null — destaca o efeito',
+    action(animation, effect) {
+      animation.effect = null;
+    }
+  },
+  {
+    key: 'V4',
+    name: 'setKeyframes(array novo) — substitui storage',
+    action(animation, effect) {
+      effect.setKeyframes([{ offset: 0, opacity: 0 }, { offset: 1, opacity: 1 }]);
+    }
+  },
+  {
+    key: 'V5',
+    name: 'setKeyframes(array grande 100×) — força realloc',
+    action(animation, effect) {
+      const nk = [];
+      for (let i = 0; i < 100; i++) nk.push({ offset: i / 100, opacity: 0.5 });
+      effect.setKeyframes(nk);
+    }
+  },
+  {
+    key: 'V6',
+    name: 'animation.cancel() + setKeyframes([])',
+    action(animation, effect) {
+      animation.cancel();
+      effect.setKeyframes([]);
+    }
+  },
+  {
+    key: 'V7',
+    name: 'effect.setTarget(null) + setKeyframes([])',
+    action(animation, effect) {
+      effect.setTarget(null);
+      effect.setKeyframes([]);
+    }
+  },
+  {
+    key: 'V8',
+    name: 'setKeyframes([]) + garbage stress (10k arrays)',
+    action(animation, effect) {
+      effect.setKeyframes([]);
+      for (let i = 0; i < 10000; i++) {
+        const arr = [i, i + 1, i + 2, i + 3];
+        if (arr[0] < 0) log(arr.join());
+      }
+    }
+  },
+  {
+    key: 'V9',
+    name: 'Agressivo: null effect + setTarget(null) + setKeyframes([]) + stress',
+    action(animation, effect) {
+      animation.effect = null;
+      effect.setTarget(null);
+      effect.setKeyframes([]);
+      for (let i = 0; i < 20000; i++) {
+        const arr = [i, i + 1, i + 2, i + 3];
+        if (arr[0] < 0) log(arr.join());
+      }
+    }
+  },
+  {
+    key: 'V10',
+    name: 'updateTiming + setKeyframes([])',
+    action(animation, effect) {
+      try { effect.updateTiming({ duration: 500 }); } catch (e) {}
+      effect.setKeyframes([]);
+    }
+  },
+];
+
+// ---------------------------------------------------------------
+// Estado global
+// ---------------------------------------------------------------
+let currentAnimation = null;
+let currentFontFace = null;
+let currentStyleEl = null;
+
+async function runVariation(v, iteration) {
+  const id = `rf_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  sessionStorage.setItem(SS_RUNNING, `${v.key} (iter ${iteration})`);
+
+  log(`\n--- [${v.key}] iter ${iteration} — ${v.name} ---`, 'info');
+
+  // Cleanup
+  if (currentAnimation) {
+    try { currentAnimation.cancel(); } catch (e) {}
+    currentAnimation = null;
+  }
+  if (currentFontFace) {
+    try { document.fonts.delete(currentFontFace); } catch (e) {}
+    currentFontFace = null;
+  }
+  if (currentStyleEl) {
+    try { currentStyleEl.remove(); } catch (e) {}
+    currentStyleEl = null;
+  }
+
+  // Fresh @font-face
+  const styleEl = document.createElement('style');
+  styleEl.textContent = `@font-face { font-family: ${id}; src: local("Helvetica"); }`;
+  document.head.appendChild(styleEl);
+  currentStyleEl = styleEl;
+
+  // Target setup
+  const target = document.getElementById('target');
+  target.style.fontFamily = id;
+  target.style.width = '10px';
+  target.style.height = '10px';
+  target.style.fontSize = '16px';
+
+  // Force style recalc so FontFace is parsed
+  document.body.offsetHeight;
+
+  const face = [...document.fonts].find(f => f.family.replaceAll('"', '') === id);
+  if (!face) {
+    log(`  > FontFace não encontrado`, 'warn');
+    sessionStorage.removeItem(SS_RUNNING);
+    return;
+  }
+  currentFontFace = face;
+  face.loaded;
+
+  // Scroll setup
+  const scroller = document.getElementById('scroller');
+  scroller.scrollTop = 220;
+  target.offsetHeight;
+
+  // Keyframes com offsets font-relativos (entry N%)
+  const keyframes = [];
+  for (let i = 0; i < 12; ++i)
+    keyframes.push({ offset: `entry ${Math.floor(i * 100 / 11)}%`, opacity: (i & 1) ? "0.25" : "0.75" });
+
+  const timeline = new ViewTimeline({ subject: document.getElementById('subject'), axis: "block" });
+  const effect = new KeyframeEffect(target, keyframes, { duration: 1000, fill: "both" });
+  const animation = new Animation(effect, timeline);
+  currentAnimation = animation;
+
+  try { animation.rangeStart = "1ch"; } catch (e) {}
+
+  // Getter
+  let reentered = false;
+  const origThen = Object.getOwnPropertyDescriptor(FontFace.prototype, "then");
+
+  Object.defineProperty(FontFace.prototype, "then", {
+    configurable: true,
+    get() {
+      if (reentered) return undefined;
+      reentered = true;
+      log(`  > getter disparou, executando ${v.key}`, 'ok');
+      try { v.action(animation, effect, target, face); }
+      catch (e) { log(`  > action error: ${e.message}`, 'warn'); }
+      return undefined;
+    },
+  });
+
+  // Espera assíncrona
+  await new Promise(r => setTimeout(r, 400));
+
+  // Restore
+  if (origThen) {
+    Object.defineProperty(FontFace.prototype, "then", origThen);
+  } else {
+    try { delete FontFace.prototype.then; } catch (e) {}
+  }
+
+  sessionStorage.removeItem(SS_RUNNING);
+
+  if (reentered) {
+    log(`  > Reentrância disparada, SEM crash nesta iteração`, 'ok');
+  } else {
+    log(`  > Getter NÃO disparou (INCONCLUSIVO)`, 'warn');
+  }
+}
+
+// ---------------------------------------------------------------
+// UI
+// ---------------------------------------------------------------
+const buttonsDiv = document.getElementById('buttons');
+
+variations.forEach(v => {
+  const btn = document.createElement('button');
+  btn.textContent = `[${v.key}] ${v.name}`;
+  btn.onclick = () => runVariation(v, 1);
+  buttonsDiv.appendChild(btn);
+});
+
+// Repetir ×5 / ×10 para cada variação (medir fiabilidade)
+variations.forEach(v => {
+  const btn = document.createElement('button');
+  btn.textContent = `[${v.key}×5] repetir 5×`;
+  btn.onclick = async () => {
+    for (let i = 1; i <= 5; i++) {
+      await runVariation(v, i);
+      await new Promise(r => setTimeout(r, 100));
+    }
+  };
+  buttonsDiv.appendChild(btn);
+});
+
+const runAllBtn = document.createElement('button');
+runAllBtn.className = 'emphasis';
+runAllBtn.textContent = '? Executar TODAS (sequencial)';
+runAllBtn.onclick = async () => {
+  for (const v of variations) {
+    await runVariation(v, 1);
+    await new Promise(r => setTimeout(r, 100));
+  }
+  log(`\n--- Fim da execução sequencial ---`, 'info');
+};
+buttonsDiv.appendChild(runAllBtn);
+
+const cleanBtn = document.createElement('button');
+cleanBtn.textContent = '?? Limpar log + estado de crash';
+cleanBtn.onclick = () => {
+  logEl.textContent = '';
+  sessionStorage.removeItem(SS_RUNNING);
+  sessionStorage.removeItem(SS_CRASH_LOG);
+  log('Estado limpo.', 'info');
+};
+buttonsDiv.appendChild(cleanBtn);
+
+log('Pronto. Cada variação cria um @font-face único e testa uma ação diferente.', 'info');
+log('Se o motor crashar, ao recarregar verás "CRASH DETETADO" no topo.', 'info');
 </script>
+</body>
+</html>
