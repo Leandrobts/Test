@@ -1,38 +1,341 @@
 <!DOCTYPE html>
 <html>
+<head>
+<meta charset="utf-8">
+<title>KeyframeEffect::processKeyframes Reentrancy Probe</title>
+</head>
 <body>
-<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
-  <symbol id="localsym"><rect width="10" height="10" fill="green"/></symbol>
-  <use id="useElement" href="#localsym"/>
-  <use id="u2" href="resources/cacheable-symbols.svg#sym2" x="20"/>
-  <rect id="other" x="40" width="10" height="10" fill="blue"/>
-  <rect id="filler" x="60" width="10" height="10" fill="gray">
-      <animate attributeName="x" from="60" to="61" dur="100s" repeatCount="indefinite"/>
-  </rect>
-  <set id="setElement" href="#useElement" attributeName="href" to="#localsym" begin="0s" dur="indefinite"/>
-</svg>
+<div id="target" style="width:10px;height:10px;"></div>
+<div id="buttons"></div>
+<pre id="log"></pre>
 <script>
+'use strict';
 
-window.addEventListener("load", () => setTimeout(test, 100));
+const logEl = document.getElementById('log');
 
-function test()
-{
-    const useElement = document.getElementById("useElement");
-    const setElement = document.getElementById("setElement");
+// Styling (harness only)
+const hs = document.createElement('style');
+hs.textContent = `
+  body { font-family: monospace; padding: 1em; background: #1e1e1e; color: #ddd; }
+  button { display: block; margin: 0.35em 0; padding: 0.55em 1em; cursor: pointer;
+    background: #2a2a2a; color: #ddd; border: 1px solid #444; border-radius: 4px;
+    text-align: left; width: 55em; font-family: monospace; font-size: 12px; }
+  button:hover { background: #3a3a3a; }
+  button.emphasis { background: #4a1a1a; border-color: #8a3a3a; color: #faa; font-weight: bold; }
+  button.emphasis:hover { background: #5a2a2a; }
+  #log { white-space: pre-wrap; background: #0a0a0a; color: #eee; padding: 1em;
+    min-height: 260px; max-height: 600px; overflow-y: auto; border: 1px solid #333;
+    font-size: 12px; }
+  .ok { color: #6f6; }
+  .warn { color: #fc6; }
+  .fail { color: #f66; }
+  .info { color: #88c; }
+  .crash { color: #f0f; font-weight: bold; }
+`;
+document.head.appendChild(hs);
 
-    useElement.setAttribute("href", "resources/cacheable-symbols.svg#sym");
-
-    useElement.addEventListener("load", () => {
-        setElement.setAttribute("attributeName", "x");
-    });
-
-    setElement.setAttribute("href", "#other");
-
-    setElement.remove();
-
-    document.body.textContent = "PASS if no crash.";
-
+function log(msg, cls) {
+  const span = document.createElement('span');
+  if (cls) span.className = cls;
+  span.textContent = msg + '\n';
+  logEl.appendChild(span);
+  logEl.scrollTop = logEl.scrollHeight;
 }
+
+// ---------------- Environment probe ----------------
+log('─ Environment ──────────────────────────────────────', 'info');
+log('Animation        : ' + (typeof Animation), 'info');
+log('KeyframeEffect   : ' + (typeof KeyframeEffect), 'info');
+log('document.timeline: ' + (typeof (document.timeline || null)), 'info');
+log('ViewTimeline     : ' + (typeof ViewTimeline), 'info');
+log('Animation.rangeStart: ' +
+  (() => { try { const a = new Animation(); a.rangeStart = '1ch'; return a.rangeStart === '1ch'; } catch(e) { return false; } })(), 'info');
+log('');
+
+// ---------------- Crash detection across reloads ----------------
+const SS_RUNNING = 'kfpf_running';
+
+(function detectPreviousCrash() {
+  const running = sessionStorage.getItem(SS_RUNNING);
+  if (running) {
+    log('╔══════════════════════════════════════════════════════════', 'crash');
+    log(`║ CRASH DETETADO — variação: ${running}`, 'crash');
+    log('╚══════════════════════════════════════════════════════════', 'crash');
+    sessionStorage.removeItem(SS_RUNNING);
+  }
+})();
+
+// ---------------- Setup ----------------
+function makeSetup() {
+  const target = document.getElementById('target');
+  target.innerHTML = '';
+
+  // Non-empty initial keyframes so effect is relevant and in stack.
+  const effect = new KeyframeEffect(target, [{ opacity: 1 }, { opacity: 0 }],
+    { duration: 1000, fill: 'both' });
+
+  let animation;
+  try {
+    animation = new Animation(effect, document.timeline);
+  } catch (e) {
+    animation = new Animation(effect);
+  }
+  animation.pause();
+
+  return { target, effect, animation };
+}
+
+function stress() {
+  for (let i = 0; i < 50000; i++) {
+    const arr = [i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7];
+    if (arr[0] < 0) log(arr.join());
+  }
+}
+
+function bigKeyframes(n) {
+  const arr = [];
+  for (let i = 0; i < n; i++) arr.push({ offset: i / n, opacity: 0.5 });
+  return arr;
+}
+
+// ---------------- Actions (what runs reentrantly) ----------------
+const actions = {
+  setKeyframesClear(effect, animation) { effect.setKeyframes([]); },
+  setKeyframesBig(effect, animation)   { effect.setKeyframes(bigKeyframes(1000)); },
+  detachEffect(effect, animation)      { animation.effect = null; },
+  clearTarget(effect, animation)       { effect.setTarget(null); },
+  getKeyframes(effect, animation)      { effect.getKeyframes(); },
+  forceStyle(effect, animation)        { getComputedStyle(document.getElementById('target')).opacity; },
+  updateTiming(effect, animation)      { try { effect.updateTiming({ duration: 1 }); } catch (e) {} },
+  cancelAnimation(effect, animation)   { animation.cancel(); },
+};
+
+// ---------------- Vectors (how to trigger JS from inside processKeyframes) ----------------
+function makeInput(vectorName, action) {
+  switch (vectorName) {
+
+    // 1. Getter on Symbol.iterator returning undefined → falls to property-indexed path
+    case 'symbolIteratorGetter':
+      return {
+        get [Symbol.iterator]() { action(); return undefined; },
+        opacity: [0, 1],
+      };
+
+    // 2. Custom iterator whose next() runs action
+    case 'iteratorNext': {
+      let fired = false;
+      return {
+        [Symbol.iterator]() {
+          return {
+            next() {
+              if (!fired) {
+                fired = true;
+                action();
+                return { done: false, value: { opacity: 0 } };
+              }
+              return { done: true };
+            }
+          };
+        }
+      };
+    }
+
+    // 3. Getter on offset (read during IDLDictionary conversion)
+    case 'offsetGetter':
+      return {
+        get offset() { action(); return 0; },
+        opacity: [0, 1],
+      };
+
+    // 4. Getter on easing
+    case 'easingGetter':
+      return {
+        get easing() { action(); return 'linear'; },
+        opacity: [0, 1],
+      };
+
+    // 5. Getter on an animatable CSS property (property-indexed path)
+    case 'propertyGetter':
+      return {
+        get opacity() { action(); return [0, 1]; }
+      };
+
+    // 6. Proxy get trap (fires per property read)
+    case 'proxyGetTrap': {
+      const targetObj = { opacity: [0, 1] };
+      let fired = false;
+      return new Proxy(targetObj, {
+        get(target, prop, receiver) {
+          if (!fired && prop === 'opacity') {
+            fired = true;
+            action();
+          }
+          return Reflect.get(target, prop, receiver);
+        }
+      });
+    }
+
+    // 7. Proxy ownKeys trap (fires during getOwnPropertyNames)
+    case 'proxyOwnKeys': {
+      const targetObj = { opacity: [0, 1] };
+      let fired = false;
+      return new Proxy(targetObj, {
+        ownKeys(target) {
+          if (!fired) {
+            fired = true;
+            action();
+          }
+          return Reflect.ownKeys(target);
+        }
+      });
+    }
+
+    // 8. Value toString() during DOMString conversion
+    case 'valueToString':
+      return {
+        opacity: [{
+          toString() { action(); return '0'; }
+        }]
+      };
+
+    default:
+      throw new Error('unknown vector: ' + vectorName);
+  }
+}
+
+// ---------------- Variations ----------------
+const variations = [
+  { key: 'V1',  vector: 'symbolIteratorGetter', action: 'setKeyframesClear', desc: 'Symbol.iterator getter → setKeyframes([])' },
+  { key: 'V2',  vector: 'symbolIteratorGetter', action: 'detachEffect',       desc: 'Symbol.iterator getter → detach effect' },
+  { key: 'V3',  vector: 'iteratorNext',         action: 'setKeyframesClear', desc: 'iterator next() → setKeyframes([])' },
+  { key: 'V4',  vector: 'iteratorNext',         action: 'setKeyframesBig',   desc: 'iterator next() → setKeyframes(1000)' },
+  { key: 'V5',  vector: 'offsetGetter',         action: 'setKeyframesClear', desc: 'offset getter → setKeyframes([])' },
+  { key: 'V6',  vector: 'easingGetter',         action: 'setKeyframesClear', desc: 'easing getter → setKeyframes([])' },
+  { key: 'V7',  vector: 'propertyGetter',       action: 'setKeyframesClear', desc: 'opacity getter → setKeyframes([])' },
+  { key: 'V8',  vector: 'propertyGetter',       action: 'setKeyframesBig',   desc: 'opacity getter → setKeyframes(1000)' },
+  { key: 'V9',  vector: 'propertyGetter',       action: 'detachEffect',      desc: 'opacity getter → detach effect' },
+  { key: 'V10', vector: 'propertyGetter',       action: 'clearTarget',       desc: 'opacity getter → setTarget(null)' },
+  { key: 'V11', vector: 'propertyGetter',       action: 'getKeyframes',      desc: 'opacity getter → getKeyframes()' },
+  { key: 'V12', vector: 'propertyGetter',       action: 'forceStyle',        desc: 'opacity getter → getComputedStyle (style resolution)' },
+  { key: 'V13', vector: 'propertyGetter',       action: 'updateTiming',      desc: 'opacity getter → updateTiming({duration:1})' },
+  { key: 'V14', vector: 'propertyGetter',       action: 'cancelAnimation',   desc: 'opacity getter → animation.cancel()' },
+  { key: 'V15', vector: 'proxyGetTrap',         action: 'setKeyframesClear', desc: 'Proxy get trap → setKeyframes([])' },
+  { key: 'V16', vector: 'proxyOwnKeys',         action: 'setKeyframesClear', desc: 'Proxy ownKeys → setKeyframes([])' },
+  { key: 'V17', vector: 'valueToString',        action: 'setKeyframesClear', desc: 'value.toString → setKeyframes([])' },
+];
+
+// ---------------- Runner ----------------
+async function runVariation(v, iteration) {
+  sessionStorage.setItem(SS_RUNNING, `${v.key} (iter ${iteration})`);
+  log(`\n═══ [${v.key}] iter ${iteration} — ${v.desc} ═══`, 'info');
+
+  let ctx;
+  try {
+    ctx = makeSetup();
+  } catch (e) {
+    log(`  > setup threw: ${e.message}`, 'fail');
+    sessionStorage.removeItem(SS_RUNNING);
+    return;
+  }
+
+  const { target, effect, animation } = ctx;
+
+  let actionRan = false;
+  let actionError = null;
+  let depth = 0;
+
+  const action = () => {
+    depth++;
+    if (depth > 3) { log(`  > reentrancy depth ${depth}, abort`, 'warn'); return; }
+    if (actionRan) return;
+    actionRan = true;
+    try {
+      actions[v.action](effect, animation);
+    } catch (e) {
+      actionError = e;
+    }
+  };
+
+  let input;
+  try {
+    input = makeInput(v.vector, action);
+  } catch (e) {
+    log(`  > makeInput threw: ${e.message}`, 'fail');
+    sessionStorage.removeItem(SS_RUNNING);
+    return;
+  }
+
+  try {
+    effect.setKeyframes(input);
+    log(`  > setKeyframes returned normally`, 'ok');
+  } catch (e) {
+    log(`  > setKeyframes threw: ${e.message}`, 'warn');
+  }
+
+  await new Promise(r => setTimeout(r, 200));
+  stress();
+  sessionStorage.removeItem(SS_RUNNING);
+
+  log(`  > reentrancy fired: ${actionRan}`, actionRan ? 'ok' : 'warn');
+  if (actionError) log(`  > action error: ${actionError.message}`, 'warn');
+
+  try {
+    const kf = effect.getKeyframes();
+    log(`  > final: kf=${kf.length} animAttached=${animation.effect === effect} hasTarget=${!!effect.target}`, 'info');
+  } catch (e) {
+    log(`  > post getKeyframes() threw: ${e.message}`, 'warn');
+  }
+
+  // Cleanup
+  try { animation.cancel(); } catch (e) {}
+  try { effect.setTarget(null); } catch (e) {}
+}
+
+// ---------------- UI ----------------
+const buttonsDiv = document.getElementById('buttons');
+
+variations.forEach(v => {
+  const btn = document.createElement('button');
+  btn.textContent = `[${v.key}] ${v.desc}`;
+  btn.onclick = () => runVariation(v, 1);
+  buttonsDiv.appendChild(btn);
+});
+
+variations.forEach(v => {
+  const btn = document.createElement('button');
+  btn.textContent = `[${v.key}×5] repetir 5×`;
+  btn.onclick = async () => {
+    for (let i = 1; i <= 5; i++) {
+      await runVariation(v, i);
+      await new Promise(r => setTimeout(r, 80));
+    }
+  };
+  buttonsDiv.appendChild(btn);
+});
+
+const runAllBtn = document.createElement('button');
+runAllBtn.className = 'emphasis';
+runAllBtn.textContent = '▶ Executar TODAS (sequencial)';
+runAllBtn.onclick = async () => {
+  for (const v of variations) {
+    await runVariation(v, 1);
+    await new Promise(r => setTimeout(r, 80));
+  }
+  log(`\n═══ Fim ═══`, 'info');
+};
+buttonsDiv.appendChild(runAllBtn);
+
+const cleanBtn = document.createElement('button');
+cleanBtn.textContent = '🗑 Limpar log + estado de crash';
+cleanBtn.onclick = () => {
+  logEl.textContent = '';
+  sessionStorage.removeItem(SS_RUNNING);
+  log('Limpo.', 'info');
+};
+buttonsDiv.appendChild(cleanBtn);
+
+log('Pronto. Cada botão testa uma combinação vetor × ação dentro de processKeyframes().', 'info');
+log('Se crashar, recarrega → "CRASH DETETADO" mostra qual V foi.', 'info');
 </script>
 </body>
 </html>
