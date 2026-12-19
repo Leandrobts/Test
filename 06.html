@@ -1,208 +1,150 @@
+
 <!DOCTYPE html>
-<html lang="pt-BR">
+<html>
 <head>
 <meta charset="utf-8">
-<title>Isolate V1 / V2</title>
-<style>
-  body { font-family: monospace; padding: 1em; background: #1e1e1e; color: #ddd; }
-  button {
-    display: block; margin: 0.4em 0; padding: 0.7em 1.1em; cursor: pointer;
-    background: #2a2a2a; color: #ddd; border: 1px solid #444; border-radius: 4px;
-    text-align: left; width: 45em; font-family: monospace; font-size: 13px;
-  }
-  button:hover { background: #3a3a3a; }
-  button.v1 { border-left: 4px solid #4a8; }
-  button.v2 { border-left: 4px solid #a84; }
-  #log {
-    white-space: pre-wrap; background: #0a0a0a; color: #eee; padding: 1em;
-    min-height: 220px; max-height: 600px; overflow-y: auto;
-    border: 1px solid #333; font-size: 12px;
-  }
-  .ok { color: #6f6; }
-  .warn { color: #fc6; }
-  .info { color: #88c; }
-  .crash { color: #f0f; font-weight: bold; }
-</style>
+<title>Canvas Reentrancy B C D</title>
 </head>
 <body>
-<div id="stage"></div>
-<div id="buttons"></div>
 <pre id="log"></pre>
-
 <script>
-'use strict';
-
-const logEl = document.getElementById('log');
-const buttonsDiv = document.getElementById('buttons');
-const stageEl = document.getElementById('stage');
-
-function log(msg, cls) {
-  const span = document.createElement('span');
-  if (cls) span.className = cls;
-  span.textContent = msg + '\n';
-  logEl.appendChild(span);
-  logEl.scrollTop = logEl.scrollHeight;
+function gc() {
+    function gcRec(n) {
+        if (n < 1)
+            return {};
+        var temp = { i: "ab" + i + (i / 100000) };
+        temp += "foo";
+        gcRec(n - 1);
+    }
+    for (var i = 0; i < 10000; i++)
+        gcRec(10);
 }
 
-function makeContext(id) {
-  const fontName = 'iso_font_' + id;
+// Execute B, C ou D separadamente.
+const CASE = "D";
 
-  const target = document.createElement('div');
-  target.textContent = 'TEST';
-  target.style.fontFamily = fontName;
-  stageEl.appendChild(target);
+const cases = {
+    B: { outer: "2d", inner: "bitmaprenderer" },
+    C: { outer: "bitmaprenderer", inner: "2d" },
+    D: { outer: "bitmaprenderer", inner: "bitmaprenderer" }
+};
 
-  const face = new FontFace(fontName, 'local("Helvetica")');
-  document.fonts.add(face);
+const config = cases[CASE];
+const output = [];
 
-  const ctx = {
-    id,
-    fontName,
-    target,
-    face,
-    getterFired: false,
-    fireStack: null,
-    origThen: null,
-    styleEls: [],
-    animations: [],
+function log(value) {
+    output.push(value);
+    document.getElementById("log").textContent =
+        output.join("\n");
+}
 
-    installGetter() {
-      // Nota: 'then' é herdado de Promise.prototype, então este descritor
-      // costuma ser undefined. Mantido para preservar o comportamento original.
-      ctx.origThen = Object.getOwnPropertyDescriptor(FontFace.prototype, 'then');
-      Object.defineProperty(FontFace.prototype, 'then', {
-        configurable: true,
-        get() {
-          if (!ctx.getterFired) {
-            ctx.getterFired = true;
-            try { ctx.fireStack = (new Error()).stack || ''; } catch (e) {}
-            log('  > THEN GETTER FIRED', 'ok');
-          }
-          return undefined;
+function name(ctx) {
+    try {
+        return ctx ? ctx.constructor.name : "null";
+    } catch (e) {
+        return "unknown";
+    }
+}
+
+function run() {
+    const canvas = document.createElement("canvas");
+    canvas.width = 300;
+    canvas.height = 150;
+
+    let innerContext = null;
+    let getterCalls = 0;
+    let reentered = false;
+
+    log("CASE: " + CASE);
+    log("Outer: " + config.outer);
+    log("Inner: " + config.inner);
+
+    const settings = {};
+
+    const property =
+        config.outer === "2d" ? "desynchronized" : "alpha";
+
+    Object.defineProperty(settings, property, {
+        get: function() {
+            getterCalls++;
+            log(property + " getter called: " + getterCalls);
+
+            if (!reentered) {
+                reentered = true;
+                log("REENTRY START");
+
+                innerContext = canvas.getContext(config.inner);
+
+                log("Inner context: " + name(innerContext));
+
+                gc();
+                log("GC completed");
+
+                log("REENTRY END");
+            }
+
+            return config.outer === "2d" ? true : true;
         }
-      });
-    },
+    });
 
-    materializeFace() {
-      try { void ctx.face.loaded; } catch (e) {}
-    },
+    log("OUTER getContext START");
 
-    addStyle(text) {
-      const s = document.createElement('style');
-      s.textContent = text;
-      document.head.appendChild(s);
-      ctx.styleEls.push(s);
-    },
+    const outerContext = canvas.getContext(
+        config.outer,
+        settings
+    );
 
-    cleanup() {
-      try {
-        if (ctx.origThen) Object.defineProperty(FontFace.prototype, 'then', ctx.origThen);
-        else delete FontFace.prototype.then;
-      } catch (e) {}
-      for (const anim of ctx.animations) {
-        try { anim.cancel(); } catch (e) {}
-      }
-      for (const s of ctx.styleEls) {
-        try { s.remove(); } catch (e) {}
-      }
-      try { document.fonts.delete(ctx.face); } catch (e) {}
-      try { ctx.target.remove(); } catch (e) {}
+    log("OUTER getContext END");
+    log("Getter calls: " + getterCalls);
+    log("Reentered: " + reentered);
+    log("Inner context: " + name(innerContext));
+    log("Outer context: " + name(outerContext));
+    log("Same object: " + (innerContext === outerContext));
+
+    const currentContext = canvas.getContext(config.outer);
+
+    log("Current context: " + name(currentContext));
+
+    try {
+        log("Inner canvas accessible: " +
+            !!(innerContext && innerContext.canvas));
+    } catch (e) {
+        log("Inner access error: " + e);
     }
-  };
 
-  return ctx;
-}
-
-function reportGetter(ctx) {
-  if (ctx.getterFired) {
-    log('  > getter fired', 'ok');
-    if (ctx.fireStack) {
-      log('  > stack: ' + ctx.fireStack.split('\n').slice(0, 5).join(' | '), 'info');
+    try {
+        log("Outer canvas accessible: " +
+            !!(outerContext && outerContext.canvas));
+    } catch (e) {
+        log("Outer access error: " + e);
     }
-  } else {
-    log('  > getter did NOT fire', 'warn');
-  }
-}
 
-function finish(ctx) {
-  ctx.cleanup();
-}
-
-// V1: WebAnimation + getKeyframes
-function runV1() {
-  log('\n═══ [V1] WebAnimation getKeyframes ═══', 'info');
-
-  const ctx = makeContext('V1_' + Date.now());
-
-  const effect = new KeyframeEffect(ctx.target, [
-    { fontSize: '2ch' },
-    { fontSize: '4ch' }
-  ], { duration: 1000, fill: 'both' });
-
-  const animation = new Animation(effect, document.timeline);
-  animation.pause();
-  ctx.animations.push(animation);
-
-  ctx.installGetter();
-  ctx.materializeFace();
-
-  try {
-    const kf = effect.getKeyframes();
-    log('  > getKeyframes: ' + kf.length, 'info');
-  } catch (e) {
-    log('  > getKeyframes error: ' + e.message, 'warn');
-  }
-
-  reportGetter(ctx);
-  finish(ctx);
-}
-
-// V2: CSSAnimation + getAnimations + getKeyframes
-function runV2() {
-  log('\n═══ [V2] CSSAnimation getAnimations + getKeyframes ═══', 'info');
-
-  const ctx = makeContext('V2_' + Date.now());
-
-  const animName = 'anim_' + ctx.id;
-  ctx.addStyle(`@keyframes ${animName} { from { font-size: 2ch; } to { font-size: 4ch; } }`);
-  ctx.target.style.animation = `${animName} 1s linear`;
-
-  ctx.installGetter();
-  ctx.materializeFace();
-
-  try {
-    const anims = ctx.target.getAnimations();
-    log('  > getAnimations: ' + anims.length, 'info');
-    if (anims.length) {
-      ctx.animations.push(anims[0]);
-      const kf = anims[0].effect.getKeyframes();
-      log('  > getKeyframes: ' + kf.length, 'info');
+    try {
+        if (innerContext && typeof innerContext.fillRect === "function") {
+            innerContext.fillStyle = "#ff0000";
+            innerContext.fillRect(0, 0, 20, 20);
+            log("Inner drawing: OK");
+        }
+    } catch (e) {
+        log("Inner drawing error: " + e);
     }
-  } catch (e) {
-    log('  > error: ' + e.message, 'warn');
-  }
 
-  reportGetter(ctx);
-  finish(ctx);
+    try {
+        if (outerContext && typeof outerContext.fillRect === "function") {
+            outerContext.fillStyle = "#0000ff";
+            outerContext.fillRect(20, 20, 20, 20);
+            log("Outer drawing: OK");
+        }
+    } catch (e) {
+        log("Outer drawing error: " + e);
+    }
+
+    gc();
+    log("FINAL GC completed");
+    log("TEST FINISHED");
 }
 
-// UI
-function addButton(label, cls, handler) {
-  const b = document.createElement('button');
-  if (cls) b.className = cls;
-  b.textContent = label;
-  b.onclick = handler;
-  buttonsDiv.appendChild(b);
-}
-
-addButton('[V1] WebAnimation getKeyframes (fontSize 2ch→4ch)', 'v1', runV1);
-addButton('[V2] CSSAnimation getAnimations + getKeyframes (fontSize 2ch→4ch)', 'v2', runV2);
-addButton('🗑 Limpar log', '', () => {
-  logEl.textContent = '';
-  log('Limpo.', 'info');
-});
-
-log('Pronto. V1 e V2 isolados, sem stress, sem repetição.', 'info');
+run();
 </script>
 </body>
 </html>
