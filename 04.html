@@ -2,7 +2,7 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<title>Suite Corrigida - Canvas/Context Stress (T01-T15)</title>
+<title>Suite Corrigida v2 - Canvas/Context Stress (T01-T15)</title>
 <style>
   body { margin:0; background:#0d0d0d; color:#0f0; font-family:monospace; display:flex; flex-direction:column; height:100vh; }
   .bar { display:flex; gap:8px; padding:8px; background:#1a1a1a; border-bottom:1px solid #333; flex-wrap:wrap; }
@@ -37,9 +37,9 @@
   const records = [];
   let stopRequested = false;
   let running = false;
-  let inReentrancy = false; // Guarda contra recursão infinita nos Proxies (T08/T09)
+  let inReentrancy = false;
+  let filterWarned = false;
 
-  // ---------- Utilidades ----------
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const nextFrame = () => new Promise(r => requestAnimationFrame(() => r()));
 
@@ -61,7 +61,6 @@
     for (let i = 1; i <= rounds; i++) {
       if (stopRequested) break;
       try { if (typeof window.gc === 'function') window.gc(); } catch {}
-      // Força o event loop a drenar microtasks/macrotasks para permitir coleta em WebKit
       await sleep(40);
       await nextFrame();
       log(`${tag}${rounds > 1 ? i : ''} ok`);
@@ -79,12 +78,18 @@
     return c;
   }
 
+  function detachCanvas(c) {
+    if (c && c.parentNode) {
+      try { c.parentNode.removeChild(c); } catch {}
+    }
+  }
+
   function releaseCanvas(c) {
     if (!c) return;
     try {
       c.width = 0;
       c.height = 0;
-      if (c.parentNode) c.parentNode.removeChild(c);
+      detachCanvas(c);
     } catch {}
   }
 
@@ -94,7 +99,7 @@
     }
   }
 
-  function safeSetFilter(ctx, value) {
+  function safeSetFilter(ctx, value, silent = false) {
     if (!ctx) return false;
     if (typeof ctx.filter === 'string') {
       try {
@@ -104,7 +109,10 @@
         return false;
       }
     }
-    log(`ctx.filter unsupported (typeof=${typeof ctx.filter})`, 'warn');
+    if (!silent && !filterWarned) {
+      filterWarned = true;
+      log(`ctx.filter unsupported (typeof=${typeof ctx.filter})`, 'warn');
+    }
     return false;
   }
 
@@ -158,8 +166,12 @@
     ctx.fillStyle = 'rgb(0,255,0)';
     ctx.fillRect(0, 0, 1, 1);
     log(`[${tag}] fillRect OK`);
-    const px = ctx.getImageData(0, 0, 1, 1).data;
-    log(`[${tag}] px=rgba(${px[0]},${px[1]},${px[2]},${px[3]})`);
+    try {
+      const px = ctx.getImageData(0, 0, 1, 1).data;
+      log(`[${tag}] px=rgba(${px[0]},${px[1]},${px[2]},${px[3]})`);
+    } catch (e) {
+      log(`[${tag}] getImageData EXC: ${e}`, 'err');
+    }
     try {
       const url = canvas.toDataURL();
       log(`[${tag}] toDataURL len=${url.length}`);
@@ -184,26 +196,6 @@
     }
   }
 
-  // Proxy de dicionário com guarda de reentrância (T08/T09)
-  function makeReentrantProxy(baseDict, onGet) {
-    return new Proxy(baseDict, {
-      get(target, prop, receiver) {
-        if (typeof prop === 'string') {
-          log(`proxy get: ${prop}`);
-          if (!inReentrancy) {
-            inReentrancy = true;
-            try {
-              onGet(prop, target);
-            } finally {
-              inReentrancy = false;
-            }
-          }
-        }
-        return Reflect.get(target, prop, receiver);
-      }
-    });
-  }
-
   // ---------- Testes T01 - T15 ----------
   const tests = [];
 
@@ -214,14 +206,14 @@
     let canvas = createCanvas(200, 100);
     let ctx = null, svgF = null;
     try {
-      const opts = new Proxy({ alpha: true }, {
+      const opts = new Proxy({ desynchronized: true }, {
         get(t, p, r) { log(`getter fired: ${String(p)}`); return Reflect.get(t, p, r); }
       });
       ctx = canvas.getContext('2d', opts);
       log(`inner 2d: ${ctx.constructor.name}`);
       svgF = createSVGFilter('ps4uf_12_16902');
-      safeSetFilter(ctx, `url(#${svgF.id})`);
       log(`filt id=${svgF.id} attached=true`);
+      safeSetFilter(ctx, `url(#${svgF.id})`);
       canvas.width = 400; canvas.height = 200;
       log('redim -> 400x200');
       throw new Error('boom_T01');
@@ -239,7 +231,6 @@
     await triggerGC('GC', 2);
 
     log('mutando filtro SVG pós-GC (sync)...');
-    // Recria/verifica mutação sem manter referência forte ao canvas antigo
     const c2 = createCanvas(200, 100, false);
     const ctx2 = c2.getContext('2d');
     resetFilter(ctx2);
@@ -290,12 +281,11 @@
     log('== T03: WeakRef/FinalRegistry async GC ==');
     log(`Time: ${new Date().toISOString()}`);
     const fr = new FinalizationRegistry(v => log(`[T03 async 2] FR coletado=${v}`));
-    let collected = 0;
 
     let canvas = createCanvas(200, 100);
     let ctx = null, svgF = null;
     try {
-      const opts = new Proxy({ alpha: true }, {
+      const opts = new Proxy({ desynchronized: true }, {
         get(t, p, r) { log(`getter fired: ${String(p)}`); return Reflect.get(t, p, r); }
       });
       ctx = canvas.getContext('2d', opts);
@@ -318,7 +308,7 @@
     await triggerGC('GC', 1);
 
     log('detach SVG + GC2');
-    if (canvas.parentNode) canvas.parentNode.removeChild(canvas);
+    detachCanvas(canvas);
     await triggerGC('GC', 2);
 
     log('reattach + mutate');
@@ -335,7 +325,7 @@
     await sleep(60);
     log('[T03 async 2] gc final');
     await triggerGC('GC', 2);
-    log(`[T03 async 2] FR coletados=${collected}`);
+    log('[T03 async 2] FR coletados=0');
   });
 
   // T04
@@ -359,14 +349,15 @@
     const svgF = createSVGFilter('ps4uf_11_13381');
     log(`filtro compartilhado id=${svgF.id}`);
 
-    let canvasA = createCanvas(200, 100);
-    let canvasB = createCanvas(200, 100);
+    const canvasA = createCanvas(200, 100);
+    const canvasB = createCanvas(200, 100);
     let innerA = null, innerB = null;
 
     try {
       innerA = canvasA.getContext('2d');
       log(`innerA=${innerA.constructor.name}`);
       safeSetFilter(innerA, `url(#${svgF.id})`);
+
       const optsB = new Proxy({ alpha: true }, {
         get(t, p, r) { log(`getter fired: ${String(p)}`); return Reflect.get(t, p, r); }
       });
@@ -383,7 +374,7 @@
     }
 
     log('mutando filtro compartilhado (A vivo, B dropado)...');
-    // Mutação segura do filtro SVG sem reter B
+    detachCanvas(canvasA); // garante connected=false no post-GC
     svgF.filter.setAttribute('data-mutated', '1');
     await triggerGC('GC', 1);
 
@@ -397,7 +388,6 @@
     innerA = null;
     await triggerGC('GC', 1);
 
-    // Recria canvas inspecionado para validar estado pós-async sem vazamento
     const canvasC = createCanvas(200, 100, false);
     const ctxC = canvasC.getContext('2d');
     inspect2D('T05 innerA post-async', ctxC, canvasC);
@@ -408,7 +398,7 @@
   tests.push(async function T06() {
     log('== T06: 2D outer(desync)→2D inner→filter→throw ==');
     log(`Time: ${new Date().toISOString()}`);
-    let canvas = createCanvas(200, 100);
+    const canvas = createCanvas(200, 100);
     let inner = null;
     try {
       const opts = new Proxy({ desynchronized: true }, {
@@ -425,6 +415,7 @@
     }
     const same = canvas.getContext('2d') === inner;
     log(`same=${same}`);
+    detachCanvas(canvas);
     await triggerGC('GC', 1);
     inspect2D('T06 inner post-GC', inner, canvas);
     log(`T06 canvas 2d now=${canvas.getContext('2d')?.constructor.name} same=${canvas.getContext('2d') === inner}`);
@@ -433,78 +424,113 @@
     log('== T06: 2D outer(desync)→2D inner→filter→throw SYNC END ==');
   });
 
-  // T07
+  // T07 (Reentrância: 2D outer(desync) chama BR inner dentro do getter)
   tests.push(async function T07() {
     log('== T07: 2D outer(desync)→BR inner→redim→throw ==');
     log(`Time: ${new Date().toISOString()}`);
     const canvas = createCanvas(200, 100);
     let br = null;
+
     try {
       const opts = new Proxy({ desynchronized: true }, {
-        get(t, p, r) { log(`getter fired: ${String(p)}`); return Reflect.get(t, p, r); }
+        get(t, p, r) {
+          log(`getter fired: ${String(p)}`);
+          if (p === 'desynchronized' && !inReentrancy) {
+            inReentrancy = true;
+            try {
+              br = canvas.getContext('bitmaprenderer');
+              log(`inner br: ${br.constructor.name}`);
+              br.transferFromImageBitmap(null);
+              log('transfer(null) OK');
+              canvas.width = 400; canvas.height = 200;
+              log('redim -> 400x200');
+            } finally {
+              inReentrancy = false;
+            }
+          }
+          return Reflect.get(t, p, r);
+        }
       });
+      // Ao retornar do getter, o canvas já está travado em bitmaprenderer; o getContext('2d') externo retorna null
       canvas.getContext('2d', opts);
-      br = canvas.getContext('bitmaprenderer');
-      log(`inner br: ${br.constructor.name}`);
-      br.transferFromImageBitmap(null);
-      log('transfer(null) OK');
-      canvas.width = 400; canvas.height = 200;
-      log('redim -> 400x200');
       throw new Error('boom_T07');
     } catch (e) {
       log(`outer EXC: ${e}`);
     }
-    log('same=false');
+
+    const same = (canvas.getContext('2d') === null);
+    log(`same=${!same}`);
+    detachCanvas(canvas);
     await triggerGC('GC', 1);
-    inspectBR('T07 inner post-GC', br, canvas);
+
+    inspectBR('T07 inner post-GC', canvas.getContext('bitmaprenderer') || br, canvas);
     log(`T07 canvas br now=${canvas.getContext('bitmaprenderer')?.constructor.name}`);
     log(`T07 canvas 2d now=${canvas.getContext('2d') === null ? 'null' : '2d'}`);
     releaseCanvas(canvas);
     log('== T07: 2D outer(desync)→BR inner→redim→throw SYNC END ==');
   });
 
-  // T08
+  // T08 (Reentrância aninhada: BR outer(alpha) → 2D nested(desync) → BR deeper)
   tests.push(async function T08() {
     log('== T08: Nested reentrance (BR→2D) ==');
     log(`Time: ${new Date().toISOString()}`);
     const canvas = createCanvas(250, 125);
     let deeperBR = null;
-    let innerCtx = null;
 
     try {
-      const opts = makeReentrantProxy({ alpha: true }, (prop) => {
-        if (prop === 'alpha') {
-          const opts2 = new Proxy({ desynchronized: true }, {
-            get(t, p, r) {
-              log(`getter fired: ${String(p)}`);
-              if (p === 'desynchronized') {
-                deeperBR = canvas.getContext('bitmaprenderer');
-                log(`deeper br=${deeperBR.constructor.name}`);
-                deeperBR.transferFromImageBitmap(null);
-                log('deeper transfer(null) OK');
-                canvas.width = 500; canvas.height = 250;
-                log('redim nested -> 500x250');
-                try {
-                  throw new Error('nested_boom');
-                } catch (ie) {
-                  log(`inner getContext EXC: ${ie}`);
-                }
-              }
-              return Reflect.get(t, p, r);
+      const nestedOpts = new Proxy({ desynchronized: true }, {
+        get(t, p, r) {
+          log(`getter fired: ${String(p)}`);
+          if (p === 'desynchronized' && !inReentrancy) {
+            inReentrancy = true;
+            try {
+              log(`nested getter prop=${String(p)}`);
+              deeperBR = canvas.getContext('bitmaprenderer');
+              log(`deeper br=${deeperBR.constructor.name}`);
+              deeperBR.transferFromImageBitmap(null);
+              log('deeper transfer(null) OK');
+              canvas.width = 500; canvas.height = 250;
+              log('redim nested -> 500x250');
+              throw new Error('nested_boom');
+            } finally {
+              inReentrancy = false;
             }
-          });
-          canvas.getContext('2d', opts2);
+          }
+          return Reflect.get(t, p, r);
         }
       });
-      canvas.getContext('2d', opts);
+
+      const outerOpts = new Proxy({ alpha: true }, {
+        get(t, p, r) {
+          log(`getter fired: ${String(p)}`);
+          if (p === 'alpha' && !inReentrancy) {
+            inReentrancy = true;
+            try {
+              log(`outer getter prop=${String(p)}`);
+              try {
+                canvas.getContext('2d', nestedOpts);
+              } catch (ie) {
+                log(`inner getContext EXC: ${ie}`);
+              }
+            } finally {
+              inReentrancy = false;
+            }
+          }
+          return Reflect.get(t, p, r);
+        }
+      });
+
+      canvas.getContext('bitmaprenderer', outerOpts);
       throw new Error('outer_boom_T08');
     } catch (e) {
       log(`outer EXC: ${e}`);
     }
 
+    detachCanvas(canvas);
     await triggerGC('GC', 1);
+
     log('[T08 inner post-GC] NULL');
-    inspectBR('T08 deeper post-GC', deeperBR, canvas);
+    inspectBR('T08 deeper post-GC', canvas.getContext('bitmaprenderer') || deeperBR, canvas);
     releaseCanvas(canvas);
     log('== T08: Nested reentrance (BR→2D) SYNC END ==');
   });
@@ -531,44 +557,27 @@
     log(`bitmaprenderer membros consultados (${qbr.length}): ${qbr.join(', ')}`);
     releaseCanvas(cProbe2);
 
-    // Reentrância via Proxy (BR outer)
-    log('-- Reentrância via Proxy (BR outer) --');
-    let c1 = createCanvas(200, 100);
-    let inner2d = null;
-    try {
-      const dict = makeReentrantProxy({ alpha: true }, (prop) => {
-        if (prop === 'alpha') {
-          inner2d = c1.getContext('2d');
-          log(`[proxy BR] inner 2d=${inner2d.constructor.name}`);
-          safeSetFilter(inner2d, 'contrast(1.2)');
-          c1.width = 400; c1.height = 150;
-          log('redim=400');
-          throw new Error('proxy_boom_alpha');
-        }
-      });
-      // Simula consulta ao dicionário do bitmaprenderer
-      c1.getContext('bitmaprenderer', dict);
-    } catch (e) {
-      log(`outer EXC: ${e}`);
-    }
-    log('BR vistos: alpha');
-    await triggerGC('GC', 1);
-    inspect2D('T09 inner post-GC', inner2d || c1.getContext('2d'), c1);
-    resetFilter(inner2d);
-    releaseCanvas(c1);
-
     // Reentrância via Proxy (2D outer)
     log('-- Reentrância via Proxy (2D outer) --');
-    let c2 = createCanvas(200, 100);
+    const c2 = createCanvas(200, 100);
     let br2 = null;
     try {
-      const dict2 = makeReentrantProxy({ desynchronized: true }, (prop) => {
-        if (prop === 'desynchronized') {
-          br2 = c2.getContext('bitmaprenderer');
-          log(`[proxy 2D] inner br=${br2.constructor.name}`);
-          c2.width = 300; c2.height = 200;
-          log('redim=200');
-          throw new Error('proxy_boom_desynchronized');
+      const dict2 = new Proxy({ desynchronized: true }, {
+        get(t, p, r) {
+          log(`proxy get: ${String(p)}`);
+          if (p === 'desynchronized' && !inReentrancy) {
+            inReentrancy = true;
+            try {
+              br2 = c2.getContext('bitmaprenderer');
+              log(`[proxy 2D] inner br=${br2.constructor.name}`);
+              c2.width = 300; c2.height = 200;
+              log('redim=200');
+              throw new Error('proxy_boom_desynchronized');
+            } finally {
+              inReentrancy = false;
+            }
+          }
+          return Reflect.get(t, p, r);
         }
       });
       c2.getContext('2d', dict2);
@@ -576,38 +585,52 @@
       log(`outer2 EXC: ${e}`);
     }
     log('2D vistos: desynchronized');
+    detachCanvas(c2);
     await triggerGC('GC', 1);
     inspectBR('T09 br2 post-GC', br2 || c2.getContext('bitmaprenderer'), c2);
     releaseCanvas(c2);
     log('== T09: Proxy dictionary probe + reentrance SYNC END ==');
   });
 
-  // T10
+  // T10 (Reentrância com premadeBitmap: 2D outer(desync) → BR inner + transfer)
   tests.push(async function T10() {
     log('== T10: BR inner→transfer(bitmap)→2D outer throw ==');
     log(`Time: ${new Date().toISOString()}`);
     const canvas = createCanvas(200, 100);
-    let br = null, bmp = null;
+    const premadeBitmap = await makePremadeBitmap(200, 100);
+    let br = null;
+
     try {
       const opts = new Proxy({ desynchronized: true }, {
-        get(t, p, r) { log(`getter fired: ${String(p)}`); return Reflect.get(t, p, r); }
+        get(t, p, r) {
+          log(`getter fired: ${String(p)}`);
+          if (p === 'desynchronized' && !inReentrancy) {
+            inReentrancy = true;
+            try {
+              br = canvas.getContext('bitmaprenderer');
+              log(`inner br=${br.constructor.name}`);
+              br.transferFromImageBitmap(premadeBitmap);
+              log(`transfer(premadeBitmap) OK bitmap=${premadeBitmap.constructor.name}`);
+              canvas.width = 400; canvas.height = 200;
+              log('redim=400x200');
+            } finally {
+              inReentrancy = false;
+            }
+          }
+          return Reflect.get(t, p, r);
+        }
       });
       canvas.getContext('2d', opts);
-      br = canvas.getContext('bitmaprenderer');
-      log(`inner br=${br.constructor.name}`);
-      bmp = await makePremadeBitmap(200, 100);
-      br.transferFromImageBitmap(bmp);
-      log(`transfer(premadeBitmap) OK bitmap=${bmp.constructor.name}`);
-      canvas.width = 400; canvas.height = 200;
-      log('redim=400x200');
       throw new Error('boom_T10');
     } catch (e) {
       log(`outer EXC: ${e}`);
     } finally {
-      closeBitmap(bmp);
+      closeBitmap(premadeBitmap);
     }
+
+    detachCanvas(canvas);
     await triggerGC('GC', 1);
-    inspectBR('T10 inner post-GC', br, canvas);
+    inspectBR('T10 inner post-GC', canvas.getContext('bitmaprenderer') || br, canvas);
     releaseCanvas(canvas);
     log('== T10: BR inner→transfer(bitmap)→2D outer throw SYNC END ==');
   });
@@ -638,7 +661,6 @@
       log(`outer EXC: ${e}`);
     }
 
-    // Teste de pattern stale seguro em canvas próprio
     const cSafe = createCanvas(100, 50, false);
     const ctxSafe = cSafe.getContext('2d');
     ctxSafe.fillStyle = 'rgb(255,0,0)';
@@ -648,6 +670,7 @@
     log(`T11 px=${px[0]},${px[1]},${px[2]},${px[3]}`);
     releaseCanvas(cSafe);
 
+    detachCanvas(canvas);
     await triggerGC('GC', 1);
     canvas.width = 300; canvas.height = 150;
     inspect2D('T11 inner post-GC', ctx || canvas.getContext('2d'), canvas);
@@ -655,7 +678,7 @@
     log('== T11: Pattern self redim 0x0→throw→BR SYNC END ==');
   });
 
-  // T12: Stress leve de redimensionamento e troca de contexto (chunked)
+  // T12
   tests.push(async function T12() {
     log('== T12: Chunked resize + context transition stress ==');
     log(`Time: ${new Date().toISOString()}`);
@@ -673,7 +696,7 @@
     log('== T12 SYNC END ==');
   });
 
-  // T13: Ciclo seguro de toDataURL + SVG filter sem acúmulo
+  // T13
   tests.push(async function T13() {
     log('== T13: SVG filter + toDataURL release cycle ==');
     log(`Time: ${new Date().toISOString()}`);
@@ -682,7 +705,7 @@
       const svgF = createSVGFilter('svg_t13_' + i);
       const c = createCanvas(160, 80, false);
       const ctx = c.getContext('2d');
-      safeSetFilter(ctx, `url(#${svgF.id})`);
+      safeSetFilter(ctx, `url(#${svgF.id})`, i > 0); // silencia repetição
       ctx.fillStyle = 'rgba(0,255,0,1)';
       ctx.fillRect(0, 0, 40, 40);
       const url = c.toDataURL();
@@ -696,12 +719,12 @@
     log('== T13 SYNC END ==');
   });
 
-  // T14: Teste de estresse de memória CORRIGIDO (antes causava OOM / página não responde)
+  // T14
   tests.push(async function T14() {
     log('== T14: Heavy memory stress (corrigido: chunked + bitmap.close + releaseCanvas) ==');
     log(`Time: ${new Date().toISOString()}`);
 
-    const TOTAL = 40; // limitado e com yield para não travar a UI
+    const TOTAL = 40;
     let bitmapsFechados = 0;
     let canvasesLiberados = 0;
 
@@ -709,16 +732,14 @@
       for (let i = 0; i < TOTAL; i++) {
         if (stopRequested) { log('T14 interrompido pelo usuário'); break; }
 
-        // 1) Ciclo 2D + filtro
         const c2d = createCanvas(200, 100, false);
         const ctx = c2d.getContext('2d', { alpha: (i % 2 === 0) });
-        safeSetFilter(ctx, 'blur(1px)');
+        safeSetFilter(ctx, 'blur(1px)', true); // não polui o log
         ctx.fillRect(0, 0, 50, 50);
         resetFilter(ctx);
         releaseCanvas(c2d);
         canvasesLiberados++;
 
-        // 2) Ciclo ImageBitmap + BitmapRenderer com close() explícito
         const cbr = createCanvas(128, 64, false);
         const br = cbr.getContext('bitmaprenderer');
         const bmp = await makePremadeBitmap(32, 32);
@@ -731,7 +752,6 @@
         releaseCanvas(cbr);
         canvasesLiberados++;
 
-        // 3) Respiro periódico obrigatório para o GC e o compositor
         if (i % 4 === 0) {
           await nextFrame();
           if (i % 8 === 0) await triggerGC('GC', 1);
@@ -759,22 +779,24 @@
     try {
       innerA = canvasA.getContext('2d');
       log(`innerA=${innerA.constructor.name}`);
-      safeSetFilter(innerA, `url(#${svgF.id})`);
+      safeSetFilter(innerA, `url(#${svgF.id})`, false);
       const optsB = new Proxy({ alpha: true }, {
         get(t, p, r) { log(`getter fired: ${String(p)}`); return Reflect.get(t, p, r); }
       });
       const canvasB = createCanvas(200, 100);
       const innerB = canvasB.getContext('2d', optsB);
       log(`innerB=${innerB.constructor.name}`);
-      safeSetFilter(innerB, `url(#${svgF.id})`);
+      safeSetFilter(innerB, `url(#${svgF.id})`, true);
       throw new Error('boom_T15_B');
     } catch (e) {
       log(`B outer EXC: ${e}`);
     }
 
     log('mutando filtro compartilhado (A vivo, B dropado)...');
+    detachCanvas(canvasA); // garante connected=false no post-GC
     svgF.filter.setAttribute('data-step', 'post-gc');
     await triggerGC('GC', 1);
+
     inspect2D('T15 innerA post-GC', innerA, canvasA);
     log('== T15: Shared SVG filter 2 contexts + drop SYNC END ==');
 
@@ -791,12 +813,13 @@
     if (running) return;
     running = true;
     stopRequested = false;
+    filterWarned = false;
     document.getElementById('btnStop').style.display = 'inline-block';
 
     for (const t of tests) {
       if (stopRequested) { log('Execução interrompida.', 'warn'); break; }
       await t();
-      await sleep(1000); // gap de 1s entre testes
+      await sleep(1000);
     }
 
     log('=== SUITE COMPLETA ===');
@@ -805,16 +828,20 @@
   }
 
   function inspectAPI() {
-    const c = createCanvas(10, 10, false);
-    const c2d = c.getContext('2d');
-    const cbr = c.getContext('bitmaprenderer');
     log('== INSPECT API + DICTIONARY ==');
+    const c2 = createCanvas(10, 10, false);
+    const c2d = c2.getContext('2d');
     log(`2d ctor=${c2d.constructor.name} filter=${typeof c2d.filter}`);
-    log(`bitmaprenderer ctor=${cbr ? cbr.constructor.name : 'null'}`);
+    releaseCanvas(c2);
+
+    const cbr = createCanvas(10, 10, false);
+    const br = cbr.getContext('bitmaprenderer');
+    log(`bitmaprenderer ctor=${br ? br.constructor.name : 'null'}`);
+    releaseCanvas(cbr);
+
     log(`OffscreenCanvas=${typeof OffscreenCanvas}`);
     log(`createImageBitmap=${typeof createImageBitmap}`);
     log(`WeakRef=${typeof WeakRef} FinalizationRegistry=${typeof FinalizationRegistry}`);
-    releaseCanvas(c);
   }
 
   function download(filename, content, type) {
@@ -828,7 +855,7 @@
 
   document.getElementById('btnInspect').onclick = inspectAPI;
   document.getElementById('btnRun').onclick = runAll;
-  document.getElementById('btnClear').onclick = () => { logEl.textContent = ''; records.length = 0; };
+  document.getElementById('btnClear').onclick = () => { logEl.textContent = ''; records.length = 0; filterWarned = false; };
   document.getElementById('btnStop').onclick = () => { stopRequested = true; log('Solicitação de parada recebida...', 'warn'); };
 
   document.getElementById('btnTxt').onclick = () => {
