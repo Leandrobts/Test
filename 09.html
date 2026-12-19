@@ -2,67 +2,157 @@
 <html>
 <head>
 <meta charset="utf-8">
+<title>Isolate V1 / V2</title>
 </head>
 <body>
-<div id="hidden" style="display:none"></div>
+<div id="stage"></div>
+<div id="buttons"></div>
 <script>
-var target = document.createElement("p");
-var family = "StyleBuilderReentryFace";
+'use strict';
 
-target.style.setProperty("font-family", family);
-target.style.setProperty("font-size", "19px");
-target.style.setProperty("column-gap", "1ch");
-target.style.setProperty("rotate", "2 2 2 1deg");
-document.getElementById("hidden").appendChild(target);
+var buttonsDiv = document.getElementById('buttons');
 
-var reentered = false;
+(function () {
+    var hs = document.createElement('style');
+    hs.textContent =
+        'body { font-family: monospace; padding: 1em; background: #1e1e1e; color: #ddd; }\n' +
+        'button { display: block; margin: 0.4em 0; padding: 0.7em 1.1em; cursor: pointer; background: #2a2a2a; color: #ddd; border: 1px solid #444; border-radius: 4px; text-align: left; width: 45em; font-family: monospace; font-size: 13px; }\n' +
+        'button:hover { background: #3a3a3a; }\n' +
+        'button.v1 { border-left: 4px solid #4a8; }\n' +
+        'button.v2 { border-left: 4px solid #a84; }\n';
+    document.head.appendChild(hs);
+})();
 
-var originalDescriptor = Object.getOwnPropertyDescriptor(FontFace.prototype, "then");
+var SS_RUNNING = 'iso_v12_running';
+(function () {
+    if (sessionStorage.getItem(SS_RUNNING)) {
+        sessionStorage.removeItem(SS_RUNNING);
+    }
+})();
 
-try {
-    Object.defineProperty(FontFace.prototype, "then", {
-        configurable: true,
-        get: function() {
-            if (!reentered) {
-                reentered = true;
-                var nested = getComputedStyle(target);
-                void nested.getPropertyValue("font-size");
-            }
-            return undefined;
-        }
-    });
+function makeContext(id) {
+    var fontName = 'iso_font_' + id;
+    var target = document.createElement('div');
+    target.textContent = 'TEST';
+    target.style.fontFamily = fontName;
+    document.getElementById('stage').appendChild(target);
 
-    var face = new FontFace(family,'local("Helvetica")');
+    var face = new FontFace(fontName, 'local("Helvetica")');
     document.fonts.add(face);
-    void face.loaded;
-    getComputedStyle(target).getPropertyValue("rotate");
 
-} catch (e) {
+    var ctx = {
+        id: id,
+        fontName: fontName,
+        target: target,
+        face: face,
+        getterFired: false,
+        fireStack: null,
+        _origThen: null,
+        _styleEls: [],
+        _animations: [],
+
+        installGetter: function (onFire) {
+            try { ctx._origThen = Object.getOwnPropertyDescriptor(FontFace.prototype, 'then'); } catch (e) {}
+            Object.defineProperty(FontFace.prototype, 'then', {
+                configurable: true,
+                get: function () {
+                    if (!ctx.getterFired) {
+                        ctx.getterFired = true;
+                        try { ctx.fireStack = (new Error()).stack || ''; } catch (e) {}
+                        if (onFire) onFire();
+                    }
+                    return undefined;
+                }
+            });
+        },
+
+        materializeFace: function () {
+            try { void ctx.face.loaded; } catch (e) {}
+        },
+
+        addStyle: function (text) {
+            var s = document.createElement('style');
+            s.textContent = text;
+            document.head.appendChild(s);
+            ctx._styleEls.push(s);
+        },
+
+        cleanup: function () {
+            try {
+                if (ctx._origThen) Object.defineProperty(FontFace.prototype, 'then', ctx._origThen);
+                else delete FontFace.prototype.then;
+            } catch (e) {}
+            for (var i = 0; i < ctx._animations.length; i++) {
+                try { ctx._animations[i].cancel(); } catch (e) {}
+            }
+            for (var j = 0; j < ctx._styleEls.length; j++) {
+                try { ctx._styleEls[j].remove(); } catch (e) {}
+            }
+            try { document.fonts.delete(ctx.face); } catch (e) {}
+            try { ctx.target.remove(); } catch (e) {}
+        }
+    };
+    return ctx;
 }
 
-function finish() {
-    if (originalDescriptor) {
-        Object.defineProperty(
-            FontFace.prototype,
-            "then",
-            originalDescriptor
-        );
-    } else {
-        delete FontFace.prototype.then;
-    }
-    document.getElementById("hidden").removeChild(target);
+// V1: WebAnimation + getKeyframes
+function runV1() {
+    sessionStorage.setItem(SS_RUNNING, 'V1');
+    var ctx = makeContext('V1_' + Date.now());
+
+    var effect = new KeyframeEffect(ctx.target, [
+        { fontSize: '2ch' },
+        { fontSize: '4ch' }
+    ], { duration: 1000, fill: 'both' });
+    var animation = new Animation(effect, document.timeline);
+    animation.pause();
+    ctx._animations.push(animation);
+
+    ctx.installGetter();
+    ctx.materializeFace();
+
+    try { effect.getKeyframes(); } catch (e) {}
+
+    ctx.cleanup();
+    sessionStorage.removeItem(SS_RUNNING);
 }
 
-(function waitForReentry(turnsLeft) {
-    if (reentered || !turnsLeft) {
-        finish();
-        return;
-    }
+// V2: CSSAnimation + getAnimations + getKeyframes
+function runV2() {
+    sessionStorage.setItem(SS_RUNNING, 'V2');
+    var ctx = makeContext('V2_' + Date.now());
 
-    setTimeout(function() {
-        waitForReentry(turnsLeft - 1);
-    }, 0);
-})(50);
+    var animName = 'anim_' + ctx.id;
+    ctx.addStyle('@keyframes ' + animName + ' { from { font-size: 2ch; } to { font-size: 4ch; } }');
+    ctx.target.style.animation = animName + ' 1s linear';
+
+    ctx.installGetter();
+    ctx.materializeFace();
+
+    try {
+        var anims = ctx.target.getAnimations();
+        if (anims.length) {
+            ctx._animations.push(anims[0]);
+            anims[0].effect.getKeyframes();
+        }
+    } catch (e) {}
+
+    ctx.cleanup();
+    sessionStorage.removeItem(SS_RUNNING);
+}
+
+// UI
+var b1 = document.createElement('button');
+b1.className = 'v1';
+b1.textContent = '[V1] WebAnimation getKeyframes (fontSize 2ch→4ch)';
+b1.onclick = runV1;
+buttonsDiv.appendChild(b1);
+
+var b2 = document.createElement('button');
+b2.className = 'v2';
+b2.textContent = '[V2] CSSAnimation getAnimations + getKeyframes (fontSize 2ch→4ch)';
+b2.onclick = runV2;
+buttonsDiv.appendChild(b2);
 </script>
 </body>
 </html>
