@@ -1,105 +1,309 @@
+
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>V1 / V2 — no logging</title>
+<title>Keyframe Font Reentrancy - V1/V2 Controls</title>
 </head>
 <body>
 <div id="stage"></div>
 <div id="buttons"></div>
-<div id="banner"></div>
+<pre id="log"></pre>
+
 <script>
 'use strict';
 
-var SS = 'iso_running';
-var prev = sessionStorage.getItem(SS);
-if (prev) {
-    document.getElementById('banner').textContent = 'CRASH: ' + prev;
-    sessionStorage.removeItem(SS);
+var logEl = document.getElementById('log');
+var buttonsDiv = document.getElementById('buttons');
+
+function log(msg, cls) {
+    var span = document.createElement('span');
+    if (cls) span.className = cls;
+    span.textContent = msg + '\n';
+    logEl.appendChild(span);
+    logEl.scrollTop = logEl.scrollHeight;
 }
 
-function runV1() {
-    sessionStorage.setItem(SS, 'V1');
-
-    var id = 'v1_' + Date.now();
-    var fontName = 'f' + id;
-
-    var target = document.createElement('div');
-    target.textContent = 'X';
-    target.style.fontFamily = fontName;
-    document.getElementById('stage').appendChild(target);
-
-    var face = new FontFace(fontName, 'local("Helvetica")');
-    document.fonts.add(face);
-
-    var effect = new KeyframeEffect(target, [
-        { fontSize: '2ch' },
-        { fontSize: '4ch' }
-    ], { duration: 1000, fill: 'both' });
-    var animation = new Animation(effect, document.timeline);
-    animation.pause();
-
-    var fired = false;
-    Object.defineProperty(FontFace.prototype, 'then', {
-        configurable: true,
-        get: function () {
-            if (!fired) fired = true;
-            return undefined;
-        }
-    });
-
-    void face.loaded;
-    effect.getKeyframes();
-
-    sessionStorage.removeItem(SS);
-}
-
-function runV2() {
-    sessionStorage.setItem(SS, 'V2');
-
-    var id = 'v2_' + Date.now();
-    var fontName = 'f' + id;
-    var animName = 'a' + id;
-
+(function () {
     var style = document.createElement('style');
-    style.textContent = '@keyframes ' + animName + ' { from { font-size: 2ch; } to { font-size: 4ch; } }';
+    style.textContent =
+        'body { font-family: monospace; padding: 1em; background: #1e1e1e; color: #ddd; }' +
+        'button { display: block; margin: 0.4em 0; padding: 0.7em 1em; background: #2a2a2a; color: #ddd; border: 1px solid #555; text-align: left; width: 100%; max-width: 48em; font-family: monospace; }' +
+        '#log { white-space: pre-wrap; background: #0a0a0a; padding: 1em; min-height: 220px; max-height: 600px; overflow-y: auto; border: 1px solid #333; font-size: 12px; }' +
+        '.ok { color: #6f6; } .warn { color: #fc6; } .info { color: #88c; } .crash { color: #f0f; font-weight: bold; }';
     document.head.appendChild(style);
+})();
 
+var SS_RUNNING = 'keyframe_controls_running';
+
+(function () {
+    var previous = sessionStorage.getItem(SS_RUNNING);
+    if (previous) {
+        log('========================================', 'crash');
+        log('INTERRUPCAO DETECTADA: ' + previous, 'crash');
+        log('A execução anterior não chegou à limpeza.', 'crash');
+        log('========================================', 'crash');
+        sessionStorage.removeItem(SS_RUNNING);
+    }
+})();
+
+function makeContext(id) {
+    var fontName = 'control_font_' + id;
     var target = document.createElement('div');
-    target.textContent = 'X';
+
+    target.textContent = 'TEST';
     target.style.fontFamily = fontName;
-    target.style.animation = animName + ' 1s linear';
     document.getElementById('stage').appendChild(target);
 
     var face = new FontFace(fontName, 'local("Helvetica")');
     document.fonts.add(face);
 
-    var fired = false;
-    Object.defineProperty(FontFace.prototype, 'then', {
-        configurable: true,
-        get: function () {
-            if (!fired) fired = true;
-            return undefined;
+    var ctx = {
+        id: id,
+        target: target,
+        face: face,
+        getterFired: false,
+        originalThen: null,
+        animation: null,
+        effect: null,
+        styleElements: [],
+
+        materializeFace: function () {
+            try {
+                void face.loaded;
+            } catch (e) {
+                log('FontFace.loaded error: ' + e.message, 'warn');
+            }
+        },
+
+        installGetter: function () {
+            try {
+                ctx.originalThen =
+                    Object.getOwnPropertyDescriptor(FontFace.prototype, 'then');
+            } catch (e) {}
+
+            Object.defineProperty(FontFace.prototype, 'then', {
+                configurable: true,
+                get: function () {
+                    if (!ctx.getterFired) {
+                        ctx.getterFired = true;
+                        log('FontFace.prototype.then GETTER FIRED', 'ok');
+                    }
+                    return undefined;
+                }
+            });
+
+            log('Getter installed.', 'info');
+        },
+
+        restoreGetter: function () {
+            try {
+                if (ctx.originalThen) {
+                    Object.defineProperty(
+                        FontFace.prototype,
+                        'then',
+                        ctx.originalThen
+                    );
+                } else {
+                    delete FontFace.prototype.then;
+                }
+            } catch (e) {}
+        },
+
+        addStyle: function (css) {
+            var s = document.createElement('style');
+            s.textContent = css;
+            document.head.appendChild(s);
+            ctx.styleElements.push(s);
+        },
+
+        cleanup: function () {
+            ctx.restoreGetter();
+
+            try {
+                if (ctx.animation) ctx.animation.cancel();
+            } catch (e) {}
+
+            for (var i = 0; i < ctx.styleElements.length; i++) {
+                try {
+                    ctx.styleElements[i].remove();
+                } catch (e) {}
+            }
+
+            try {
+                document.fonts.delete(face);
+            } catch (e) {}
+
+            try {
+                target.remove();
+            } catch (e) {}
         }
-    });
+    };
 
-    void face.loaded;
-    var anims = target.getAnimations();
-    if (anims.length) anims[0].effect.getKeyframes();
-
-    sessionStorage.removeItem(SS);
+    return ctx;
 }
 
-var buttons = document.getElementById('buttons');
-var b1 = document.createElement('button');
-b1.textContent = 'V1';
-b1.onclick = runV1;
-buttons.appendChild(b1);
+/*
+ * A: sem getter, com ch
+ * B: com getter, com px
+ * C: sem getter, com px
+ * D: com getter, com ch
+ */
 
-var b2 = document.createElement('button');
-b2.textContent = 'V2';
-b2.onclick = runV2;
-buttons.appendChild(b2);
+var variants = {
+    A: { getter: false, unit: 'ch', description: 'No getter / ch' },
+    B: { getter: true,  unit: 'px', description: 'Getter / px' },
+    C: { getter: false, unit: 'px', description: 'No getter / px' },
+    D: { getter: true,  unit: 'ch', description: 'Getter / ch' }
+};
+
+function runTest(type, variantName) {
+    var variant = variants[variantName];
+    var id = type + '_' + variantName + '_' + Date.now();
+
+    sessionStorage.setItem(SS_RUNNING, id);
+
+    log('\n========================================', 'info');
+    log('TEST ' + id, 'info');
+    log(variant.description, 'info');
+    log('========================================', 'info');
+
+    var ctx = makeContext(id);
+
+    ctx.materializeFace();
+
+    var firstValue = variant.unit === 'ch' ? '2ch' : '20px';
+    var secondValue = variant.unit === 'ch' ? '4ch' : '40px';
+
+    if (type === 'V1') {
+        log('Creating WebAnimation...', 'info');
+
+        ctx.effect = new KeyframeEffect(
+            ctx.target,
+            [
+                { fontSize: firstValue },
+                { fontSize: secondValue }
+            ],
+            { duration: 1000, fill: 'both' }
+        );
+
+        ctx.animation = new Animation(ctx.effect, document.timeline);
+        ctx.animation.pause();
+
+    } else {
+        log('Creating CSSAnimation...', 'info');
+
+        var animName = 'anim_' + id;
+
+        ctx.addStyle(
+            '@keyframes ' + animName + ' {' +
+            'from { font-size: ' + firstValue + '; }' +
+            'to { font-size: ' + secondValue + '; }' +
+            '}'
+        );
+
+        ctx.target.style.animation = animName + ' 1s linear';
+
+        try {
+            void ctx.target.offsetHeight;
+        } catch (e) {
+            log('Initial style flush error: ' + e.message, 'warn');
+        }
+    }
+
+    if (variant.getter) {
+        ctx.installGetter();
+    } else {
+        log('Getter not installed.', 'info');
+    }
+
+    log('Starting keyframe operation...', 'info');
+
+    try {
+        if (type === 'V1') {
+            var frames = ctx.effect.getKeyframes();
+            log('getKeyframes returned: ' + frames.length, 'ok');
+
+            for (var i = 0; i < frames.length; i++) {
+                log(
+                    'Frame ' + i +
+                    ': offset=' + frames[i].offset +
+                    ', fontSize=' + frames[i].fontSize,
+                    'info'
+                );
+            }
+        } else {
+            var animations = ctx.target.getAnimations();
+            log('getAnimations returned: ' + animations.length, 'info');
+
+            if (animations.length > 0) {
+                ctx.animation = animations[0];
+                var cssEffect = animations[0].effect;
+                var frames2 = cssEffect.getKeyframes();
+
+                log('getKeyframes returned: ' + frames2.length, 'ok');
+
+                for (var j = 0; j < frames2.length; j++) {
+                    log(
+                        'Frame ' + j +
+                        ': offset=' + frames2[j].offset +
+                        ', fontSize=' + frames2[j].fontSize,
+                        'info'
+                    );
+                }
+            }
+        }
+    } catch (e) {
+        log('JavaScript exception: ' + e.message, 'warn');
+    }
+
+    log('Getter calls: ' + (ctx.getterFired ? '1' : '0'), 'info');
+
+    ctx.cleanup();
+
+    sessionStorage.removeItem(SS_RUNNING);
+    log('Test completed and cleaned up.', 'ok');
+}
+
+function addButton(label, callback) {
+    var button = document.createElement('button');
+    button.textContent = label;
+    button.onclick = callback;
+    buttonsDiv.appendChild(button);
+}
+
+['A', 'B', 'C', 'D'].forEach(function (variant) {
+    addButton(
+        '[V1] ' + variant + ' - ' + variants[variant].description,
+        function () {
+            runTest('V1', variant);
+        }
+    );
+});
+
+addButton('----------------------------------------', function () {});
+
+['A', 'B', 'C', 'D'].forEach(function (variant) {
+    addButton(
+        '[V2] ' + variant + ' - ' + variants[variant].description,
+        function () {
+            runTest('V2', variant);
+        }
+    );
+});
+
+addButton('[CLEAR] Limpar log e estado', function () {
+    logEl.textContent = '';
+    sessionStorage.removeItem(SS_RUNNING);
+    log('Log e estado limpos.', 'info');
+});
+
+log('Pronto. Execute cada variação individualmente.', 'info');
+log('A = sem getter / ch', 'info');
+log('B = getter / px', 'info');
+log('C = sem getter / px', 'info');
+log('D = getter / ch', 'info');
+
 </script>
 </body>
 </html>
