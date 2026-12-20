@@ -2,125 +2,206 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<title>PoC getContextBitmapRenderer missing isBitmapRenderer check</title>
+<title>Novos pontos de entrada - Style/FontProxy/Reset/Matrix2DInit</title>
+<style>
+  body{margin:0;background:#0b0b0b;color:#0f0;font-family:monospace;padding:12px;white-space:pre-wrap}
+  .warn{color:#ff0}.err{color:#f55}.ok{color:#0f0}
+</style>
 </head>
-<body style="background:#000;color:#0f0;font-family:monospace;white-space:pre-wrap">
+<body>
 <script>
-function log(s){ document.body.appendChild(document.createTextNode(s + "\n")); }
-function name(ctx){ return ctx ? ctx.constructor.name : "null"; }
+function log(s, cls='') {
+  const d = document.createElement('div');
+  d.textContent = s;
+  if (cls) d.className = cls;
+  document.body.appendChild(d);
+}
+function gc() {
+  let junk = [];
+  for (let i = 0; i < 30000; i++) {
+    const o = { a: i, b: 'x' + i, c: [i, i + 1] };
+    if ((i & 255) === 0) junk.push(o);
+  }
+  junk = null;
+  for (let i = 0; i < 10000; i++) new String('abc' + i);
+}
 
-async function main(){
-  log("=== TEST 1: 2D existente -> getContext('bitmaprenderer') 1 arg ===");
+async function main() {
+  // ---------------------------------------------------------
+  // E1: DOMMatrix2DInit reentrante -> canvas.width=0 + reset()
+  // ---------------------------------------------------------
+  log('=== E1: setTransform(DOMMatrix2DInit reentrante -> width=0 + reset + gc) ===');
   {
     const c = document.createElement('canvas');
     c.width = 300; c.height = 150;
     const ctx = c.getContext('2d');
-    log("ctx=" + name(ctx));
+    ctx.fillStyle = '#f00';
+    ctx.fillRect(0, 0, 10, 10);
 
-    // 1 argumento: fast path chama HTMLCanvasElement::getContext(const String&)
-    // -> getContextBitmapRenderer, que NAO checa m_context->isBitmapRenderer()
-    const br = c.getContext('bitmaprenderer');
-    log("br=" + name(br) + " same=" + (br === ctx));
-
-    if (br) {
-      log("br.constructor.name=" + br.constructor.name);
-      // Se br for JSImageBitmapRenderingContext apontando para CanvasRenderingContext2D,
-      // transferFromImageBitmap acessa m_bitmap no offset de m_stateStack/m_path.
-      try {
-        br.transferFromImageBitmap(null);
-        log("br.transferFromImageBitmap(null) retornou");
-      } catch (e) {
-        log("br.transfer(null) EXC: " + e);
-      }
-    }
-  }
-
-  log("\n=== TEST 2: dentro do getter de dicionario: cria 2D e chama bitmaprenderer 1 arg ===");
-  {
-    const c = document.createElement('canvas');
-    c.width = 300; c.height = 150;
-    let inner2d = null;
-    let innerBR = null;
-
-    const opts = {
-      get alpha() {
-        inner2d = c.getContext('2d');          // cria m_context = 2D
-        innerBR = c.getContext('bitmaprenderer'); // 1 arg -> missing check
-        return true;
-      }
+    let fired = false;
+    const matrix = {
+      get a() {
+        if (!fired) {
+          fired = true;
+          log('  matrix.a getter fired');
+          c.width = 0; c.height = 0;
+          c.width = 300; c.height = 150;
+          gc();
+        }
+        return 1;
+      },
+      get m11() {
+        if (!fired) {
+          fired = true;
+          log('  matrix.m11 getter fired');
+          c.width = 0; c.height = 0;
+          gc();
+        }
+        return 1;
+      },
+      b: 0, c: 0, d: 1, e: 0, f: 0
     };
 
-    const outer = c.getContext('2d', opts);
-    log(`inner2d=${name(inner2d)} innerBR=${name(innerBR)} same=${innerBR === inner2d} outer=${name(outer)}`);
-
-    if (innerBR) {
-      log("innerBR.constructor.name=" + innerBR.constructor.name);
-      try {
-        innerBR.transferFromImageBitmap(null);
-        log("innerBR.transferFromImageBitmap(null) retornou");
-      } catch (e) {
-        log("innerBR transfer EXC: " + e);
-      }
+    try {
+      ctx.setTransform(matrix);
+      log('  setTransform retornou normal', 'ok');
+    } catch (e) {
+      log('  setTransform EXC: ' + e, 'err');
     }
   }
 
-  log("\n=== TEST 3: 2D -> bitmaprenderer 1 arg + transfer(bitmap) + redim/GC ===");
+  // ---------------------------------------------------------
+  // E2: setFont / measureText / fillText + canvas reset + font invalidation
+  // ---------------------------------------------------------
+  log('\n=== E2: setFont/measureText/fillText + width=0 + FontFace/gc ===');
   {
     const c = document.createElement('canvas');
     c.width = 300; c.height = 150;
     const ctx = c.getContext('2d');
+    ctx.font = '12px sans-serif';
+    ctx.fillText('hello', 10, 10);
+
+    try {
+      // Força realizeSaves / m_stateStack e invalidação de fonte
+      for (let i = 0; i < 50; i++) {
+        ctx.save();
+        ctx.font = (10 + (i % 10)) + 'px sans-serif';
+        const m = ctx.measureText('abc' + i);
+        ctx.fillText('abc' + i, i, i);
+        if (i % 5 === 0) {
+          c.width = 0; c.height = 0;
+          c.width = 300; c.height = 150;
+          gc();
+        }
+        if (i % 7 === 0) ctx.restore();
+      }
+      log('  ciclo font/measure/fillText/reset OK', 'ok');
+    } catch (e) {
+      log('  E2 EXC: ' + e, 'err');
+    }
+  }
+
+  // ---------------------------------------------------------
+  // E3: reset() com clearImageBuffer / m_contextStateSaver
+  // ---------------------------------------------------------
+  log('\n=== E3: reset() mesmo tamanho + clearImageBuffer + save/restore ===');
+  {
+    const c = document.createElement('canvas');
+    c.width = 200; c.height = 100;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#0f0';
+    ctx.fillRect(0, 0, 50, 50);
+    ctx.save();
+    ctx.translate(10, 10);
+    ctx.fillRect(0, 0, 20, 20);
+
+    // Atribui mesma largura/altura para cair no ramo clearImageBuffer() de reset()
+    try {
+      c.width = 200;
+      c.height = 100;
+      c.width = 200; // mesmo tamanho
+      gc();
+      ctx.fillRect(0, 0, 5, 5);
+      log('  reset mesmo tamanho + clearImageBuffer OK', 'ok');
+    } catch (e) {
+      log('  E3 EXC: ' + e, 'err');
+    }
+  }
+
+  // ---------------------------------------------------------
+  // E4: CanvasPattern + reset + fillStyle + draw
+  // ---------------------------------------------------------
+  log('\n=== E4: CanvasPattern + reset/realloc + fillStyle + fillRect ===');
+  {
+    const dst = document.createElement('canvas');
+    dst.width = 300; dst.height = 150;
+    const dctx = dst.getContext('2d');
+
+    let pattern = null;
+    {
+      const src = document.createElement('canvas');
+      src.width = 32; src.height = 32;
+      const sctx = src.getContext('2d');
+      sctx.fillStyle = '#f00';
+      sctx.fillRect(0, 0, 32, 32);
+      pattern = dctx.createPattern(src, 'repeat');
+      src.width = 0; src.height = 0;
+    }
+
+    dst.width = 0; dst.height = 0;
+    gc();
+    dst.width = 300; dst.height = 150;
+
+    try {
+      dctx.fillStyle = pattern || '#00f';
+      dctx.fillRect(0, 0, 50, 50);
+      log('  pattern pós-reset/gc OK', 'ok');
+    } catch (e) {
+      log('  E4 EXC: ' + e, 'err');
+    }
+  }
+
+  // ---------------------------------------------------------
+  // E5: ImageBitmapRenderingContext: transfer + resize + toDataURL
+  // ---------------------------------------------------------
+  log('\n=== E5: BitmapRenderer transfer + resize + toDataURL/drawImage ===');
+  {
+    const c = document.createElement('canvas');
+    c.width = 200; c.height = 100;
     const br = c.getContext('bitmaprenderer');
-    log(`ctx=${name(ctx)} br=${name(br)} same=${br === ctx}`);
+    log('  br=' + (br ? br.constructor.name : 'null'));
 
     if (br) {
       const src = document.createElement('canvas');
       src.width = 64; src.height = 64;
+      const sctx = src.getContext('2d');
+      sctx.fillStyle = '#0f0';
+      sctx.fillRect(0, 0, 64, 64);
       const bmp = await createImageBitmap(src);
+
       try {
         br.transferFromImageBitmap(bmp);
-        log("br.transferFromImageBitmap(bmp) OK");
+        log('  transfer OK', 'ok');
       } catch (e) {
-        log("br.transfer(bmp) EXC: " + e);
+        log('  transfer EXC: ' + e, 'err');
       }
-      // Redimensiona para forçar destruição/reconstrução do ImageBuffer/estado
-      c.width = 0; c.height = 0;
-      c.width = 300; c.height = 150;
-      log("após redim 0x0 -> 300x150");
-    }
-  }
+      bmp.close();
 
-  log("\n=== TEST 4: bitmaprenderer 2-arg com getter que cria 2D e chama bitmaprenderer 1 arg ===");
-  {
-    const c = document.createElement('canvas');
-    c.width = 300; c.height = 150;
-    let br = null;
-    let ctx = null;
-
-    const opts = {
-      get alpha() {
-        ctx = c.getContext('2d');             // cria 2D
-        br = c.getContext('bitmaprenderer');  // 1 arg -> missing check
-        return true;
-      }
-    };
-
-    const outer = c.getContext('bitmaprenderer', opts);
-    log(`ctx=${name(ctx)} br=${name(br)} outer=${name(outer)}`);
-
-    if (br) {
-      log("br.constructor.name=" + br.constructor.name);
+      // Resize para mudar truncatedLogicalSize / setImageBuffer
+      c.width = 150; c.height = 75;
       try {
-        br.transferFromImageBitmap(null);
-        log("br.transferFromImageBitmap(null) retornou");
+        const u = c.toDataURL();
+        log('  toDataURL len=' + u.length, 'ok');
       } catch (e) {
-        log("br transfer EXC: " + e);
+        log('  toDataURL EXC: ' + e, 'err');
       }
     }
   }
 
-  log("\n=== FIM ===");
+  log('\n=== FIM ===');
 }
-main().catch(e => log("GLOBAL EXC: " + e));
+
+main().catch(e => log('GLOBAL EXC: ' + e, 'err'));
 </script>
 </body>
 </html>
