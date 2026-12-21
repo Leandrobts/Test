@@ -3,13 +3,30 @@
 <html>
 <head>
 <meta charset="utf-8">
+<title>WebKit RenderLayer Reentrancy Tests</title>
 
 <style>
+body {
+    font-family: Arial;
+    background: #eee;
+    padding: 12px;
+}
+
+button {
+    display: block;
+    width: 100%;
+    margin: 5px 0;
+    padding: 10px;
+    font-size: 14px;
+}
+
 #container {
     position: relative;
     isolation: isolate;
     width: 400px;
-    height: 180px;
+    min-height: 150px;
+    margin-top: 15px;
+    background: white;
 }
 
 #trigger {
@@ -17,109 +34,293 @@
     z-index: -2;
     font-family: "ReentryFont", Arial;
     font-size: 32px;
-    border: 1px solid transparent;
+    border: 2px solid purple;
 }
 
 #victim {
     position: relative;
     z-index: -1;
-    width: 100px;
-    height: 40px;
+    width: 120px;
+    height: 45px;
     background: red;
+    color: white;
 }
 
 #trigger::selection {
     color: white;
     text-shadow: 1ch 0 0 black;
 }
+
+#log {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    background: #111;
+    color: #00ff66;
+    padding: 10px;
+    min-height: 100px;
+    font-size: 12px;
+}
 </style>
 </head>
 
 <body>
 
-<pre id="log"></pre>
+<h3>RenderLayer Reentrancy Battery</h3>
+
+<button onclick="runTest(1)">
+1 - FontFace.loaded.then()
+</button>
+
+<button onclick="runTest(2)">
+2 - FontFace.load().then()
+</button>
+
+<button onclick="runTest(3)">
+3 - document.fonts.load()
+</button>
+
+<button onclick="runTest(4)">
+4 - document.fonts.ready
+</button>
+
+<button onclick="runTest(5)">
+5 - FontFaceSet loadingdone event
+</button>
+
+<button onclick="runTest(6)">
+6 - ResizeObserver reentrancy
+</button>
+
+<button onclick="runTest(7)">
+7 - IntersectionObserver reentrancy
+</button>
+
+<button onclick="runTest(8)">
+8 - requestAnimationFrame reentrancy
+</button>
 
 <div id="container">
     <div id="trigger">REENTRY FONT PAINT TEST</div>
     <div id="victim">VICTIM LAYER</div>
 </div>
 
+<pre id="log"></pre>
+
 <script>
 const output = document.getElementById("log");
+
+let activeFace = null;
+let getterTriggered = false;
+let testNumber = 0;
+let observer = null;
 
 function log(message) {
     output.textContent += message + "\n";
 }
 
-const trigger = document.getElementById("trigger");
-const victim = document.getElementById("victim");
+function removeVictim(source) {
+    if (getterTriggered)
+        return;
 
-let fired = false;
+    getterTriggered = true;
 
-const face = new FontFace(
-    "ReentryFont",
-    'local("Arial")'
-);
+    log("REENTRY CALLBACK: " + source);
+    log("Removing victim layer");
+
+    const victim = document.getElementById("victim");
+
+    if (victim)
+        victim.remove();
+}
 
 Object.defineProperty(FontFace.prototype, "then", {
     configurable: true,
 
     get: function() {
-        if (this === face) {
+        if (this === activeFace) {
             log("FontFace.then getter reached");
-
-            if (!fired) {
-                fired = true;
-                log("Removing victim layer");
-                victim.remove();
-            }
+            removeVictim("FontFace.then");
         }
 
         return undefined;
     }
 });
 
-document.fonts.add(face);
+function resetTest(number) {
+    testNumber = number;
+    getterTriggered = false;
 
-const selection = window.getSelection();
-selection.removeAllRanges();
+    if (observer) {
+        try {
+            observer.disconnect();
+        } catch (e) {}
 
-const range = document.createRange();
-range.selectNodeContents(trigger);
-selection.addRange(range);
-
-log("Selection created");
-log("FontFace registered");
-log("Starting document.fonts.load()");
-
-document.fonts.load(
-    '32px "ReentryFont"',
-    trigger.textContent
-).then(function() {
-    log("document.fonts.load() resolved");
-}).catch(function(error) {
-    log("document.fonts.load() rejected: " + error);
-});
-
-let frame = 0;
-
-function repaint() {
-    trigger.style.borderColor =
-        (frame & 1) ? "red" : "blue";
-
-    frame++;
-
-    if (frame < 120) {
-        requestAnimationFrame(repaint);
-    } else {
-        log("TEST FINISHED");
-        log("Getter reached: " + fired);
-        log("Victim still attached: " +
-            document.contains(victim));
+        observer = null;
     }
+
+    const container = document.getElementById("container");
+
+    container.innerHTML = `
+        <div id="trigger">REENTRY FONT PAINT TEST</div>
+        <div id="victim">VICTIM LAYER</div>
+    `;
+
+    const trigger = document.getElementById("trigger");
+
+    activeFace = new FontFace(
+        "ReentryFont",
+        'local("Arial")'
+    );
+
+    document.fonts.add(activeFace);
+
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+
+    const range = document.createRange();
+    range.selectNodeContents(trigger);
+    selection.addRange(range);
+
+    log("");
+    log("================================");
+    log("TEST " + number);
+    log("Selection created");
+    log("FontFace registered");
 }
 
-requestAnimationFrame(repaint);
+function finishTest() {
+    const victim = document.getElementById("victim");
+
+    log("TEST FINISHED");
+    log("Getter reached: " + getterTriggered);
+    log("Victim still attached: " + !!victim);
+    log("================================");
+}
+
+function repaint() {
+    let frame = 0;
+
+    function step() {
+        const trigger = document.getElementById("trigger");
+
+        if (!trigger)
+            return;
+
+        trigger.style.borderColor =
+            (frame & 1) ? "red" : "purple";
+
+        frame++;
+
+        if (frame < 60)
+            requestAnimationFrame(step);
+        else
+            finishTest();
+    }
+
+    requestAnimationFrame(step);
+}
+
+function runTest(number) {
+    resetTest(number);
+
+    const trigger = document.getElementById("trigger");
+
+    switch (number) {
+
+        case 1:
+            log("Starting FontFace.loaded.then()");
+            activeFace.loaded.then(function() {
+                log("FontFace.loaded resolved");
+            });
+            break;
+
+        case 2:
+            log("Starting FontFace.load().then()");
+            activeFace.load().then(function() {
+                log("FontFace.load() resolved");
+            }).catch(function(error) {
+                log("FontFace.load() rejected: " + error);
+            });
+            break;
+
+        case 3:
+            log("Starting document.fonts.load()");
+            document.fonts.load(
+                '32px "ReentryFont"',
+                trigger.textContent
+            ).then(function() {
+                log("document.fonts.load() resolved");
+            });
+            break;
+
+        case 4:
+            log("Starting document.fonts.ready");
+            document.fonts.ready.then(function() {
+                log("document.fonts.ready resolved");
+            });
+            break;
+
+        case 5:
+            log("Registering loadingdone listener");
+
+            document.fonts.addEventListener(
+                "loadingdone",
+                function handler() {
+                    document.fonts.removeEventListener(
+                        "loadingdone",
+                        handler
+                    );
+
+                    log("FontFaceSet loadingdone event");
+                    removeVictim("loadingdone event");
+                }
+            );
+
+            document.fonts.load(
+                '32px "ReentryFont"',
+                trigger.textContent
+            );
+            break;
+
+        case 6:
+            log("Starting ResizeObserver");
+
+            observer = new ResizeObserver(function() {
+                log("ResizeObserver callback");
+                removeVictim("ResizeObserver");
+            });
+
+            observer.observe(trigger);
+
+            trigger.style.width = "300px";
+            break;
+
+        case 7:
+            log("Starting IntersectionObserver");
+
+            observer = new IntersectionObserver(function(entries) {
+                if (entries.length) {
+                    log("IntersectionObserver callback");
+                    removeVictim("IntersectionObserver");
+                    observer.disconnect();
+                }
+            });
+
+            observer.observe(trigger);
+            break;
+
+        case 8:
+            log("Starting requestAnimationFrame");
+
+            requestAnimationFrame(function() {
+                log("requestAnimationFrame callback");
+                removeVictim("requestAnimationFrame");
+            });
+            break;
+    }
+
+    repaint();
+}
 </script>
 
 </body>
