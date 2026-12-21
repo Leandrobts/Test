@@ -1,195 +1,62 @@
 <!DOCTYPE html>
-<html lang="pt-BR">
+<html>
 <head>
-<meta charset="utf-8">
-<title>Isolate V1 / V2</title>
 <style>
-  body { font-family: monospace; padding: 1em; background: #1e1e1e; color: #ddd; }
-  button {
-    display: block; margin: 0.4em 0; padding: 0.7em 1.1em; cursor: pointer;
-    background: #2a2a2a; color: #ddd; border: 1px solid #444; border-radius: 4px;
-    text-align: left; width: 45em; font-family: monospace; font-size: 13px;
+  #container {
+    position: relative;
+    z-index: 1; /* Cria o stacking context */
   }
-  button:hover { background: #3a3a3a; }
-  button.v1 { border-left: 4px solid #4a8; }
-  button.v2 { border-left: 4px solid #a84; }
-  #log {
-    white-space: pre-wrap; background: #0a0a0a; color: #eee; padding: 1em;
-    min-height: 220px; max-height: 600px; overflow-y: auto;
-    border: 1px solid #333; font-size: 12px;
+  #victim {
+    position: absolute;
+    z-index: -1; /* Irmão que será removido */
+    width: 100px;
+    height: 100px;
+    background: red;
   }
-  .ok { color: #6f6; }
-  .warn { color: #fc6; }
-  .info { color: #88c; }
-  .crash { color: #f0f; font-weight: bold; }
+  #painter {
+    position: relative;
+    z-index: 0;
+  }
+  /* Força a reentrância usando text-shadow com unidade 'ch' no ::selection */
+  #painter::selection {
+    text-shadow: 1ch 0 0 black;
+    background-color: yellow; /* Apenas para visualização, se necessário */
+  }
 </style>
 </head>
 <body>
-<div id="stage"></div>
-<div id="buttons"></div>
-<pre id="log"></pre>
+  <div id="container">
+    <div id="victim"></div>
+    <div id="painter">This text must be selected to trigger the reentrancy.</div>
+  </div>
 
 <script>
-'use strict';
+  // 1. Seleciona o texto programaticamente
+  const painter = document.getElementById('painter');
+  const range = document.createRange();
+  range.selectNodeContents(painter);
+  const selection = window.getSelection();
+  selection.removeAllRanges();
+  selection.addRange(range);
 
-const logEl = document.getElementById('log');
-const buttonsDiv = document.getElementById('buttons');
-const stageEl = document.getElementById('stage');
+  // 2. Configura o FontFace (use uma fonte real ou data URI)
+  const font = new FontFace('TestFont', 'url(data:font/woff2;base64,...)');
+  document.fonts.add(font);
 
-function log(msg, cls) {
-  const span = document.createElement('span');
-  if (cls) span.className = cls;
-  span.textContent = msg + '\n';
-  logEl.appendChild(span);
-  logEl.scrollTop = logEl.scrollHeight;
-}
+  // 3. A promessa 'loaded' executa o script que remove o irmão
+  font.loaded.then(() => {
+    const victim = document.getElementById('victim');
+    if (victim)
+      victim.remove(); // Aciona dirtyZOrderLists() durante a pintura
+  });
 
-function makeContext(id) {
-  const fontName = 'iso_font_' + id;
+  // 4. Inicia o carregamento da fonte
+  font.load();
 
-  const target = document.createElement('div');
-  target.textContent = 'TEST';
-  target.style.fontFamily = fontName;
-  stageEl.appendChild(target);
-
-  const face = new FontFace(fontName, 'local("Helvetica")');
-  document.fonts.add(face);
-
-  const ctx = {
-    id,
-    fontName,
-    target,
-    face,
-    getterFired: false,
-    fireStack: null,
-    origThen: null,
-    styleEls: [],
-    animations: [],
-
-    installGetter() {
-      // Nota: 'then' é herdado de Promise.prototype, então este descritor
-      // costuma ser undefined. Mantido para preservar o comportamento original.
-      ctx.origThen = Object.getOwnPropertyDescriptor(FontFace.prototype, 'then');
-      Object.defineProperty(FontFace.prototype, 'then', {
-        configurable: true,
-        get() {
-          if (!ctx.getterFired) {
-            ctx.getterFired = true;
-            try { ctx.fireStack = (new Error()).stack || ''; } catch (e) {}
-            log('  > THEN GETTER FIRED', 'ok');
-          }
-          return undefined;
-        }
-      });
-    },
-
-    materializeFace() {
-      try { void ctx.face.loaded; } catch (e) {}
-    },
-
-    addStyle(text) {
-      const s = document.createElement('style');
-      s.textContent = text;
-      document.head.appendChild(s);
-      ctx.styleEls.push(s);
-    },
-
-    cleanup() {
-      try {
-        if (ctx.origThen) Object.defineProperty(FontFace.prototype, 'then', ctx.origThen);
-        else delete FontFace.prototype.then;
-      } catch (e) {}
-      for (const anim of ctx.animations) {
-        try { anim.cancel(); } catch (e) {}
-      }
-      for (const s of ctx.styleEls) {
-        try { s.remove(); } catch (e) {}
-      }
-      try { document.fonts.delete(ctx.face); } catch (e) {}
-      try { ctx.target.remove(); } catch (e) {}
-    }
-  };
-
-  return ctx;
-}
-
-function reportGetter(ctx) {
-  if (ctx.getterFired) {
-    log('  > getter fired', 'ok');
-    if (ctx.fireStack) {
-      log('  > stack: ' + ctx.fireStack.split('\n').slice(0, 5).join(' | '), 'info');
-    }
-  } else {
-    log('  > getter did NOT fire', 'warn');
-  }
-}
-
-function finish(ctx) {
-  ctx.cleanup();
-}
-
-// V1: WebAnimation + getKeyframes
-function runV1() {
-  const ctx = makeContext('V1_' + Date.now());
-
-  const effect = new KeyframeEffect(ctx.target, [
-    { fontSize: '2ch' },
-    { fontSize: '4ch' }
-  ], { duration: 1000, fill: 'both' });
-
-  const animation = new Animation(effect, document.timeline);
-  animation.pause();
-  ctx.animations.push(animation);
-
-  ctx.installGetter();
-  ctx.materializeFace();
-
-  try {
-    effect.getKeyframes();
-  } catch (e) {
-    log('  > getKeyframes error: ' + e.message, 'warn');
-  }
-
-  reportGetter(ctx);
-  finish(ctx);
-}
-
-// V2: CSSAnimation + getAnimations + getKeyframes
-function runV2() {
-  const ctx = makeContext('V2_' + Date.now());
-
-  const animName = 'anim_' + ctx.id;
-  ctx.addStyle(`@keyframes ${animName} { from { font-size: 2ch; } to { font-size: 4ch; } }`);
-  ctx.target.style.animation = `${animName} 1s linear`;
-
-  ctx.installGetter();
-  ctx.materializeFace();
-
-  try {
-    const anims = ctx.target.getAnimations();
-    if (anims.length) {
-      ctx.animations.push(anims[0]);
-      anims[0].effect.getKeyframes();
-    }
-  } catch (e) {
-    log('  > error: ' + e.message, 'warn');
-  }
-
-  reportGetter(ctx);
-  finish(ctx);
-}
-
-// UI
-function addButton(label, cls, handler) {
-  const b = document.createElement('button');
-  if (cls) b.className = cls;
-  b.textContent = label;
-  b.onclick = handler;
-  buttonsDiv.appendChild(b);
-}
-
-addButton('[V1] WebAnimation getKeyframes (fontSize 2ch→4ch)', 'v1', runV1);
-addButton('[V2] CSSAnimation getAnimations + getKeyframes (fontSize 2ch→4ch)', 'v2', runV2);
+  // Opcional: agendar a pintura para garantir que a seleção esteja ativa
+  requestAnimationFrame(() => {
+    // A pintura ocorrerá aqui, com a seleção ativa e a fonte carregando.
+  });
 </script>
 </body>
 </html>
