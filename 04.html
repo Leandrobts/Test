@@ -1,207 +1,55 @@
 <!DOCTYPE html>
-<html lang="pt-BR">
+<html>
 <head>
-<meta charset="utf-8">
-<title>Novos pontos de entrada - Style/FontProxy/Reset/Matrix2DInit</title>
 <style>
-  body{margin:0;background:#0b0b0b;color:#0f0;font-family:monospace;padding:12px;white-space:pre-wrap}
-  .warn{color:#ff0}.err{color:#f55}.ok{color:#0f0}
+  /* 1. Cria um contexto de empilhamento com um irmão de z-index negativo */
+  #container {
+    position: relative;
+    z-index: 1; /* Garante que o container seja um stacking context */
+  }
+  #victim {
+    position: absolute;
+    z-index: -1; /* Este é o irmão que será removido */
+    width: 100px;
+    height: 100px;
+    background: red;
+  }
+  #painter {
+    position: relative;
+    z-index: 0;
+    /* 2. Usa text-shadow com unidade 'ch' para forçar o cálculo de métricas de fonte */
+    text-shadow: 1ch 0 0 black;
+    /* 3. Aplica um ::highlight que pode ser resolvido durante a pintura */
+    /* O conteúdo do highlight será resolvido durante o paint */
+  }
+  #painter::highlight(foo) {
+    background-color: yellow;
+  }
 </style>
 </head>
 <body>
+  <div id="container">
+    <div id="victim"></div>
+    <div id="painter">Some text that will be painted</div>
+  </div>
+
 <script>
-function log(s, cls='') {
-  const d = document.createElement('div');
-  d.textContent = s;
-  if (cls) d.className = cls;
-  document.body.appendChild(d);
-}
-function gc() {
-  let junk = [];
-  for (let i = 0; i < 30000; i++) {
-    const o = { a: i, b: 'x' + i, c: [i, i + 1] };
-    if ((i & 255) === 0) junk.push(o);
-  }
-  junk = null;
-  for (let i = 0; i < 10000; i++) new String('abc' + i);
-}
+  // 4. Cria um FontFace cujo carregamento será concluído durante a pintura
+  const font = new FontFace('TestFont', 'url(data:font/woff2;base64,...)'); // Use uma fonte real ou um data URI
+  document.fonts.add(font);
 
-async function main() {
-  // ---------------------------------------------------------
-  // E1: DOMMatrix2DInit reentrante -> canvas.width=0 + reset()
-  // ---------------------------------------------------------
-  log('=== E1: setTransform(DOMMatrix2DInit reentrante -> width=0 + reset + gc) ===');
-  {
-    const c = document.createElement('canvas');
-    c.width = 300; c.height = 150;
-    const ctx = c.getContext('2d');
-    ctx.fillStyle = '#f00';
-    ctx.fillRect(0, 0, 10, 10);
+  // 5. A promessa 'loaded' executa o script que remove o irmão
+  font.loaded.then(() => {
+    const victim = document.getElementById('victim');
+    if (victim)
+      victim.remove(); // Isso aciona dirtyZOrderLists() durante a pintura
+  });
 
-    let fired = false;
-    const matrix = {
-      get a() {
-        if (!fired) {
-          fired = true;
-          log('  matrix.a getter fired');
-          c.width = 0; c.height = 0;
-          c.width = 300; c.height = 150;
-          gc();
-        }
-        return 1;
-      },
-      get m11() {
-        if (!fired) {
-          fired = true;
-          log('  matrix.m11 getter fired');
-          c.width = 0; c.height = 0;
-          gc();
-        }
-        return 1;
-      },
-      b: 0, c: 0, d: 1, e: 0, f: 0
-    };
+  // 6. Inicia o carregamento da fonte (pode ser necessário forçar um reflow/paint)
+  font.load();
 
-    try {
-      ctx.setTransform(matrix);
-      log('  setTransform retornou normal', 'ok');
-    } catch (e) {
-      log('  setTransform EXC: ' + e, 'err');
-    }
-  }
-
-  // ---------------------------------------------------------
-  // E2: setFont / measureText / fillText + canvas reset + font invalidation
-  // ---------------------------------------------------------
-  log('\n=== E2: setFont/measureText/fillText + width=0 + FontFace/gc ===');
-  {
-    const c = document.createElement('canvas');
-    c.width = 300; c.height = 150;
-    const ctx = c.getContext('2d');
-    ctx.font = '12px sans-serif';
-    ctx.fillText('hello', 10, 10);
-
-    try {
-      // Força realizeSaves / m_stateStack e invalidação de fonte
-      for (let i = 0; i < 50; i++) {
-        ctx.save();
-        ctx.font = (10 + (i % 10)) + 'px sans-serif';
-        const m = ctx.measureText('abc' + i);
-        ctx.fillText('abc' + i, i, i);
-        if (i % 5 === 0) {
-          c.width = 0; c.height = 0;
-          c.width = 300; c.height = 150;
-          gc();
-        }
-        if (i % 7 === 0) ctx.restore();
-      }
-      log('  ciclo font/measure/fillText/reset OK', 'ok');
-    } catch (e) {
-      log('  E2 EXC: ' + e, 'err');
-    }
-  }
-
-  // ---------------------------------------------------------
-  // E3: reset() com clearImageBuffer / m_contextStateSaver
-  // ---------------------------------------------------------
-  log('\n=== E3: reset() mesmo tamanho + clearImageBuffer + save/restore ===');
-  {
-    const c = document.createElement('canvas');
-    c.width = 200; c.height = 100;
-    const ctx = c.getContext('2d');
-    ctx.fillStyle = '#0f0';
-    ctx.fillRect(0, 0, 50, 50);
-    ctx.save();
-    ctx.translate(10, 10);
-    ctx.fillRect(0, 0, 20, 20);
-
-    // Atribui mesma largura/altura para cair no ramo clearImageBuffer() de reset()
-    try {
-      c.width = 200;
-      c.height = 100;
-      c.width = 200; // mesmo tamanho
-      gc();
-      ctx.fillRect(0, 0, 5, 5);
-      log('  reset mesmo tamanho + clearImageBuffer OK', 'ok');
-    } catch (e) {
-      log('  E3 EXC: ' + e, 'err');
-    }
-  }
-
-  // ---------------------------------------------------------
-  // E4: CanvasPattern + reset + fillStyle + draw
-  // ---------------------------------------------------------
-  log('\n=== E4: CanvasPattern + reset/realloc + fillStyle + fillRect ===');
-  {
-    const dst = document.createElement('canvas');
-    dst.width = 300; dst.height = 150;
-    const dctx = dst.getContext('2d');
-
-    let pattern = null;
-    {
-      const src = document.createElement('canvas');
-      src.width = 32; src.height = 32;
-      const sctx = src.getContext('2d');
-      sctx.fillStyle = '#f00';
-      sctx.fillRect(0, 0, 32, 32);
-      pattern = dctx.createPattern(src, 'repeat');
-      src.width = 0; src.height = 0;
-    }
-
-    dst.width = 0; dst.height = 0;
-    gc();
-    dst.width = 300; dst.height = 150;
-
-    try {
-      dctx.fillStyle = pattern || '#00f';
-      dctx.fillRect(0, 0, 50, 50);
-      log('  pattern pós-reset/gc OK', 'ok');
-    } catch (e) {
-      log('  E4 EXC: ' + e, 'err');
-    }
-  }
-
-  // ---------------------------------------------------------
-  // E5: ImageBitmapRenderingContext: transfer + resize + toDataURL
-  // ---------------------------------------------------------
-  log('\n=== E5: BitmapRenderer transfer + resize + toDataURL/drawImage ===');
-  {
-    const c = document.createElement('canvas');
-    c.width = 200; c.height = 100;
-    const br = c.getContext('bitmaprenderer');
-    log('  br=' + (br ? br.constructor.name : 'null'));
-
-    if (br) {
-      const src = document.createElement('canvas');
-      src.width = 64; src.height = 64;
-      const sctx = src.getContext('2d');
-      sctx.fillStyle = '#0f0';
-      sctx.fillRect(0, 0, 64, 64);
-      const bmp = await createImageBitmap(src);
-
-      try {
-        br.transferFromImageBitmap(bmp);
-        log('  transfer OK', 'ok');
-      } catch (e) {
-        log('  transfer EXC: ' + e, 'err');
-      }
-      bmp.close();
-
-      // Resize para mudar truncatedLogicalSize / setImageBuffer
-      c.width = 150; c.height = 75;
-      try {
-        const u = c.toDataURL();
-        log('  toDataURL len=' + u.length, 'ok');
-      } catch (e) {
-        log('  toDataURL EXC: ' + e, 'err');
-      }
-    }
-  }
-
-  log('\n=== FIM ===');
-}
-
-main().catch(e => log('GLOBAL EXC: ' + e, 'err'));
+  // Para o testRunner: se o crash ocorrer, o teste falha.
+  // Se não ocorrer, o teste passa.
 </script>
 </body>
 </html>
