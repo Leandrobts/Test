@@ -1,454 +1,81 @@
-
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>WebKit RenderLayer Reentrancy - A/B Tests</title>
-
+<title>selection paint-list mutation (bug 328382)</title>
 <style>
-body {
-    font-family: Arial;
-    background: #eee;
-    padding: 12px;
-}
-
-button {
-    display: block;
-    width: 100%;
-    margin: 5px 0;
-    padding: 10px;
-    font-size: 14px;
-}
-
-#container {
-    position: relative;
-    isolation: isolate;
-    width: 400px;
-    min-height: 150px;
-    margin-top: 15px;
-    background: white;
-}
-
-#trigger {
-    position: relative;
-    z-index: -2;
-    font-family: "ReentryFont", Arial;
-    font-size: 32px;
-    border: 2px solid purple;
-}
-
-#victim {
-    position: relative;
-    z-index: -1;
-    width: 120px;
-    height: 45px;
-    background: red;
-    color: white;
-}
-
-#trigger::selection {
-    color: white;
-    text-shadow: 1ch 0 0 black;
-}
-
-#log {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    background: #111;
-    color: #00ff66;
-    padding: 10px;
-    min-height: 100px;
-    font-size: 12px;
-}
+  #status { font: 14px monospace; color: black; white-space: pre; }
+  #root { position: relative; z-index: 0; isolation: isolate; }
+  .layer { position: absolute; z-index: -1; left: 0; top: 0; width: 20px; height: 20px; }
+  .sf { font-family: 'SlowFont', monospace; }
+  ::selection { text-shadow: 1ch 1ch 0 red; }
 </style>
 </head>
-
 <body>
-
-<h3>RenderLayer Reentrancy A/B Battery</h3>
-
-<button onclick="runTest('A')">
-A - Original: FontFace.loaded.then()
-</button>
-
-<button onclick="runTest('B')">
-B - Original: document.fonts.load()
-</button>
-
-<button onclick="runTest('C')">
-C - Remove and reinsert victim
-</button>
-
-<button onclick="runTest('D')">
-D - Victim removed before font operation
-</button>
-
-<button onclick="runTest('E')">
-E - Invert negative z-index values
-</button>
-
-<button onclick="runTest('F')">
-F - Remove isolation: isolate
-</button>
-
-<button onclick="runTest('G')">
-G - Remove selection text-shadow
-</button>
-
-<div id="container">
-    <div id="trigger">REENTRY FONT PAINT TEST</div>
-    <div id="victim">VICTIM LAYER</div>
+<div id="status">STATUS: iniciando</div>
+<div id="root">
+  <div class="layer" id="holder"><span id="t" class="sf">Hello selection</span></div>
 </div>
-
-<pre id="log">Ready.</pre>
-
 <script>
-(function () {
-
-"use strict";
-
-var output = document.getElementById("log");
-
-var activeFace = null;
-var testNumber = "";
-var getterCalls = 0;
-var actionCalls = 0;
-var victimRemovals = 0;
-var victimInsertions = 0;
-var observer = null;
-var currentPhase = "idle";
-var actionExecuted = false;
-var originalThenDescriptor = null;
-var hookInstalled = false;
-
-function log(message) {
-    output.textContent += message + "\n";
-}
-
-function getContainer() {
-    return document.getElementById("container");
-}
-
-function getTrigger() {
-    return document.getElementById("trigger");
-}
-
-function getVictim() {
-    return document.getElementById("victim");
-}
-
-function restoreHook() {
-    if (!hookInstalled)
-        return;
-
-    try {
-        if (originalThenDescriptor) {
-            Object.defineProperty(
-                FontFace.prototype,
-                "then",
-                originalThenDescriptor
-            );
-        } else {
-            delete FontFace.prototype.then;
-        }
-    } catch (e) {
-        log("Hook restoration error: " + e);
-    }
-
-    hookInstalled = false;
-}
-
-function removeVictim(source) {
-    var victim = getVictim();
-
-    log("REENTRY ACTION: " + source);
-    log("Action phase: " + currentPhase);
-
-    if (!victim || !victim.parentNode) {
-        log("Victim is already detached.");
-        return;
-    }
-
-    victim.parentNode.removeChild(victim);
-    victimRemovals++;
-
-    log("Victim removed.");
-}
-
-function executeAction() {
-    if (actionExecuted)
-        return;
-
-    actionExecuted = true;
-    actionCalls++;
-
-    log("Executing reentry action.");
-    log("Test variation: " + testNumber);
-
-    if (testNumber === "C") {
-        var victim = getVictim();
-
-        removeVictim("remove and reinsert");
-
-        if (victim) {
-            getContainer().appendChild(victim);
-            victimInsertions++;
-
-            log("Victim reinserted.");
-        }
-
-        return;
-    }
-
-    if (testNumber === "D") {
-        log("D CONTROL: victim was already removed.");
-        return;
-    }
-
-    removeVictim("FontFace.then");
-}
-
-function installHook() {
-    restoreHook();
-
-    getterCalls = 0;
-    actionCalls = 0;
-    actionExecuted = false;
-
-    originalThenDescriptor =
-        Object.getOwnPropertyDescriptor(
-            FontFace.prototype,
-            "then"
-        );
-
-    try {
-        Object.defineProperty(FontFace.prototype, "then", {
-            configurable: true,
-
-            get: function () {
-                if (this !== activeFace) {
-                    if (originalThenDescriptor &&
-                        originalThenDescriptor.get) {
-                        return originalThenDescriptor.get.call(this);
-                    }
-
-                    return originalThenDescriptor ?
-                        originalThenDescriptor.value :
-                        undefined;
-                }
-
-                getterCalls++;
-
-                log("FontFace.then getter reached: " + getterCalls);
-                log("Getter phase: " + currentPhase);
-
-                return function (resolve, reject) {
-                    log("FontFace.then function invoked.");
-                    log("Then phase: " + currentPhase);
-
-                    executeAction();
-
-                    if (typeof resolve === "function")
-                        resolve();
-                };
-            }
-        });
-
-        hookInstalled = true;
-        log("FontFace.then instrumentation installed.");
-
-    } catch (e) {
-        log("Hook installation failed: " + e);
-    }
-}
-
-function resetTest() {
-    restoreHook();
-
-    if (observer) {
-        try {
-            observer.disconnect();
-        } catch (e) {}
-
-        observer = null;
-    }
-
-    var container = getContainer();
-
-    container.innerHTML =
-        '<div id="trigger">REENTRY FONT PAINT TEST</div>' +
-        '<div id="victim">VICTIM LAYER</div>';
-
-    var trigger = getTrigger();
-
-    activeFace = new FontFace(
-        "ReentryFont",
-        'local("Arial")'
-    );
-
-    document.fonts.add(activeFace);
-
-    var selection = window.getSelection();
-    selection.removeAllRanges();
-
-    var range = document.createRange();
-    range.selectNodeContents(trigger);
-    selection.addRange(range);
-
-    getterCalls = 0;
-    actionCalls = 0;
-    victimRemovals = 0;
-    victimInsertions = 0;
-    actionExecuted = false;
-}
-
-function applyVariation(letter) {
-    var container = getContainer();
-    var trigger = getTrigger();
-    var victim = getVictim();
-
-    if (letter === "E") {
-        trigger.style.zIndex = "-1";
-        victim.style.zIndex = "-2";
-        log("Inverted z-index: trigger -1, victim -2.");
-    }
-
-    if (letter === "F") {
-        container.style.isolation = "auto";
-        log("Isolation disabled.");
-    } else {
-        container.style.isolation = "isolate";
-    }
-
-    if (letter === "G") {
-        var style = document.createElement("style");
-
-        style.textContent =
-            "#trigger::selection {" +
-            "color: white;" +
-            "text-shadow: none;" +
-            "}";
-
-        document.head.appendChild(style);
-
-        log("Selection text-shadow disabled.");
-    }
-
-    if (letter === "D") {
-        removeVictim("control: before font operation");
-        actionExecuted = false;
-    }
-}
-
-function finishTest() {
-    currentPhase = "finished";
-
-    log("--------------------------------");
-    log("TEST FINISHED: " + testNumber);
-    log("FontFace getter calls: " + getterCalls);
-    log("Reentry action calls: " + actionCalls);
-    log("Victim removals: " + victimRemovals);
-    log("Victim insertions: " + victimInsertions);
-    log("Victim still attached: " + !!getVictim());
-    log("Font status: " + activeFace.status);
-    log("--------------------------------");
-
-    restoreHook();
-}
-
-function repaint() {
-    var frame = 0;
-
-    function step() {
-        currentPhase = "render-frame-" + frame;
-
-        var trigger = getTrigger();
-
-        if (trigger) {
-            trigger.style.borderColor =
-                (frame & 1) ? "red" : "purple";
-        }
-
-        log("Rendering frame: " + frame);
-
-        frame++;
-
-        if (frame < 60) {
-            requestAnimationFrame(step);
-        } else {
-            setTimeout(finishTest, 500);
-        }
-    }
-
-    requestAnimationFrame(step);
-}
-
-window.runTest = function (letter) {
-    testNumber = letter;
-    currentPhase = "setup";
-
-    resetTest();
-
-    output.textContent = "";
-
-    log("--------------------------------");
-    log("TEST " + letter);
-    log("--------------------------------");
-
-    applyVariation(letter);
-
-    installHook();
-
-    var trigger = getTrigger();
-
-    currentPhase = "initial-layout";
-
-    try {
-        trigger.getBoundingClientRect();
-        getContainer().getBoundingClientRect();
-    } catch (e) {
-        log("Layout measurement error: " + e);
-    }
-
-    currentPhase = "font-operation";
-
-    switch (letter) {
-
-        case "A":
-        case "E":
-        case "F":
-        case "G":
-            log("Starting FontFace.loaded.then()");
-
-            activeFace.loaded.then(function () {
-                log("FontFace.loaded resolved.");
-            });
-
-            break;
-
-        case "B":
-        case "C":
-        case "D":
-            log("Starting document.fonts.load()");
-
-            document.fonts.load(
-                '32px "ReentryFont"',
-                trigger.textContent
-            ).then(function () {
-                log("document.fonts.load() resolved.");
-            });
-
-            break;
-    }
-
-    currentPhase = "waiting-for-render";
-    repaint();
+const status = document.getElementById('status');
+const log = (msg) => { status.textContent += '\n' + msg; console.log(msg); };
+
+if (window.testRunner) testRunner.waitUntilDone();
+
+let finished = false;
+let timer = null;
+const finish = (msg) => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    log(msg);
+    if (window.testRunner) testRunner.notifyDone();
 };
 
-window.addEventListener("beforeunload", restoreHook);
+const root = document.getElementById('root');
+const holder = document.getElementById('holder');
+const text = document.getElementById('t');
 
-})();
+const siblings = [];
+for (let i = 0; i < 64; i++) {
+    const d = document.createElement('div');
+    d.className = 'layer';
+    root.appendChild(d);
+    siblings.push(d);
+}
+
+// Armadilha: se a resolução da promise fizer Get(FontFace, "then"), este getter roda
+// de forma síncrona, no meio da resolução, e remove os irmãos ainda não pintados.
+let trapFired = false;
+Object.defineProperty(FontFace.prototype, 'then', {
+    configurable: true,
+    get() {
+        if (!trapFired) {
+            trapFired = true;
+            log('trap: then lido na resolução, removendo irmãos');
+            siblings.forEach(s => s.remove());
+            document.elementFromPoint(10, 10);
+            holder.getBoundingClientRect();
+        }
+        return undefined;
+    }
+});
+
+getSelection().selectAllChildren(text);
+log('seleção ok: ' + getSelection().toString());
+
+const font = new FontFace('SlowFont', 'local(Helvetica)');
+document.fonts.add(font);
+log('font.status inicial: ' + font.status);
+
+timer = setTimeout(() => finish('FAIL: timeout, font.status=' + font.status + ', trap=' + trapFired), 10000);
+
+font.loaded.then(() => {
+    log('fonte carregada, trap=' + trapFired);
+    requestAnimationFrame(() => requestAnimationFrame(() => finish('PASS')));
+}, (err) => {
+    finish('FAIL: fonte não carregou: ' + err);
+});
 </script>
-
 </body>
 </html>
