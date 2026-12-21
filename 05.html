@@ -3,146 +3,149 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>Canvas Context Lifetime - Async GC</title>
+<title>WebKit RenderLayer Reentrancy</title>
+
+<style>
+@font-face {
+    font-family: ReentryFont;
+    src: local("Arial");
+}
+
+#container {
+    position: relative;
+    isolation: isolate;
+    width: 500px;
+    height: 300px;
+}
+
+#trigger {
+    position: absolute;
+    z-index: -2;
+    left: 10px;
+    top: 10px;
+    width: 400px;
+    font-family: ReentryFont;
+    font-size: 32px;
+}
+
+#victim {
+    position: absolute;
+    z-index: -1;
+    left: 10px;
+    top: 100px;
+    width: 400px;
+    height: 80px;
+    background: red;
+}
+
+::highlight(reentry) {
+    text-shadow: 1ch 0 0 black;
+}
+</style>
 </head>
+
 <body>
 
+<div id="container">
+    <div id="trigger">000000000000000000000000</div>
+    <div id="victim">VICTIM LAYER</div>
+</div>
+
 <pre id="log"></pre>
-<button onclick="runTest()">Run test</button>
 
 <script>
-'use strict';
+(function() {
+    const output = document.getElementById("log");
 
-const output = document.getElementById('log');
-
-function log(message) {
-    output.textContent += message + '\n';
-}
-
-function gc() {
-    function gcRec(n) {
-        if (n < 1)
-            return {};
-        var temp = { i: "ab" + i + (i / 100000) };
-        temp += "foo";
-        gcRec(n - 1);
+    function log(message) {
+        output.textContent += message + "\n";
     }
 
-    for (var i = 0; i < 10000; i++)
-        gcRec(10);
-}
+    log("RenderLayer reentrancy test");
 
-let plainCanvasRefs = [];
-let contextCanvasRefs = [];
-let contextRefs = [];
-
-function createObjects() {
-    for (let i = 0; i < 10; i++) {
-        // Control: canvas without a rendering context.
-        let plain = document.createElement('canvas');
-        document.body.appendChild(plain);
-
-        plainCanvasRefs.push(new WeakRef(plain));
-
-        plain.remove();
-        plain = null;
-
-        // Test: canvas with a 2D rendering context.
-        let canvas = document.createElement('canvas');
-        document.body.appendChild(canvas);
-
-        let context = canvas.getContext('2d');
-
-        if (context) {
-            context.fillRect(0, 0, 10, 10);
-            contextRefs.push(new WeakRef(context));
-        }
-
-        contextCanvasRefs.push(new WeakRef(canvas));
-
-        canvas.remove();
-
-        context = null;
-        canvas = null;
-    }
-}
-
-function countAlive(refs) {
-    let count = 0;
-
-    for (let i = 0; i < refs.length; i++) {
-        if (refs[i].deref())
-            count++;
-    }
-
-    return count;
-}
-
-function runTest() {
-    output.textContent = '';
-
-    if (typeof WeakRef !== 'function') {
-        log('WeakRef: unavailable');
+    if (!window.FontFace) {
+        log("FontFace unavailable");
         return;
     }
 
-    plainCanvasRefs = [];
-    contextCanvasRefs = [];
-    contextRefs = [];
+    if (!window.CSS ||
+        !CSS.highlights ||
+        !window.Highlight) {
+        log("CSS Custom Highlight API unavailable");
+        return;
+    }
 
-    log('STEP 1: Creating test objects');
+    const trigger = document.getElementById("trigger");
+    const victim = document.getElementById("victim");
+    const text = trigger.firstChild;
 
-    createObjects();
+    const range = document.createRange();
+    range.selectNodeContents(trigger);
 
-    log('Plain canvases: ' + plainCanvasRefs.length);
-    log('Context canvases: ' + contextCanvasRefs.length);
-    log('Contexts: ' + contextRefs.length);
+    CSS.highlights.set(
+        "reentry",
+        new Highlight(range)
+    );
 
-    log('');
-    log('STEP 2: All local references released');
-    log('Waiting for separate event-loop tasks...');
+    const face = new FontFace(
+        "ReentryFont",
+        'local("Arial")'
+    );
 
-    let round = 0;
-    const maxRounds = 4;
+    document.fonts.add(face);
 
-    function nextRound() {
-        round++;
+    log("Highlight created");
+    log("FontFace status: " + face.status);
 
-        log('');
-        log('GC pressure round: ' + round);
+    let armed = true;
+    let fired = false;
+    let frames = 0;
 
-        gc();
+    Object.defineProperty(
+        FontFace.prototype,
+        "then",
+        {
+            configurable: true,
 
-        if (round < maxRounds) {
-            setTimeout(nextRound, 100);
+            get: function() {
+                if (armed &&
+                    !fired &&
+                    this.family === "ReentryFont") {
+
+                    fired = true;
+                    armed = false;
+
+                    log("FontFace then getter reached");
+                    log("Removing negative-z sibling");
+
+                    if (victim.parentNode)
+                        victim.parentNode.removeChild(victim);
+                }
+
+                return undefined;
+            }
+        }
+    );
+
+    function repaint() {
+        if (frames >= 120) {
+            log("TEST FINISHED");
+            log("Getter triggered: " + fired);
+            log("Victim exists: " +
+                !!document.getElementById("victim"));
             return;
         }
 
-        // Inspect WeakRefs only after all GC rounds.
-        setTimeout(finishTest, 100);
+        trigger.style.color =
+            frames % 2 ? "blue" : "black";
+
+        frames++;
+
+        requestAnimationFrame(repaint);
     }
 
-    function finishTest() {
-        log('');
-        log('STEP 3: Final WeakRef inspection');
-
-        log('Plain canvases alive: ' +
-            countAlive(plainCanvasRefs));
-
-        log('Context canvases alive: ' +
-            countAlive(contextCanvasRefs));
-
-        log('Contexts alive: ' +
-            countAlive(contextRefs));
-
-        log('');
-        log('TEST FINISHED');
-        log('WeakRef results are not proof of object destruction.');
-        log('GC pressure does not guarantee collection.');
-    }
-
-    setTimeout(nextRound, 100);
-}
+    requestAnimationFrame(repaint);
+})();
 </script>
 
 </body>
