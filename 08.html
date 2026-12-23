@@ -1,35 +1,558 @@
 <!DOCTYPE html>
-<html lang="pt-BR">
+<html>
 <head>
 <meta charset="utf-8">
-<title>Reentrância WorkerDedicatedRunLoop (commit 416954c)</title>
-<style>
-  body { font-family: sans-serif; font-size: 18px; margin: 16px; }
-  button { font-size: 18px; margin: 4px; padding: 8px 14px; }
-  input { font-size: 16px; }
-  #log { white-space: pre-wrap; border: 1px solid #888; padding: 8px; min-height: 240px; margin-top: 12px; font-family: monospace; font-size: 15px; }
-</style>
+<title>Worker RunLoop Reentrancy Test 24 </title>
 </head>
 <body>
-<p>Harness de reentrância para o commit 416954c. Cada botão roda uma variante num worker.</p>
-
-<div>
-  <button data-variant="importScripts">importScripts (síncrono)</button>
-  <button data-variant="syncXHR">XHR síncrono</button>
-  <button data-variant="fontFace">FontFace.load (async, controle)</button>
-  <button id="all">Rodar todas</button>
-</div>
+<p>WorkerDedicatedRunLoop::runInMode — reentrancy probes</p>
+<p>Target commit: 416954cc18ff0269c4783a7d76b3d18ecfec2517</p>
+<p>Tests run independently in Dedicated Workers. WebAssembly is not used.</p>
 
 <p>
-  Fonte do FontFace: <input id="fontSrc" value='local("Helvetica")' size="30">
+  slow.js URL:
+  <input id="slowURL" type="text" size="75">
 </p>
 <p>
-  Rodadas: <input id="rounds" type="number" value="6" style="width:70px">
-  Delay (ms): <input id="delay" type="number" value="800" style="width:90px">
+  Ahem.woff URL:
+  <input id="fontURL" type="text" size="75">
+</p>
+<p>
+  Rounds (1–4):
+  <input id="rounds" type="number" min="1" max="4" value="1">
 </p>
 
-<div id="log"></div>
+<p>
+  <button id="runAll">Run all variations</button>
+  <button id="runXHR">1. Synchronous XHR</button>
+  <button id="runImport">2. importScripts()</button>
+  <button id="runHelvetica">3a. FontFace local Helvetica</button>
+  <button id="runMissing">3b. FontFace local nonexistent</button>
+  <button id="runAhem">3c. FontFace resources/Ahem.woff</button>
+  <button id="runModule">4. Module loading</button>
+  <button id="clear">Clear log</button>
+</p>
 
-<script src="reentrancy-page.js"></script>
+<pre id="log"></pre>
+
+<script>
+(function () {
+    "use strict";
+
+    var logElement = document.getElementById("log");
+    var slowInput = document.getElementById("slowURL");
+    var fontInput = document.getElementById("fontURL");
+    var roundsInput = document.getElementById("rounds");
+    var buttons = Array.prototype.slice.call(document.getElementsByTagName("button"));
+    var running = false;
+
+    var defaultSlowURL = new URL("resources/slow24.js", window.location.href).href;
+    var defaultFontURL = new URL("resources/Ahem.woff", window.location.href).href;
+    slowInput.value = defaultSlowURL;
+    fontInput.value = defaultFontURL;
+
+    function log(message) {
+        logElement.textContent += message + "\n";
+    }
+
+    function setRunning(value) {
+        var i;
+        running = value;
+        for (i = 0; i < buttons.length; ++i) {
+            if (buttons[i].id !== "clear")
+                buttons[i].disabled = value;
+        }
+    }
+
+    function getRounds() {
+        var value = parseInt(roundsInput.value, 10);
+        if (!isFinite(value) || value < 1)
+            value = 1;
+        if (value > 4)
+            value = 4;
+        return value;
+    }
+
+    function addCacheBuster(url, round) {
+        var separator = url.indexOf("?") === -1 ? "?" : "&";
+        return url + separator + "_wkprobe=" + new Date().getTime() + "_" + round + "_" + Math.floor(Math.random() * 1000000);
+    }
+
+    function workerBody() {
+        return String.raw`
+"use strict";
+
+var operationActive = false;
+var registry = null;
+var callbacksTotal = 0;
+var callbacksDuring = 0;
+var callbacksAfter = 0;
+var microtasksTotal = 0;
+var microtasksDuring = 0;
+var finalizationSupported = typeof FinalizationRegistry === "function";
+var fontFaceSupported = typeof FontFace === "function";
+var xhrSupported = typeof XMLHttpRequest === "function";
+var importScriptsSupported = typeof importScripts === "function";
+
+if (finalizationSupported) {
+    registry = new FinalizationRegistry(function () {
+        callbacksTotal++;
+        if (operationActive)
+            callbacksDuring++;
+        else
+            callbacksAfter++;
+    });
+}
+
+function dropTargets(count) {
+    if (!registry)
+        return;
+    for (var i = 0; i < count; ++i) {
+        (function (value) {
+            var target = { i: value, pad: [value, value, value, value, value, value, value, value] };
+            registry.register(target, value);
+        })(i);
+    }
+}
+
+function churnHeap(iterations) {
+    var sink = null;
+    for (var i = 0; i < iterations; ++i)
+        sink = { i: i, a: [i, i + 1, i + 2], s: "temporary-garbage" };
+    sink = null;
+}
+
+// The recursive GC-pressure helper used in the PS4 WebKit tests.
+function ps4GCPressure() {
+    function gcRec(n) {
+        if (n < 1)
+            return {};
+        var temp = { i: "ab" + i + (i / 100000) };
+        temp += "foo";
+        gcRec(n - 1);
+    }
+    for (var i = 0; i < 10000; ++i)
+        gcRec(10);
+}
+
+function prepareForOperation() {
+    dropTargets(64);
+    churnHeap(200000);
+    ps4GCPressure();
+}
+
+function cacheBusted(url, round) {
+    var separator = url.indexOf("?") === -1 ? "?" : "&";
+    return url + separator + "_wkprobe=" + new Date().getTime() + "_" + round + "_" + Math.floor(Math.random() * 1000000);
+}
+
+function errorText(error) {
+    return error && error.message ? error.message : String(error);
+}
+
+function queueMicrotaskProbe() {
+    if (typeof Promise !== "function")
+        return;
+    Promise.resolve().then(function () {
+        microtasksTotal++;
+        if (operationActive)
+            microtasksDuring++;
+    });
+}
+
+function sendDone(config, results) {
+    // Allow any cleanup jobs queued immediately after the final operation to run.
+    setTimeout(function () {
+        postMessage({
+            type: "done",
+            action: config.action,
+            fontSource: config.fontSource || "",
+            results: results,
+            finalizationSupported: finalizationSupported,
+            fontFaceSupported: fontFaceSupported,
+            xhrSupported: xhrSupported,
+            importScriptsSupported: importScriptsSupported,
+            callbacksTotal: callbacksTotal,
+            callbacksDuring: callbacksDuring,
+            callbacksAfter: callbacksAfter,
+            microtasksTotal: microtasksTotal,
+            microtasksDuring: microtasksDuring
+        });
+    }, 1000);
+}
+
+function runProbe(config) {
+    var rounds = Math.max(1, Math.min(4, Number(config.rounds) || 1));
+    var results = [];
+    var round = 0;
+
+    function nextRound() {
+        if (round >= rounds) {
+            sendDone(config, results);
+            return;
+        }
+
+        prepareForOperation();
+        var currentRound = round++;
+        var started = new Date().getTime();
+        var url = cacheBusted(config.slowURL, currentRound);
+        var outcome = "completed";
+        var detail = "";
+
+        if (config.action === "xhr") {
+            if (!xhrSupported) {
+                outcome = "XMLHttpRequest unavailable in this Worker";
+                results.push({ round: currentRound + 1, durationMs: 0, outcome: outcome, detail: detail });
+                setTimeout(nextRound, 0);
+                return;
+            }
+
+            queueMicrotaskProbe();
+            operationActive = true;
+            try {
+                var xhr = new XMLHttpRequest();
+                xhr.open("GET", url, false);
+                xhr.send(null);
+                outcome = "Synchronous XHR returned; HTTP status=" + xhr.status;
+                if (xhr.status !== 200)
+                    detail = "Unexpected HTTP status";
+                xhr = null;
+            } catch (error) {
+                outcome = "Synchronous XHR threw";
+                detail = errorText(error);
+            } finally {
+                operationActive = false;
+            }
+            results.push({ round: currentRound + 1, durationMs: new Date().getTime() - started, outcome: outcome, detail: detail });
+            setTimeout(nextRound, 0);
+            return;
+        }
+
+        if (config.action === "importScripts") {
+            if (!importScriptsSupported) {
+                outcome = "importScripts unavailable in this Worker";
+                results.push({ round: currentRound + 1, durationMs: 0, outcome: outcome, detail: detail });
+                setTimeout(nextRound, 0);
+                return;
+            }
+
+            queueMicrotaskProbe();
+            operationActive = true;
+            try {
+                importScripts(url);
+                outcome = "importScripts returned";
+            } catch (error) {
+                outcome = "importScripts threw";
+                detail = errorText(error);
+            } finally {
+                operationActive = false;
+            }
+            results.push({ round: currentRound + 1, durationMs: new Date().getTime() - started, outcome: outcome, detail: detail });
+            setTimeout(nextRound, 0);
+            return;
+        }
+
+        if (config.action === "font") {
+            if (!fontFaceSupported) {
+                outcome = "FontFace unavailable in this Worker";
+                results.push({ round: currentRound + 1, durationMs: 0, outcome: outcome, detail: detail });
+                setTimeout(nextRound, 0);
+                return;
+            }
+
+            var source = config.fontSource;
+            if (source === "ahem")
+                source = 'url("' + cacheBusted(config.fontURL, currentRound) + '")';
+
+            queueMicrotaskProbe();
+            var fontPromise = null;
+            var face = null;
+            operationActive = true;
+            try {
+                face = new FontFace("WKRunLoopProbe" + currentRound, source);
+                if (self.fonts && typeof self.fonts.add === "function")
+                    self.fonts.add(face);
+                // Keep the active interval around the native load() call only.
+                // The later Promise settlement is asynchronous and is not itself
+                // evidence of nested-run-loop reentrancy.
+                fontPromise = face.load();
+                outcome = "FontFace.load() returned a Promise; initial status=" + face.status;
+            } catch (error) {
+                outcome = "FontFace construction/load threw";
+                detail = errorText(error);
+            } finally {
+                operationActive = false;
+            }
+
+            if (!fontPromise) {
+                results.push({ round: currentRound + 1, durationMs: new Date().getTime() - started, outcome: outcome, detail: detail });
+                setTimeout(nextRound, 0);
+                return;
+            }
+
+            (function (roundNumber, roundStarted, currentFace, initialOutcome) {
+                Promise.resolve(fontPromise).then(function () {
+                    results.push({
+                        round: roundNumber,
+                        durationMs: new Date().getTime() - roundStarted,
+                        outcome: initialOutcome + "; load resolved; status=" + currentFace.status,
+                        detail: ""
+                    });
+                    setTimeout(nextRound, 0);
+                }, function (error) {
+                    results.push({
+                        round: roundNumber,
+                        durationMs: new Date().getTime() - roundStarted,
+                        outcome: initialOutcome + "; load rejected; status=" + currentFace.status,
+                        detail: errorText(error)
+                    });
+                    setTimeout(nextRound, 0);
+                });
+            })(currentRound + 1, started, face, outcome);
+            return;
+        }
+
+        if (config.action === "module") {
+            if (typeof moduleImport !== "function") {
+                outcome = "dynamic import unavailable in this Worker";
+                results.push({ round: currentRound + 1, durationMs: 0, outcome: outcome, detail: detail });
+                setTimeout(nextRound, 0);
+                return;
+            }
+
+            queueMicrotaskProbe();
+            var modulePromise = null;
+            operationActive = true;
+            try {
+                modulePromise = moduleImport(url);
+                outcome = "dynamic import() started";
+            } catch (error) {
+                outcome = "dynamic import() threw";
+                detail = errorText(error);
+            } finally {
+                operationActive = false;
+            }
+
+            if (!modulePromise) {
+                results.push({ round: currentRound + 1, durationMs: new Date().getTime() - started, outcome: outcome, detail: detail });
+                setTimeout(nextRound, 0);
+                return;
+            }
+
+            Promise.resolve(modulePromise).then(function () {
+                results.push({ round: currentRound + 1, durationMs: new Date().getTime() - started, outcome: outcome + "; module resolved", detail: "" });
+                setTimeout(nextRound, 0);
+            }, function (error) {
+                results.push({ round: currentRound + 1, durationMs: new Date().getTime() - started, outcome: outcome + "; module rejected", detail: errorText(error) });
+                setTimeout(nextRound, 0);
+            });
+            return;
+        }
+
+        results.push({ round: currentRound + 1, durationMs: 0, outcome: "Unknown action", detail: String(config.action) });
+        setTimeout(nextRound, 0);
+    }
+
+    nextRound();
+}
+
+self.onmessage = function (event) {
+    try {
+        runProbe(event.data || {});
+    } catch (error) {
+        postMessage({ type: "fatal", message: errorText(error) });
+    }
+};
+`;
+    }
+
+    function makeWorkerSource(isModule) {
+        var prefix;
+        if (isModule)
+            prefix = 'var moduleImport = function (url) { return import(url); };\n';
+        else
+            prefix = 'var moduleImport = null;\n';
+        return prefix + workerBody();
+    }
+
+    function validateURLs() {
+        var slowURL = new URL(slowInput.value, window.location.href);
+        var fontURL = new URL(fontInput.value, window.location.href);
+        if (slowURL.protocol !== "https:" && slowURL.protocol !== "http:")
+            throw new Error("slow.js precisa usar HTTP ou HTTPS.");
+        if (fontURL.protocol !== "https:" && fontURL.protocol !== "http:")
+            throw new Error("Ahem.woff precisa usar HTTP ou HTTPS.");
+        if (slowURL.origin !== window.location.origin)
+            throw new Error("Use slow.js na mesma origem do HTML para este teste.");
+        if (fontURL.origin !== window.location.origin)
+            throw new Error("Use Ahem.woff na mesma origem do HTML para este teste.");
+        return { slowURL: slowURL.href, fontURL: fontURL.href };
+    }
+
+    function runOne(action, isModule, fontSource) {
+        return new Promise(function (resolve) {
+            var urls;
+            try {
+                urls = validateURLs();
+            } catch (error) {
+                log("CONFIG ERROR: " + error.message);
+                resolve(false);
+                return;
+            }
+
+            var source = makeWorkerSource(!!isModule);
+            var workerBlob = new Blob([source], { type: "application/javascript" });
+            var workerURL = URL.createObjectURL(workerBlob);
+            var worker = null;
+            var finished = false;
+            var watchdog = null;
+
+            function finish(result) {
+                if (finished)
+                    return;
+                finished = true;
+                if (watchdog)
+                    clearTimeout(watchdog);
+                try {
+                    if (worker)
+                        worker.terminate();
+                } catch (ignore) { }
+                try {
+                    URL.revokeObjectURL(workerURL);
+                } catch (ignore2) { }
+                resolve(result);
+            }
+
+            try {
+                if (isModule)
+                    worker = new Worker(workerURL, { type: "module" });
+                else
+                    worker = new Worker(workerURL);
+            } catch (error) {
+                log(action + ": Worker creation failed: " + errorText(error));
+                finish(false);
+                return;
+            }
+
+            worker.onmessage = function (event) {
+                var data = event.data || {};
+                if (data.type === "fatal") {
+                    log(action + " FATAL: " + data.message);
+                    finish(false);
+                    return;
+                }
+                if (data.type !== "done")
+                    return;
+
+                if (!data.finalizationSupported)
+                    log(action + ": FinalizationRegistry unavailable; finalizer detector disabled.");
+                if (action === "font" && !data.fontFaceSupported)
+                    log(action + ": FontFace unavailable in Worker.");
+
+                for (var i = 0; i < data.results.length; ++i) {
+                    var result = data.results[i];
+                    var line = action;
+                    if (data.fontSource)
+                        line += " [" + data.fontSource + "]";
+                    line += " round " + result.round + ": " + result.outcome + "; " + result.durationMs + " ms";
+                    if (result.detail)
+                        line += " | " + result.detail;
+                    log(line);
+                }
+
+                log(action + ": FinalizationRegistry callbacks total=" + data.callbacksTotal +
+                    ", during native call=" + data.callbacksDuring +
+                    ", after=" + data.callbacksAfter);
+                log(action + ": Promise reactions total=" + data.microtasksTotal +
+                    ", during native call=" + data.microtasksDuring);
+
+                if (action === "module") {
+                    log("MODULE PATH: module loading is an allowed-event-loop-tasks mode in the commit; this is a control path, not an expected private-mode violation.");
+                } else if (data.callbacksDuring > 0 || data.microtasksDuring > 0) {
+                    log("OBSERVATION: JavaScript ran inside the synchronous/native-call interval. This is a reentrancy signal, not proof of UAF by itself.");
+                } else if (data.finalizationSupported) {
+                    log("No callback observed inside the native-call interval. The result is inconclusive because GC/finalization timing is nondeterministic.");
+                }
+                finish(true);
+            };
+
+            worker.onerror = function (event) {
+                log(action + " WORKER ERROR: " + (event.message || "unknown worker error"));
+                finish(false);
+            };
+
+            watchdog = setTimeout(function () {
+                log(action + ": 90-second timeout; worker terminated.");
+                finish(false);
+            }, 90000);
+
+            log("START: " + action + (fontSource ? " [" + fontSource + "]" : ""));
+            worker.postMessage({
+                action: action,
+                rounds: getRounds(),
+                slowURL: urls.slowURL,
+                fontURL: urls.fontURL,
+                fontSource: fontSource || ""
+            });
+        });
+    }
+
+    function runSequence(items) {
+        if (running)
+            return;
+        setRunning(true);
+        var index = 0;
+        function next() {
+            if (index >= items.length) {
+                log("SEQUENCE COMPLETE");
+                setRunning(false);
+                return;
+            }
+            var item = items[index++];
+            runOne(item.action, item.module, item.fontSource).then(next);
+        }
+        next();
+    }
+
+    document.getElementById("runXHR").onclick = function () {
+        runSequence([{ action: "xhr" }]);
+    };
+    document.getElementById("runImport").onclick = function () {
+        runSequence([{ action: "importScripts" }]);
+    };
+    document.getElementById("runHelvetica").onclick = function () {
+        runSequence([{ action: "font", fontSource: 'local("Helvetica")' }]);
+    };
+    document.getElementById("runMissing").onclick = function () {
+        runSequence([{ action: "font", fontSource: 'local("nonexistent")' }]);
+    };
+    document.getElementById("runAhem").onclick = function () {
+        runSequence([{ action: "font", fontSource: "ahem" }]);
+    };
+    document.getElementById("runModule").onclick = function () {
+        runSequence([{ action: "module", module: true }]);
+    };
+    document.getElementById("runAll").onclick = function () {
+        runSequence([
+            { action: "xhr" },
+            { action: "importScripts" },
+            { action: "font", fontSource: 'local("Helvetica")' },
+            { action: "font", fontSource: 'local("nonexistent")' },
+            { action: "font", fontSource: "ahem" },
+            { action: "module", module: true }
+        ]);
+    };
+    document.getElementById("clear").onclick = function () {
+        if (!running)
+            logElement.textContent = "";
+    };
+
+    log("Ready.");
+    log("slow.js: " + defaultSlowURL);
+    log("Ahem.woff default: " + defaultFontURL);
+    log("Required on GitHub Pages: /slow.js and /resources/Ahem.woff");
+    log("WebAssembly is not used.");
+})();
+</script>
 </body>
 </html>
