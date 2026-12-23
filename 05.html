@@ -517,4 +517,165 @@ self.onmessage = function (event) {
                 finished = true;
                 if (watchdog) clearTimeout(watchdog);
                 try { if (worker) worker.terminate(); } catch (ignore) { }
-                try
+                try { URL.revokeObjectURL(workerURL); } catch (ignore2) { }
+                resolve(result);
+            }
+
+            try {
+                if (isModule) worker = new Worker(workerURL, { type: "module" });
+                else worker = new Worker(workerURL);
+            } catch (error) {
+                log(action + ": Worker creation failed: " + errorText(error));
+                finish(false);
+                return;
+            }
+
+            worker.onmessage = function (event) {
+                var data = event.data || {};
+                if (data.type === "fatal") {
+                    log(action + " FATAL: " + data.message);
+                    finish(false);
+                    return;
+                }
+                if (data.type !== "done") return;
+
+                if (!data.finalizationSupported)
+                    log(action + ": FinalizationRegistry unavailable; finalizer detector disabled.");
+                if (action === "font" && !data.fontFaceSupported)
+                    log(action + ": FontFace unavailable in Worker.");
+                if (action === "font" && !data.fontsSetSupported)
+                    log(action + ": self.fonts (FontFaceSet) unavailable in Worker — FontFaceSet mutation disabled.");
+
+                for (var i = 0; i < data.results.length; ++i) {
+                    var result = data.results[i];
+                    var line = action;
+                    if (data.fontSource) line += " [" + data.fontSource + "]";
+                    line += " round " + result.round + ": " + result.outcome + "; " + result.durationMs + " ms";
+                    if (result.detail) line += " | " + result.detail;
+                    log(line);
+                }
+
+                log(action + ": FinalizationRegistry total=" + data.callbacksTotal +
+                    " [before=" + (data.callbacksBefore || 0) +
+                    ", during=" + data.callbacksDuring +
+                    ", after=" + data.callbacksAfter + "]");
+                log(action + ": Microtask reactions total=" + data.microtasksTotal +
+                    " [before=" + (data.microtasksBefore || 0) +
+                    ", during=" + data.microtasksDuring +
+                    ", after=" + (data.microtasksAfter || 0) + "]");
+                log(action + ": Timers fired total=" + data.timerFiredTotal +
+                    " [during=" + data.timerFiredDuring +
+                    ", after=" + data.timerFiredAfter + "]");
+                log(action + ": Font events total=" + data.eventsTotal +
+                    " [during=" + data.eventsDuring +
+                    ", after=" + data.eventsAfter + "]");
+                log(action + ": then-getter hits=" + data.thenGetterHits +
+                    " [during=" + data.thenGetterDuring +
+                    ", after=" + data.thenGetterAfter + "]" +
+                    (data.thenGetterInstalled ? "" : " (not installed)"));
+
+                var reentrant = (data.timerFiredDuring > 0) ||
+                                (data.eventsDuring > 0) ||
+                                (data.thenGetterDuring > 0) ||
+                                (data.microtasksDuring > 0) ||
+                                (data.callbacksDuring > 0);
+
+                if (action === "module") {
+                    log("MODULE PATH: module loading is an allowed-event-loop-tasks mode in the commit; this is a control path, not an expected private-mode violation.");
+                } else if (reentrant) {
+                    log("OBSERVATION: JS ran inside the synchronous/native-call interval (during>0). Reentrancy signal — not by itself UAF proof.");
+                } else if (data.finalizationSupported) {
+                    log("No callback observed inside the native-call interval. Inconclusive: GC/finalization timing is nondeterministic; microtask during=0 is expected for truly blocking calls.");
+                }
+                finish(true);
+            };
+
+            worker.onerror = function (event) {
+                log(action + " WORKER ERROR: " + (event.message || "unknown worker error"));
+                finish(false);
+            };
+
+            watchdog = setTimeout(function () {
+                log(action + ": 180-second timeout; worker terminated.");
+                finish(false);
+            }, 180000);
+
+            log("START: " + action + (fontSource ? " [" + fontSource + "]" : ""));
+            worker.postMessage({
+                action: action,
+                rounds: getRounds(),
+                slowURL: urls.slowURL,
+                fontURL: urls.fontURL,
+                fontSource: fontSource,
+                thenGetter: item.thenGetter !== undefined ? item.thenGetter : optThen.checked,
+                scheduleTimer: optTimer.checked,
+                aggressiveClose: item.aggressiveClose !== undefined ? item.aggressiveClose : optClose.checked
+            });
+        });
+    }
+
+    function runSequence(items) {
+        if (running) return;
+        setRunning(true);
+        var index = 0;
+        function next() {
+            if (index >= items.length) {
+                log("SEQUENCE COMPLETE");
+                setRunning(false);
+                return;
+            }
+            var item = items[index++];
+            runOne(item).then(next);
+        }
+        next();
+    }
+
+    document.getElementById("runXHR").onclick = function () {
+        runSequence([{ action: "xhr" }]);
+    };
+    document.getElementById("runImport").onclick = function () {
+        runSequence([{ action: "importScripts" }]);
+    };
+    document.getElementById("runHelvetica").onclick = function () {
+        runSequence([{ action: "font", fontSource: 'local("Helvetica")' }]);
+    };
+    document.getElementById("runMissing").onclick = function () {
+        runSequence([{ action: "font", fontSource: 'local("nonexistent")' }]);
+    };
+    document.getElementById("runAhem").onclick = function () {
+        runSequence([{ action: "font", fontSource: "ahem" }]);
+    };
+    document.getElementById("runFontData").onclick = function () {
+        runSequence([{ action: "font", fontSource: 'url("data:font/woff;base64,AAAA")' }]);
+    };
+    document.getElementById("runFontThen").onclick = function () {
+        runSequence([{ action: "font", fontSource: 'local("Helvetica")', thenGetter: true, aggressiveClose: true }]);
+    };
+    document.getElementById("runModule").onclick = function () {
+        runSequence([{ action: "module", module: true }]);
+    };
+    document.getElementById("runAll").onclick = function () {
+        runSequence([
+            { action: "xhr" },
+            { action: "importScripts" },
+            { action: "font", fontSource: 'local("Helvetica")' },
+            { action: "font", fontSource: 'local("nonexistent")' },
+            { action: "font", fontSource: "ahem" },
+            { action: "font", fontSource: 'url("data:font/woff;base64,AAAA")' },
+            { action: "font", fontSource: 'local("Helvetica")', thenGetter: true, aggressiveClose: true },
+            { action: "module", module: true }
+        ]);
+    };
+    document.getElementById("clear").onclick = function () {
+        if (!running) logElement.textContent = "";
+    };
+
+    log("Ready.");
+    log("slow.js: " + defaultSlowURL);
+    log("Ahem.woff default: " + defaultFontURL);
+    log("Required on GitHub Pages: /slow.js and /resources/Ahem.woff");
+    log("WebAssembly is not used.");
+})();
+</script>
+</body>
+</html>
