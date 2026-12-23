@@ -35,7 +35,7 @@ onmessage = function (event) {
 
         ++inSyncLoad;
         try {
-            importScripts("/resources/slow-script.pl?delay=" + delay + "&round=" + round);
+            importScripts("slow-script.pl?delay=" + delay + "&round=" + round);
         } catch (e) {
         } finally {
             --inSyncLoad;
