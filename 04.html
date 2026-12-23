@@ -1,154 +1,116 @@
 <!DOCTYPE html>
-<html lang="pt-BR">
+<html>
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sonda DOM - exposabilidade da tabela + aria-owns</title>
-<style>
-body { font-family: sans-serif; margin: 10px; font-size: 16px; color: #111; background: #fff; }
-button { font-size: 16px; padding: 10px 14px; margin: 6px 6px 6px 0; }
-input { font-size: 16px; width: 80px; }
-pre { background: #f2f2f2; padding: 8px; min-height: 200px; white-space: pre-wrap; font-size: 13px; }
-#estado { font-weight: bold; }
-</style>
+<script src="resources/accessibility-helper.js"></script>
+<script src="resources/js-test.js"></script>
 </head>
 <body>
-<h3>Sonda DOM - flip de exposabilidade + aria-owns</h3>
-<p>Somente DOM. Sem testRunner e sem accessibilityController. Rode <b>um</b> controle por carga da página e recarregue entre eles.</p>
-<p id="estado">verificando execução anterior...</p>
-<p>Repetições: <input id="reps" type="number" value="24" min="1" max="200"></p>
-<div>
-  <button data-ctrl="A">A - completo</button>
-  <button data-ctrl="C1">C1 - sem aria-owns</button>
-  <button data-ctrl="C2">C2 - sem flip de role</button>
-  <button id="btnLimpar">Limpar registro</button>
-</div>
-<pre id="log"></pre>
 
 <script>
-(function () {
-  var KEY = 'sonda_exposable_v1';
-  var CONTROLES = {
-    A:  { owner: true,  flip: true,  nome: 'completo (aria-owns + flip de role)' },
-    C1: { owner: false, flip: true,  nome: 'controle sem aria-owns' },
-    C2: { owner: true,  flip: false, nome: 'controle sem flip de role' }
-  };
+var output = "This test ensures we don't crash when asking a radio button for its linked objects causes its radio group's accessibility children to be cleared while they are being iterated.\n\n";
 
-  var estadoEl = document.getElementById('estado');
-  var logEl = document.getElementById('log');
-  var repsEl = document.getElementById('reps');
-  var botoes = document.querySelectorAll('button[data-ctrl]');
+// Asking a radio button for its linked objects walks its radio group's children
+// (AXCoreObject::appendRadioButtonDescendants). Descending into a dirty descendant rebuilds it, and
+// that rebuild re-inserts the group it aria-owns, which clears the group's children while the walk
+// over them is still in progress.
+//
+// rowIndexRange() is the iOS-family entry point (-[WebAccessibilityObjectWrapper
+// accessibilityRowRange] asks a radio button for its linked objects), and linkedUIElementAtIndex()
+// is the macOS one (AXLinkedUIElements).
+//
+// Each attempt builds:
+//   <div id="g" role="radiogroup" aria-owns="e d"> <div id="b" role="radio"></div> </div>
+//   <div id="x" role="group"></div>
+//   <div id="d" role="group"> <div id="e" role="group"> <div id="z" role="group"></div> </div> </div>
+// After the first accessibility build, g's children are [b, e, d]. Then z is made to aria-own g: the
+// synchronous add is cycle-rejected but dirties the relations, and on the next relations rebuild the
+// hash order decides whether "z owns g" is accepted before "g owns e d" is rejected. When it is, z
+// goes dirty and g is left clean with stale children, so the walk b -> g -> e -> z rebuilds z, which
+// re-inserts g and clears it mid-walk. Whether the relations rebuild happens in the problematic
+// order depends on hash iteration order, so try several times with fresh elements.
+function createElement(tag, attributes) {
+    const element = document.createElement(tag);
+    for (const name in attributes)
+        element.setAttribute(name, attributes[name]);
+    return element;
+}
 
-  function log(msg) { logEl.textContent += msg + '\n'; }
-  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
-
-  // Gravação síncrona: se a página travar, o último registro fica salvo.
-  function salvar(obj) {
-    try { localStorage.setItem(KEY, JSON.stringify(obj)); } catch (e) {}
-  }
-  function carregar() {
-    try { return JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) { return null; }
-  }
-
-  function mostrarEstadoAnterior() {
-    var a = carregar();
-    if (!a) { estadoEl.textContent = 'Nenhum registro anterior.'; return; }
-    if (a.status === 'rodando') {
-      estadoEl.textContent = 'Interrompido em ' + a.ctrl + ' (' + a.nome + '), iteração ' + a.i +
-        ' de ' + a.total + ', etapa "' + a.etapa + '". Se você não recarregou a página manualmente, isso é sinal de crash.';
-    } else if (a.status === 'concluido') {
-      estadoEl.textContent = 'Último controle concluído: ' + a.ctrl + ' (' + a.total + ' iterações) em ' + a.hora + '. Sem crash.';
+function build(i) {
+    // Which of "z owns g" and "g owns e d" the relations rebuild accepts depends on the iteration
+    // order of the set of elements with relation attributes, so vary how many elements are in that
+    // set per attempt.
+    const fillers = [];
+    for (let k = 0; k < i % 8; k++) {
+        const filler = createElement("div", { role: "group", "aria-owns": "no-such-id" });
+        document.body.appendChild(filler);
+        fillers.push(filler);
     }
-  }
 
-  function criarElemento(tag, attrs) {
-    var el = document.createElement(tag);
-    for (var k in attrs) el.setAttribute(k, attrs[k]);
-    return el;
-  }
+    const g = createElement("div", { id: `g${i}`, role: "radiogroup", "aria-owns": `e${i} d${i}` });
+    const b = createElement("div", { id: `b${i}`, role: "radio", "aria-checked": "false" });
+    b.textContent = "r";
+    g.appendChild(b);
 
-  // Mesma estrutura do teste 05: linha com aria-owns="e", e fora da tabela contendo z.
-  function construir(i) {
-    var grid = criarElemento('div', { id: 'grid' + i, role: 'grid' });
-    for (var r = 0; r < 3; r++) {
-      var row = criarElemento('div', { role: 'row' });
-      if (!r) {
-        row.id = 'row' + i;
-        row.setAttribute('aria-owns', 'e' + i);
-      }
-      var cell = criarElemento('span', { role: 'gridcell' });
-      cell.textContent = 'Cell';
-      row.appendChild(cell);
-      grid.appendChild(row);
-    }
-    var d = criarElemento('div', { id: 'd' + i });
-    var e = criarElemento('div', { id: 'e' + i, role: 'none' });
-    var z = criarElemento('div', { id: 'z' + i, role: 'none' });
-    e.appendChild(z);
+    const x = createElement("div", { id: `x${i}`, role: "group" });
+    const d = createElement("div", { id: `d${i}`, role: "group" });
+    const e = createElement("div", { id: `e${i}`, role: "group" });
+    e.appendChild(createElement("div", { id: `z${i}`, role: "group" }));
     d.appendChild(e);
-    document.body.appendChild(grid);
+
+    document.body.appendChild(g);
+    document.body.appendChild(x);
     document.body.appendChild(d);
-    return { grid: grid, d: d, z: z };
-  }
+    return { g, x, d, fillers };
+}
 
-  async function executar(ctrlId) {
-    var c = CONTROLES[ctrlId];
-    var total = Math.max(1, Math.min(200, parseInt(repsEl.value, 10) || 24));
-    botoes.forEach(function (b) { b.disabled = true; });
-    logEl.textContent = '';
-    log('Controle ' + ctrlId + ': ' + c.nome + ' | ' + total + ' iterações');
-    log('Se houver crash, a página para e o registro fica salvo.');
+function cleanup({ g, x, d, fillers }) {
+    g.remove();
+    x.remove();
+    d.remove();
+    for (const filler of fillers)
+        filler.remove();
+}
 
-    for (var i = 0; i < total; i++) {
-      var etapa = 'construir';
-      salvar({ status: 'rodando', ctrl: ctrlId, nome: c.nome, i: i, total: total, etapa: etapa });
-      var el = construir(i);
-      await sleep(50);
 
-      if (c.owner) {
-        etapa = 'aria-owns';
-        salvar({ status: 'rodando', ctrl: ctrlId, nome: c.nome, i: i, total: total, etapa: etapa });
-        el.z.setAttribute('aria-owns', 'grid' + i);
-      }
 
-      etapa = 'sujar-fora';
-      salvar({ status: 'rodando', ctrl: ctrlId, nome: c.nome, i: i, total: total, etapa: etapa });
-      el.d.appendChild(document.createElement('div'));
-      await sleep(100);
+    setTimeout(async function() {
+        accessibilityController.rootElement;
+        await sleep(50);
 
-      if (c.flip) {
-        etapa = 'flip-role';
-        salvar({ status: 'rodando', ctrl: ctrlId, nome: c.nome, i: i, total: total, etapa: etapa });
-        el.grid.setAttribute('role', 'none');
-      }
-      await sleep(150);
+        for (let i = 0; i < 24; i++) {
+            const elements = build(i);
+            await sleep(60);
 
-      etapa = 'limpeza';
-      salvar({ status: 'rodando', ctrl: ctrlId, nome: c.nome, i: i, total: total, etapa: etapa });
-      void document.body.offsetHeight;
-      el.grid.remove();
-      el.d.remove();
-      await sleep(30);
+            // Build the accessibility tree through the group, so the group is clean with children
+            // [b, e, d].
+            const axB = accessibilityController.accessibleElementById(`b${i}`);
+            if (!axB) {
+                cleanup(elements);
+                continue;
+            }
+            axB.rowIndexRange();
+            axB.linkedUIElementAtIndex(0);
+            await sleep(60);
 
-      log('[' + i + '] ok');
-    }
+            // Make a descendant of the group's owned subtree own the group, then dirty an unrelated
+            // subtree so that the relations rebuild happens.
+            document.getElementById(`z${i}`).setAttribute("aria-owns", `g${i}`);
+            elements.x.appendChild(document.createElement("div"));
+            await sleep(120);
 
-    salvar({ status: 'concluido', ctrl: ctrlId, nome: c.nome, total: total, hora: new Date().toLocaleTimeString() });
-    estadoEl.textContent = 'Controle ' + ctrlId + ' concluído sem crash. Recarregue antes de rodar outro controle.';
-    log('Concluído. Sem crash não prova ausência de bug: o UAF pode não derrubar a página.');
-  }
+            // Walk the group's children from the radio button.
+            axB.rowIndexRange();
+            axB.linkedUIElementAtIndex(0);
+            await sleep(30);
 
-  botoes.forEach(function (b) {
-    b.addEventListener('click', function () { executar(b.getAttribute('data-ctrl')); });
-  });
+            cleanup(elements);
+        }
 
-  document.getElementById('btnLimpar').addEventListener('click', function () {
-    try { localStorage.removeItem(KEY); } catch (e) {}
-    estadoEl.textContent = 'Registro limpo.';
-  });
+        output += "PASS: No crash.\n";
+        debug(output);
+        finishJSTest();
+    }, 0);
 
-  mostrarEstadoAnterior();
-})();
 </script>
 </body>
 </html>
