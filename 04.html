@@ -2,187 +2,87 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<title>Reentrância por microtask durante operação síncrona</title>
+<title>finalizationregistry-sync-load-reentrancy (réplica do commit 416954c)</title>
 <style>
-  body { font-family: sans-serif; font-size: 17px; margin: 14px; }
-  input { font-size: 15px; }
-  button { font-size: 17px; padding: 7px 12px; margin: 4px; }
-  pre { border: 1px solid #888; padding: 8px; white-space: pre-wrap; font-family: monospace; font-size: 14px; min-height: 160px; }
+  body { font-family: sans-serif; font-size: 18px; margin: 16px; }
+  input { font-size: 16px; }
+  button { font-size: 18px; padding: 8px 14px; margin: 4px; }
+  #log { white-space: pre-wrap; border: 1px solid #888; padding: 8px; min-height: 180px; margin-top: 12px; font-family: monospace; font-size: 15px; }
 </style>
 </head>
 <body>
-<p>Pergunta: JS do autor roda dentro de uma operação síncrona no worker? Compara três sinais agendados na mesma tarefa: microtask (JSC), setTimeout (WebCore) e mensagem (MessageChannel).</p>
-<p>Arquivo grande (mesma origem): <input id="bigURL" size="50" value="slow.js"></p>
-<p>Rodadas por operação (1–6): <input id="rounds" type="number" value="4" min="1" max="6" style="width:60px"></p>
+<p>Réplica do teste do commit 416954c. Diferenças: importScripts aponta para um arquivo estático de 8 MB (sem o endpoint com delay); sem testRunner; timeout vira FAIL; inclui contagem de callbacks e janela ociosa.</p>
+<p>Arquivo para importScripts (mesma origem): <input id="url" size="50" value="slow.js"></p>
 <button id="run">Rodar</button>
-<pre id="log"></pre>
+<div id="log"></div>
 
 <script>
 (function () {
-  "use strict";
   var logEl = document.getElementById("log");
   function log(s) { logEl.textContent += s + "\n"; }
 
-  // Código do worker. Cada rodada é uma tarefa: agenda os três sinais e faz a
-  // chamada síncrona na mesma tarefa. Os sinais só rodam depois, a menos que
-  // o pump da operação síncrona os execute.
-  function workerProbe() {
-    var inSync = false;
-    var op = "", url = "";
-    var summary = [];
-
-    function bust(u, n) {
-      var sep = u.indexOf("?") === -1 ? "?" : "&";
-      return u + sep + "_mp=" + Date.now() + "_" + n + "_" + Math.floor(Math.random() * 1000000);
-    }
-
-    function record(signal, round) {
-      summary.push({ op: op, round: round, signal: signal, during: inSync });
-    }
-
-    function syncCall(round) {
-      var status = "";
-      inSync = true;
-      try {
-        if (op === "xhr") {
-          var x = new XMLHttpRequest();
-          x.open("GET", bust(url, round), false); // síncrono: bloqueia a pilha
-          x.send(null);
-          status = "status=" + x.status;
-        } else {
-          importScripts(bust(url, round));
-          status = "ok";
-        }
-      } catch (e) {
-        status = "erro: " + (e && e.message ? e.message : String(e));
-      } finally {
-        inSync = false;
-      }
-      return status;
-    }
-
-    function oneRound(round) {
-      Promise.resolve().then(function () { record("microtask", round); });
-      setTimeout(function () { record("timeout", round); }, 0);
-      if (typeof MessageChannel === "function") {
-        var mc = new MessageChannel();
-        mc.port1.onmessage = function () { record("mensagem", round); };
-        mc.port2.postMessage(1);
-      }
-      var st = syncCall(round);
-      summary.push({ op: op, round: round, signal: "retorno", during: false, status: st });
-    }
-
-    function run(cfg) {
-      op = cfg.op;
-      url = cfg.url;
-      var total = cfg.rounds;
-      var r = 0;
-      (function next() {
-        if (r >= total) {
-          setTimeout(function () { postMessage({ type: "done", summary: summary }); }, 800);
-          return;
-        }
-        var cur = r++;
-        setTimeout(function () {
-          oneRound(cur);
-          setTimeout(next, 200);
-        }, 0);
-      })();
-    }
-
-    onmessage = function (e) { run(e.data || {}); };
-  }
-
-  function runOp(op, url, rounds) {
-    return new Promise(function (resolve) {
-      var src = "(" + workerProbe.toString() + ")();";
-      var w;
-      try {
-        w = new Worker(URL.createObjectURL(new Blob([src], { type: "application/javascript" })));
-      } catch (e) {
-        resolve({ op: op, erro: "new Worker: " + e });
-        return;
-      }
-      var wd = setTimeout(function () {
-        try { w.terminate(); } catch (e) {}
-        resolve({ op: op, erro: "timeout de 120 s" });
-      }, 120000);
-      w.onmessage = function (ev) {
-        if (ev.data && ev.data.type === "done") {
-          clearTimeout(wd);
-          try { w.terminate(); } catch (e) {}
-          resolve({ op: op, summary: ev.data.summary });
-        }
-      };
-      w.onerror = function (e) {
-        clearTimeout(wd);
-        try { w.terminate(); } catch (ex) {}
-        resolve({ op: op, erro: "message=[" + e.message + "] linha=" + e.lineno });
-      };
-      w.postMessage({ op: op, url: url, rounds: rounds });
-    });
-  }
-
-  function report(results) {
-    var totals = {};
-    results.forEach(function (res) {
-      if (res.erro) { log("[" + res.op + "] ERRO: " + res.erro); return; }
-      log("[" + res.op + "]");
-      res.summary.forEach(function (s) {
-        var line = "  r" + s.round + " " + s.signal + ": durante a chamada síncrona=" + s.during;
-        if (s.status) line += " (" + s.status + ")";
-        log(line);
-        if (s.signal !== "retorno") {
-          totals[s.signal] = totals[s.signal] || { total: 0, during: 0 };
-          totals[s.signal].total++;
-          if (s.during) totals[s.signal].during++;
-        }
-      });
-      log("");
-    });
-
-    log("RESUMO POR SINAL (todas as operações):");
-    Object.keys(totals).forEach(function (sig) {
-      log("  " + sig + ": " + totals[sig].during + " de " + totals[sig].total + " rodaram durante a chamada síncrona");
-    });
-
-    var micro = (totals.microtask || {}).during || 0;
-    var to = (totals.timeout || {}).during || 0;
-    var msg = (totals.mensagem || {}).during || 0;
-
-    log("\nLEITURA:");
-    if (micro > 0 && to === 0 && msg === 0)
-      log("Microtask do autor rodou dentro da operação síncrona, enquanto timer e mensagem não. Drenagem de microtasks escapa do filtro de modo neste build. Sinal de reentrância; não prova UAF.");
-    else if (micro === 0 && to === 0 && msg === 0)
-      log("Nenhum sinal rodou dentro da operação síncrona. Por esta via, a reentrância não ocorre neste build.");
-    else if (to > 0 || msg > 0)
-      log("Timer ou mensagem rodaram dentro da operação síncrona: o filtro de modo do pump não funciona neste build. Resultado forte; repetir antes de concluir.");
-    else
-      log("Resultado misto; ver a lista acima.");
-  }
-
-  document.getElementById("run").onclick = async function () {
+  document.getElementById("run").onclick = function () {
     logEl.textContent = "";
-    var rounds = Math.max(1, Math.min(6, parseInt(document.getElementById("rounds").value, 10) || 4));
     var url;
     try {
-      url = new URL(document.getElementById("bigURL").value, location.href).href;
+      url = new URL(document.getElementById("url").value, location.href).href;
     } catch (e) {
-      log("URL inválida: " + e);
+      log("FAIL: URL inválida: " + e);
       return;
     }
     if (new URL(url).origin !== location.origin) {
-      log("ERRO: o arquivo precisa ser da mesma origem.");
+      log("FAIL: o arquivo precisa estar na mesma origem da página.");
       return;
     }
     log("UA: " + navigator.userAgent);
     log("arquivo: " + url + "\n");
 
-    var results = [];
-    results.push(await runOp("xhr", url, rounds));
-    results.push(await runOp("importScripts", url, rounds));
-    report(results);
+    var worker;
+    try {
+      worker = new Worker("finalizationregistry-sync-load-reentrancy-worker.js");
+    } catch (e) {
+      log("FAIL: new Worker: " + e);
+      return;
+    }
+
+    var finished = false;
+    var watchdog = setTimeout(function () {
+      finish("INCONCLUSIVO: sem resposta do worker em 60 s.");
+    }, 60000);
+
+    function finish(text) {
+      if (finished) return;
+      finished = true;
+      clearTimeout(watchdog);
+      try { worker.terminate(); } catch (e) {}
+      log(text);
+    }
+
+    worker.onmessage = function (event) {
+      var d = event.data;
+      if (d.type !== "done") return;
+
+      log("rodadas executadas: " + d.roundsRun);
+      log("falhas de importScripts: " + d.loadErrors +
+          (d.loadErrors > 0 ? "  <- a chamada síncrona não foi exercida nessas rodadas" : ""));
+      log("callbacks antes da janela ociosa: " + d.callbacksBeforeIdle);
+      log("callbacks no total: " + d.callbacks +
+          " (durante a janela ociosa: " + (d.callbacks - d.callbacksBeforeIdle) + ")");
+
+      if (d.reentered) {
+        finish("FAIL: callback do FinalizationRegistry rodou com importScripts() suspenso na pilha (reentrância, como no commit).");
+      } else if (d.callbacks === 0) {
+        finish("PASS VAZIO: nenhum callback foi entregue em nenhum momento. Este worker não entrega o FinalizationRegistry; o teste não consegue detectar reentrância aqui.");
+      } else {
+        finish("PASS: callbacks entregues, nenhum durante o importScripts() síncrono.");
+      }
+    };
+
+    worker.onerror = function (event) {
+      finish("FAIL: erro de worker: message=[" + event.message + "] linha=" + event.lineno);
+    };
+
+    worker.postMessage({ rounds: 6, url: url });
   };
 })();
 </script>
