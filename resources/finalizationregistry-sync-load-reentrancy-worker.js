@@ -1,7 +1,9 @@
 let inSyncLoad = 0;
 let reentered = false;
+let callbacks = 0;
 
 const registry = new FinalizationRegistry(function () {
+    callbacks++;
     if (inSyncLoad > 0)
         reentered = true;
 });
@@ -27,20 +29,35 @@ function churnHeap(iterations)
 onmessage = function (event) {
     const config = event.data || {};
     const rounds = config.rounds || 6;
-    const delay = config.delay || 800;
+    const url = config.url;
+    let roundsRun = 0;
+    let loadErrors = 0;
 
     for (let round = 0; round < rounds && !reentered; ++round) {
         dropTargets(64);
         churnHeap(200000);
-
         ++inSyncLoad;
         try {
-            importScripts("slow-script.pl?delay=" + delay + "&round=" + round);
+            importScripts(url + "?round=" + round + "&t=" + Date.now());
         } catch (e) {
+            ++loadErrors;
         } finally {
             --inSyncLoad;
         }
+        ++roundsRun;
     }
 
-    postMessage({ type: "done", reentered: reentered });
+    const callbacksBeforeIdle = callbacks;
+
+    // Janela ociosa, sem chamada síncrona: mede se o FinalizationRegistry entrega callbacks neste worker.
+    setTimeout(function () {
+        postMessage({
+            type: "done",
+            reentered: reentered,
+            roundsRun: roundsRun,
+            loadErrors: loadErrors,
+            callbacksBeforeIdle: callbacksBeforeIdle,
+            callbacks: callbacks
+        });
+    }, 3000);
 };
