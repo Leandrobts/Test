@@ -1,370 +1,416 @@
 <!DOCTYPE html>
-<html>
+<html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<title>Worker RunLoop Reentrancy Test</title>
+<title>Diagnóstico de workers, timers e pumps</title>
+<style>
+  body { font-family: sans-serif; font-size: 17px; margin: 14px; }
+  input { font-size: 15px; }
+  button { font-size: 17px; padding: 7px 12px; margin: 4px; }
+  pre { border: 1px solid #888; padding: 8px; white-space: pre-wrap; font-family: monospace; font-size: 14px; }
+  #log { min-height: 160px; }
+</style>
 </head>
 <body>
-<p>WorkerDedicatedRunLoop::runInMode — reentrancy probes</p>
-<p>Target commit: 416954cc18ff0269c4783a7d76b3d18ecfec2517</p>
-<p>WebAssembly is not used. FinalizationRegistry is the primary reentrancy detector.</p>
-
-<p>slow.js URL: <input id="slowURL" type="text" size="75"></p>
-<p>Ahem.woff URL: <input id="fontURL" type="text" size="75"></p>
-<p>Rounds (1–12; default 6): <input id="rounds" type="number" min="1" max="12" value="6"></p>
-
-<p>
-<button id="runAll">Run all variations</button>
-<button id="runXHR">1. Synchronous XHR</button>
-<button id="runImport">2. importScripts()</button>
-<button id="runHelvetica">3a. FontFace local Helvetica</button>
-<button id="runMissing">3b. FontFace local nonexistent</button>
-<button id="runAhem">3c. FontFace resources/Ahem.woff</button>
-<button id="runModule">4. Module loading (control)</button>
-<button id="clear">Clear log</button>
-</p>
+<p>Diagnóstico de workers, timers e finalização. Cada teste roda isolado. Não prova nem refuta o commit 416954c: mostra o que este navegador entrega e o que não entrega.</p>
+<p>Arquivo para operações síncronas (JS válido, mesma origem, ~8 MB): <input id="bigURL" size="45" value="slow.js"></p>
+<p>Rodadas dos testes de finalização (1–4): <input id="rounds" type="number" value="2" min="1" max="4" style="width:60px"></p>
+<div>
+  <button id="run">Rodar diagnóstico completo</button>
+  <button id="clear">Limpar</button>
+</div>
+<h3>Log</h3>
 <pre id="log"></pre>
+<h3>Resumo e leitura (copie ou fotografe)</h3>
+<pre id="summary">(aguardando)</pre>
 
 <script>
 (function () {
-    "use strict";
+  "use strict";
+  var logEl = document.getElementById("log");
+  var sumEl = document.getElementById("summary");
+  var running = false;
 
-    var logElement = document.getElementById("log");
-    var slowInput = document.getElementById("slowURL");
-    var fontInput = document.getElementById("fontURL");
-    var roundsInput = document.getElementById("rounds");
-    var buttons = Array.prototype.slice.call(document.getElementsByTagName("button"));
-    var running = false;
+  function log(s) { logEl.textContent += s + "\n"; }
 
-    var defaultSlowURL = new URL("slow1.js", window.location.href).href;
-    var defaultFontURL = new URL("resources/Ahem.woff", window.location.href).href;
-    slowInput.value = defaultSlowURL;
-    fontInput.value = defaultFontURL;
+  // Sonda de API: roda na página e no worker.
+  function apiProbe() {
+    var G = self;
+    var names = ["Worker", "SharedWorker", "FinalizationRegistry", "WeakRef", "FontFace",
+      "MessageChannel", "XMLHttpRequest", "importScripts", "queueMicrotask",
+      "structuredClone", "OffscreenCanvas", "WebAssembly", "fetch", "Blob", "URL"];
+    var out = {};
+    for (var i = 0; i < names.length; i++) out[names[i]] = typeof G[names[i]];
+    return out;
+  }
 
-    function log(message) { logElement.textContent += message + "\n"; }
-    function setRunning(value) {
-        running = value;
-        for (var i = 0; i < buttons.length; ++i) {
-            if (buttons[i].id !== "clear") buttons[i].disabled = value;
-        }
+  // Teste isolado. Roda na página ou no worker. post() recebe {type:"done", r}.
+  function workerTest(post, cfg) {
+    var r = { t: cfg.test, where: cfg.where || "worker", op: cfg.op || "" };
+    var finished = false;
+
+    function done(status, data, note) {
+      if (finished) return;
+      finished = true;
+      r.status = status;
+      r.data = data;
+      r.note = note;
+      post({ type: "done", r: r });
     }
-    function getRounds() {
-        var value = parseInt(roundsInput.value, 10);
-        if (!isFinite(value) || value < 1) value = 6;
-        return Math.max(1, Math.min(12, value));
+    function errText(e) { return e && e.message ? e.message : String(e); }
+    function bust(url, n) {
+      var sep = url.indexOf("?") === -1 ? "?" : "&";
+      return url + sep + "_d=" + Date.now() + "_" + n + "_" + Math.floor(Math.random() * 1000000);
     }
-    function validateURLs() {
-        var slowURL = new URL(slowInput.value, window.location.href);
-        var fontURL = new URL(fontInput.value, window.location.href);
-        if (slowURL.protocol !== "https:" && slowURL.protocol !== "http:")
-            throw new Error("slow.js precisa usar HTTP ou HTTPS.");
-        if (fontURL.protocol !== "https:" && fontURL.protocol !== "http:")
-            throw new Error("Ahem.woff precisa usar HTTP ou HTTPS.");
-        if (slowURL.origin !== window.location.origin || fontURL.origin !== window.location.origin)
-            throw new Error("Use slow.js e Ahem.woff na mesma origem do HTML.");
-        return { slowURL: slowURL.href, fontURL: fontURL.href };
+    function later(fn, ms) { setTimeout(fn, ms || 0); }
+
+    // Estado de finalização (usado só pelo teste "fr").
+    var fired = 0, firedAt = null, t0 = 0, inSync = 0, duringSync = 0;
+    var reg = (typeof FinalizationRegistry === "function") ? new FinalizationRegistry(function () {
+      fired++;
+      if (firedAt === null) firedAt = Date.now() - t0;
+      if (inSync > 0) duringSync++;
+    }) : null;
+    var canary = null;
+    function dropTargets(n) {
+      if (!reg) return;
+      for (var i = 0; i < n; i++) {
+        (function (k) { reg.register({ k: k, pad: [k, k, k, k, k, k, k, k] }, k); })(i);
+      }
+    }
+    function churn(n) {
+      var s = null;
+      for (var i = 0; i < n; i++) s = { i: i, a: [i, i + 1, i + 2], s: "garbage" };
+      return s;
+    }
+    function pressure() {
+      var a = [];
+      for (var i = 0; i < 300000; i++) a.push({ i: i, s: "x" + i });
+      a = null;
+    }
+    function armCanary() {
+      canary = null;
+      if (typeof WeakRef === "function") {
+        var o = { c: 1 };
+        canary = new WeakRef(o);
+        o = null;
+      }
+    }
+    function canaryGone() { return canary !== null && canary.deref() === undefined; }
+
+    if (cfg.test === "api") { done("INFO", apiProbe(), "sonda de API"); return; }
+
+    if (cfg.test === "heartbeat") {
+      var ticks = 0, tStart = Date.now();
+      var hb = setInterval(function () { ticks++; }, 100);
+      later(function () {
+        clearInterval(hb);
+        done(ticks >= 20 ? "OK" : "FALHA", { ticks: ticks, ms: Date.now() - tStart },
+          "setInterval (timer do WebCore) durante 3 s; esperado ~30 ticks");
+      }, 3000);
+      return;
     }
 
-    function workerBody() {
-        return String.raw`
-"use strict";
+    if (cfg.test === "msg") {
+      if (typeof MessageChannel !== "function") { done("INDISPONÍVEL", {}, "MessageChannel ausente"); return; }
+      var mc = new MessageChannel(), s0 = Date.now();
+      mc.port1.onmessage = function () { done("OK", { ms: Date.now() - s0 }, "round-trip por MessageChannel"); };
+      mc.port2.postMessage(1);
+      return;
+    }
 
-var inSyncLoad = 0;
-var reentered = false;
-var callbacksTotal = 0;
-var callbacksBefore = 0;
-var callbacksDuring = 0;
-var callbacksAfter = 0;
-var finalizationSupported = typeof FinalizationRegistry === "function";
-var fontFaceSupported = typeof FontFace === "function";
-var xhrSupported = typeof XMLHttpRequest === "function";
-var importScriptsSupported = typeof importScripts === "function";
-var registry = null;
+    if (cfg.test === "dyn") {
+      // import() dinâmico criado via Function, para não quebrar o parse em engines sem suporte.
+      var loader;
+      try { loader = new Function("u", "return import(u);"); }
+      catch (e) { done("INDISPONÍVEL", {}, "Function/import indisponível: " + errText(e)); return; }
+      var pr;
+      try { pr = loader("data:text/javascript,export default 1"); }
+      catch (e2) { done("FALHA", {}, "import() lançou: " + errText(e2)); return; }
+      Promise.resolve(pr).then(function (m) {
+        done("OK", { def: m && m.default }, "import() dinâmico resolveu");
+      }, function (e3) {
+        done("FALHA", {}, "import() rejeitou: " + errText(e3));
+      });
+      return;
+    }
 
-if (finalizationSupported) {
-    registry = new FinalizationRegistry(function () {
-        callbacksTotal++;
-        if (inSyncLoad > 0) {
-            callbacksDuring++;
-            reentered = true;
-        } else if (inPreparation) {
-            callbacksBefore++;
+    if (cfg.test === "sync") {
+      // Operação síncrona sem finalização pendente: a pilha bloqueia e volta?
+      if (!cfg.url) { done("FALHA", {}, "sem URL do arquivo grande"); return; }
+      var st = Date.now();
+      try {
+        if (cfg.op === "xhr") {
+          var x = new XMLHttpRequest();
+          x.open("GET", bust(cfg.url, 0), false);
+          x.send(null);
+          done("OK", { status: x.status, ms: Date.now() - st }, "XHR síncrona retornou");
+        } else if (cfg.op === "import") {
+          importScripts(bust(cfg.url, 0));
+          done("OK", { ms: Date.now() - st }, "importScripts retornou");
         } else {
-            callbacksAfter++;
+          done("FALHA", {}, "operação desconhecida: " + cfg.op);
         }
-    });
-}
-var inPreparation = false;
-
-// Match the upstream LayoutTest's target creation and heap churn pattern.
-function dropTargets(count) {
-    if (!registry) return;
-    for (var i = 0; i < count; ++i) {
-        (function () {
-            var target = { i: i, pad: [i, i, i, i, i, i, i, i] };
-            registry.register(target, i);
-        })();
-    }
-}
-
-function churnHeap(iterations) {
-    var sink = null;
-    for (var i = 0; i < iterations; ++i)
-        sink = { i: i, a: [i, i + 1, i + 2], s: "garbage" };
-    return sink;
-}
-
-function prepareForOperation() {
-    inPreparation = true;
-    dropTargets(64);
-    churnHeap(200000);
-    inPreparation = false;
-}
-
-function cacheBusted(url, round) {
-    var separator = url.indexOf("?") === -1 ? "?" : "&";
-    return url + separator + "_wkprobe=" + new Date().getTime() + "_" + round + "_" + Math.floor(Math.random() * 1000000);
-}
-function errorText(error) { return error && error.message ? error.message : String(error); }
-
-function sendDone(config, results) {
-    // Let cleanup callbacks that were queued after the final native call run.
-    setTimeout(function () {
-        postMessage({
-            type: "done", action: config.action, fontSource: config.fontSource || "",
-            results: results, finalizationSupported: finalizationSupported,
-            fontFaceSupported: fontFaceSupported, xhrSupported: xhrSupported,
-            importScriptsSupported: importScriptsSupported, reentered: reentered,
-            callbacksTotal: callbacksTotal, callbacksBefore: callbacksBefore,
-            callbacksDuring: callbacksDuring, callbacksAfter: callbacksAfter
-        });
-    }, 1000);
-}
-
-function runProbe(config) {
-    var rounds = Math.max(1, Math.min(12, Number(config.rounds) || 6));
-    var results = [];
-    var round = 0;
-
-    function nextRound() {
-        if (round >= rounds || reentered) { sendDone(config, results); return; }
-
-        prepareForOperation();
-        var currentRound = round++;
-        var url = cacheBusted(config.slowURL, currentRound);
-        var started = new Date().getTime();
-        var outcome = "completed";
-        var detail = "";
-
-        if (config.action === "xhr") {
-            if (!xhrSupported) {
-                results.push({ round: currentRound + 1, durationMs: 0, outcome: "XMLHttpRequest unavailable in this Worker", detail: "" });
-                setTimeout(nextRound, 0); return;
-            }
-            ++inSyncLoad;
-            try {
-                var xhr = new XMLHttpRequest();
-                xhr.open("GET", url, false);
-                xhr.send(null);
-                outcome = "Synchronous XHR returned; HTTP status=" + xhr.status;
-                if (xhr.status !== 200) detail = "Unexpected HTTP status";
-                xhr = null;
-            } catch (error) {
-                outcome = "Synchronous XHR threw";
-                detail = errorText(error);
-            } finally {
-                --inSyncLoad;
-            }
-            results.push({ round: currentRound + 1, durationMs: new Date().getTime() - started, outcome: outcome, detail: detail });
-            setTimeout(nextRound, 0); return;
-        }
-
-        if (config.action === "importScripts") {
-            if (!importScriptsSupported) {
-                results.push({ round: currentRound + 1, durationMs: 0, outcome: "importScripts unavailable in this Worker", detail: "" });
-                setTimeout(nextRound, 0); return;
-            }
-            ++inSyncLoad;
-            try {
-                importScripts(url);
-                outcome = "importScripts returned";
-            } catch (error) {
-                outcome = "importScripts threw";
-                detail = errorText(error);
-            } finally {
-                --inSyncLoad;
-            }
-            results.push({ round: currentRound + 1, durationMs: new Date().getTime() - started, outcome: outcome, detail: detail });
-            setTimeout(nextRound, 0); return;
-        }
-
-        if (config.action === "font") {
-            if (!fontFaceSupported) {
-                results.push({ round: currentRound + 1, durationMs: 0, outcome: "FontFace unavailable in this Worker", detail: "" });
-                setTimeout(nextRound, 0); return;
-            }
-            var source = config.fontSource;
-            if (source === "ahem") source = 'url("' + cacheBusted(config.fontURL, currentRound) + '")';
-            var face = null;
-            var promise = null;
-            ++inSyncLoad;
-            try {
-                face = new FontFace("WKRunLoopProbe" + currentRound, source);
-                if (self.fonts && typeof self.fonts.add === "function") self.fonts.add(face);
-                promise = face.load();
-                outcome = "FontFace.load() returned; status=" + face.status;
-            } catch (error) {
-                outcome = "FontFace construction/load threw";
-                detail = errorText(error);
-            } finally {
-                --inSyncLoad;
-            }
-            if (!promise) {
-                results.push({ round: currentRound + 1, durationMs: new Date().getTime() - started, outcome: outcome, detail: detail });
-                setTimeout(nextRound, 0); return;
-            }
-            (function (roundNumber, roundStarted, currentFace, initialOutcome) {
-                Promise.resolve(promise).then(function () {
-                    results.push({ round: roundNumber, durationMs: new Date().getTime() - roundStarted,
-                        outcome: initialOutcome + "; load resolved; final status=" + currentFace.status, detail: "" });
-                    setTimeout(nextRound, 0);
-                }, function (error) {
-                    results.push({ round: roundNumber, durationMs: new Date().getTime() - roundStarted,
-                        outcome: initialOutcome + "; load rejected; final status=" + currentFace.status, detail: errorText(error) });
-                    setTimeout(nextRound, 0);
-                });
-            })(currentRound + 1, started, face, outcome);
-            return;
-        }
-
-        if (config.action === "module") {
-            if (typeof moduleImport !== "function") {
-                results.push({ round: currentRound + 1, durationMs: 0, outcome: "dynamic import unavailable in this Worker", detail: "" });
-                setTimeout(nextRound, 0); return;
-            }
-            var modulePromise = null;
-            try {
-                modulePromise = moduleImport(url);
-                outcome = "dynamic import() started";
-            } catch (error) {
-                outcome = "dynamic import() threw";
-                detail = errorText(error);
-            }
-            if (!modulePromise) {
-                results.push({ round: currentRound + 1, durationMs: new Date().getTime() - started, outcome: outcome, detail: detail });
-                setTimeout(nextRound, 0); return;
-            }
-            Promise.resolve(modulePromise).then(function () {
-                results.push({ round: currentRound + 1, durationMs: new Date().getTime() - started, outcome: outcome + "; module resolved", detail: "" });
-                setTimeout(nextRound, 0);
-            }, function (error) {
-                results.push({ round: currentRound + 1, durationMs: new Date().getTime() - started, outcome: outcome + "; module rejected", detail: errorText(error) });
-                setTimeout(nextRound, 0);
-            });
-            return;
-        }
-
-        results.push({ round: currentRound + 1, durationMs: 0, outcome: "Unknown action", detail: String(config.action) });
-        setTimeout(nextRound, 0);
-    }
-    nextRound();
-}
-
-self.onmessage = function (event) {
-    try { runProbe(event.data || {}); }
-    catch (error) { postMessage({ type: "fatal", message: errorText(error) }); }
-};
-`;
+      } catch (e4) {
+        done("FALHA", { ms: Date.now() - st }, "lançou: " + errText(e4));
+      }
+      return;
     }
 
-    function makeWorkerSource(isModule) {
-        return (isModule ? 'var moduleImport = function (url) { return import(url); };\n' : 'var moduleImport = null;\n') + workerBody();
-    }
-
-    function runOne(action, isModule, fontSource) {
-        return new Promise(function (resolve) {
-            var urls;
-            try { urls = validateURLs(); }
-            catch (error) { log("CONFIG ERROR: " + error.message); resolve(false); return; }
-
-            var workerURL = URL.createObjectURL(new Blob([makeWorkerSource(!!isModule)], { type: "application/javascript" }));
-            var worker = null, finished = false, watchdog = null;
-            function finish(value) {
-                if (finished) return;
-                finished = true;
-                if (watchdog) clearTimeout(watchdog);
-                try { if (worker) worker.terminate(); } catch (ignore) { }
-                URL.revokeObjectURL(workerURL);
-                resolve(value);
-            }
-            try { worker = isModule ? new Worker(workerURL, { type: "module" }) : new Worker(workerURL); }
-            catch (error) { log(action + ": Worker creation failed: " + errorText(error)); finish(false); return; }
-
-            worker.onmessage = function (event) {
-                var data = event.data || {};
-                if (data.type === "fatal") { log(action + " FATAL: " + data.message); finish(false); return; }
-                if (data.type !== "done") return;
-                if (!data.finalizationSupported) log(action + ": FinalizationRegistry unavailable; primary detector unavailable.");
-                for (var i = 0; i < data.results.length; ++i) {
-                    var result = data.results[i];
-                    var line = action + (data.fontSource ? " [" + data.fontSource + "]" : "") +
-                        " round " + result.round + ": " + result.outcome + "; " + result.durationMs + " ms";
-                    if (result.detail) line += " | " + result.detail;
-                    log(line);
+    if (cfg.test === "fr") {
+      if (!reg) { done("INDISPONÍVEL", {}, "FinalizationRegistry ausente"); return; }
+      var mode = cfg.op || "none";
+      t0 = Date.now();
+      armCanary();
+      dropTargets(64);
+      churn(200000);
+      later(function () {
+        pressure();
+        later(function () {
+          var collected = canaryGone();
+          var syncRes = null;
+          if (mode === "xhr" || mode === "import") {
+            if (!cfg.url) {
+              syncRes = { erro: "sem URL" };
+            } else {
+              var st2 = Date.now();
+              inSync++;
+              try {
+                if (mode === "xhr") {
+                  var x2 = new XMLHttpRequest();
+                  x2.open("GET", bust(cfg.url, 0), false);
+                  x2.send(null);
+                  syncRes = { status: x2.status };
+                } else {
+                  importScripts(bust(cfg.url, 0));
+                  syncRes = { status: "ok" };
                 }
-                log(action + ": FinalizationRegistry total=" + data.callbacksTotal +
-                    " [before=" + data.callbacksBefore + ", during=" + data.callbacksDuring + ", after=" + data.callbacksAfter + "]");
-                if (data.callbacksDuring > 0)
-                    log("REENTRANCY OBSERVED: FinalizationRegistry callback ran while the synchronous operation was on the stack. This is a signal, not standalone UAF proof.");
-                else if (data.finalizationSupported)
-                    log("No FinalizationRegistry callback observed during the native-call interval. Inconclusive: finalization/GC timing is nondeterministic.");
-                if (action === "module")
-                    log("MODULE CONTROL: this path allows event-loop tasks in the commit; callbacks here are not automatically a private-mode violation.");
-                finish(true);
-            };
-            worker.onerror = function (event) { log(action + " WORKER ERROR: " + (event.message || "unknown")); finish(false); };
-            watchdog = setTimeout(function () { log(action + ": 90-second timeout; worker terminated."); finish(false); }, 90000);
-            log("START: " + action + (fontSource ? " [" + fontSource + "]" : "") + "; rounds=" + getRounds());
-            worker.postMessage({ action: action, rounds: getRounds(), slowURL: urls.slowURL, fontURL: urls.fontURL, fontSource: fontSource || "" });
-        });
+              } catch (e5) {
+                syncRes = { erro: errText(e5) };
+              }
+              inSync--;
+              syncRes.ms = Date.now() - st2;
+            }
+          }
+          var duringAfterSync = duringSync;
+          var idleTicks = 0;
+          var iv = setInterval(function () { idleTicks++; }, 100);
+          var deadline = Date.now() + 10000;
+          (function poll() {
+            if (fired > 0 || Date.now() >= deadline) {
+              clearInterval(iv);
+              var data = {
+                canaryColetada: collected,
+                callbacksTotal: fired,
+                callbacksDuranteSync: duringAfterSync,
+                tempoAtePrimeiroCallbackMs: firedAt,
+                heartbeatTicks: idleTicks,
+                sync: syncRes
+              };
+              var status, note;
+              if (!collected) { status = "INCONCLUSIVO"; note = "GC não coletou a canária; pressão insuficiente"; }
+              else if (fired === 0) { status = "ENTREGA AUSENTE"; note = "GC coletou; nenhum callback do FinalizationRegistry em 10 s"; }
+              else { status = "OK"; note = "callbacks entregues"; }
+              if (mode !== "none" && duringAfterSync > 0) note += "; JS do autor rodou dentro da operação síncrona";
+              done(status, data, note);
+              return;
+            }
+            setTimeout(poll, 100);
+          })();
+        }, 300);
+      }, 0);
+      return;
     }
 
-    function runSequence(items) {
-        if (running) return;
-        setRunning(true);
-        var index = 0;
-        function next() {
-            if (index >= items.length) { log("SEQUENCE COMPLETE"); setRunning(false); return; }
-            var item = items[index++];
-            runOne(item.action, item.module, item.fontSource).then(next);
-        }
-        next();
+    done("FALHA", {}, "teste desconhecido: " + cfg.test);
+  }
+
+  function runInWorker(cfg) {
+    return new Promise(function (resolve) {
+      var src =
+        "var apiProbe=(" + apiProbe.toString() + ");" +
+        "var workerTest=(" + workerTest.toString() + ");" +
+        "onmessage=function(e){var c=e.data||{};workerTest(function(m){postMessage(m);},c);};";
+      var w;
+      try {
+        w = new Worker(URL.createObjectURL(new Blob([src], { type: "application/javascript" })));
+      } catch (e) {
+        resolve({ t: cfg.test, op: cfg.op || "", where: "worker", status: "FALHA", note: "new Worker: " + e });
+        return;
+      }
+      var fin = false, wd;
+      function end(r) {
+        if (fin) return;
+        fin = true;
+        clearTimeout(wd);
+        try { w.terminate(); } catch (e) {}
+        resolve(r);
+      }
+      wd = setTimeout(function () {
+        end({ t: cfg.test, op: cfg.op || "", where: "worker", status: "TIMEOUT", note: "sem resposta em 120 s" });
+      }, 120000);
+      w.onmessage = function (ev) {
+        if (ev.data && ev.data.type === "done") end(ev.data.r);
+      };
+      w.onerror = function (ev) {
+        end({ t: cfg.test, op: cfg.op || "", where: "worker", status: "ERRO DE WORKER",
+          note: "message=[" + ev.message + "] linha=" + ev.lineno });
+      };
+      w.postMessage(cfg);
+    });
+  }
+
+  function runInPage(cfg) {
+    return new Promise(function (resolve) {
+      workerTest(function (m) { if (m.type === "done") resolve(m.r); }, cfg);
+    });
+  }
+
+  function moduleWorkerTest() {
+    return new Promise(function (resolve) {
+      var url = URL.createObjectURL(new Blob(["postMessage('ok-module');"], { type: "text/javascript" }));
+      var w;
+      try { w = new Worker(url, { type: "module" }); }
+      catch (e) { resolve({ t: "module-worker", where: "worker", status: "FALHA", note: "new Worker(module): " + e }); return; }
+      var t = setTimeout(function () {
+        try { w.terminate(); } catch (e) {}
+        resolve({ t: "module-worker", where: "worker", status: "FALHA", note: "sem resposta em 10 s" });
+      }, 10000);
+      w.onmessage = function (ev) {
+        clearTimeout(t);
+        try { w.terminate(); } catch (e) {}
+        resolve({ t: "module-worker", where: "worker", status: "OK", note: "respondeu: " + ev.data });
+      };
+      w.onerror = function (ev) {
+        clearTimeout(t);
+        resolve({ t: "module-worker", where: "worker", status: "ERRO", note: "message=[" + ev.message + "]" });
+      };
+    });
+  }
+
+  function fmt(r) {
+    var s = "[" + r.t + (r.op ? " " + r.op : "") + " | " + r.where + (r.rodada ? " | rodada " + r.rodada : "") + "] " + r.status;
+    if (r.note) s += " — " + r.note;
+    if (r.data) s += "\n    " + JSON.stringify(r.data);
+    return s;
+  }
+
+  function pick(list, test, where, op) {
+    return list.filter(function (r) {
+      return r.t === test && (!where || r.where === where) && (op === undefined || (r.op || "") === op);
+    });
+  }
+  function statusGroup(list) {
+    if (!list.length) return "(não rodou)";
+    var c = {};
+    list.forEach(function (r) { c[r.status] = (c[r.status] || 0) + 1; });
+    return Object.keys(c).map(function (k) { return k + " x" + c[k]; }).join(", ");
+  }
+  function sumData(list, key) {
+    return list.reduce(function (s, r) { return s + ((r.data && r.data[key]) || 0); }, 0);
+  }
+  function allOk(list) { return list.length > 0 && list.every(function (r) { return r.status === "OK"; }); }
+  function anyStatus(list, st) { return list.some(function (r) { return r.status === st; }); }
+
+  function buildSummary(results) {
+    var hbW = pick(results, "heartbeat", "worker");
+    var hbP = pick(results, "heartbeat", "page");
+    var msgW = pick(results, "msg", "worker");
+    var sX = pick(results, "sync", "worker", "xhr");
+    var sI = pick(results, "sync", "worker", "import");
+    var frP = pick(results, "fr", "page", "none");
+    var frN = pick(results, "fr", "worker", "none");
+    var frX = pick(results, "fr", "worker", "xhr");
+    var frI = pick(results, "fr", "worker", "import");
+    var apiW = pick(results, "api", "worker");
+
+    var lines = [];
+    lines.push("Timers WebCore (setInterval): worker = " + statusGroup(hbW) + " | página = " + statusGroup(hbP));
+    lines.push("MessageChannel: worker = " + statusGroup(msgW));
+    lines.push("Sync XHR sem pendência: " + statusGroup(sX));
+    lines.push("Sync importScripts sem pendência: " + statusGroup(sI));
+    lines.push("FinalizationRegistry, página (ocioso): " + statusGroup(frP));
+    lines.push("FinalizationRegistry, worker (ocioso): " + statusGroup(frN));
+    lines.push("FinalizationRegistry, worker + XHR síncrona: " + statusGroup(frX) +
+      " | callbacks durante o sync = " + sumData(frX, "callbacksDuranteSync"));
+    lines.push("FinalizationRegistry, worker + importScripts: " + statusGroup(frI) +
+      " | callbacks durante o sync = " + sumData(frI, "callbacksDuranteSync"));
+    lines.push("");
+    lines.push("Leitura:");
+
+    var duringTotal = sumData(frX, "callbacksDuranteSync") + sumData(frI, "callbacksDuranteSync");
+    if (apiW.length && apiW[0].data && apiW[0].data.FinalizationRegistry === "undefined")
+      lines.push("- FinalizationRegistry ausente no worker: o teste de finalização não se aplica.");
+    if (hbW.length && !allOk(hbW))
+      lines.push("- Timers do WebCore não rodam no worker: problema de fundo do loop. Resolver antes de qualquer outra conclusão.");
+    if (duringTotal > 0)
+      lines.push("- Reentrância observada neste build: JS do autor executou dentro de operação síncrona. Sinal de reentrância, não prova de UAF.");
+    if (allOk(frN) && hbW.length && allOk(hbW))
+      lines.push("- Worker entrega finalização ocioso: o caminho de timer do JSC está servido. Compare com as linhas de operação síncrona acima.");
+    if (anyStatus(frN, "ENTREGA AUSENTE") && frP.length && allOk(frP) && hbW.length && allOk(hbW))
+      lines.push("- Worker roda timers do WebCore, mas não entrega finalização do JSC; a página entrega. Isso é compatível com (A) build sem CF/GLib no worker ou (B) timer do JSC em outro loop. O JS não separa A de B: falta JSRunLoopTimer da porta e a configuração de build.");
+    if (anyStatus(frN, "INCONCLUSIVO") || anyStatus(frX, "INCONCLUSIVO") || anyStatus(frI, "INCONCLUSIVO"))
+      lines.push("- Algumas rodadas não coletaram a canária: o resultado de finalização é inconclusivo nelas.");
+    if (anyStatus(sX, "FALHA") || anyStatus(sI, "FALHA"))
+      lines.push("- Operação síncrona falhou: confirme o arquivo e a URL (mesma origem, JS válido).");
+    if (!duringTotal && !(allOk(frN) || anyStatus(frN, "ENTREGA AUSENTE")))
+      lines.push("- Sem conclusão clara para a finalização no worker: revisar o log completo.");
+
+    lines.push("");
+    lines.push("Dados brutos:");
+    results.forEach(function (r) {
+      lines.push(r.t + (r.op ? " " + r.op : "") + " [" + r.where + "]" + (r.rodada ? " r" + r.rodada : "") + " = " + r.status);
+    });
+    return lines.join("\n");
+  }
+
+  async function main() {
+    var results = [];
+    function record(r, rodada) {
+      if (rodada) r.rodada = rodada;
+      results.push(r);
+      log(fmt(r));
     }
 
-    document.getElementById("runXHR").onclick = function () { runSequence([{ action: "xhr" }]); };
-    document.getElementById("runImport").onclick = function () { runSequence([{ action: "importScripts" }]); };
-    document.getElementById("runHelvetica").onclick = function () { runSequence([{ action: "font", fontSource: 'local("Helvetica")' }]); };
-    document.getElementById("runMissing").onclick = function () { runSequence([{ action: "font", fontSource: 'local("nonexistent")' }]); };
-    document.getElementById("runAhem").onclick = function () { runSequence([{ action: "font", fontSource: "ahem" }]); };
-    document.getElementById("runModule").onclick = function () { runSequence([{ action: "module", module: true }]); };
-    document.getElementById("runAll").onclick = function () {
-        runSequence([
-            { action: "xhr" }, { action: "importScripts" },
-            { action: "font", fontSource: 'local("Helvetica")' },
-            { action: "font", fontSource: 'local("nonexistent")' },
-            { action: "font", fontSource: "ahem" },
-            { action: "module", module: true }
-        ]);
-    };
-    document.getElementById("clear").onclick = function () { if (!running) logElement.textContent = ""; };
+    var url = new URL(document.getElementById("bigURL").value, location.href).href;
+    if (new URL(url).origin !== location.origin) { log("ERRO: o arquivo precisa ser da mesma origem."); return; }
+    var rounds = Math.max(1, Math.min(4, parseInt(document.getElementById("rounds").value, 10) || 2));
 
-    log("Ready.");
-    log("slow.js: " + defaultSlowURL);
-    log("Ahem.woff: " + defaultFontURL);
-    log("Required: /slow1.js and /resources/Ahem.woff");
-    log("Default rounds: 6; each round registers 64 targets and performs 200000 heap-churn allocations, matching the upstream worker test.");
-    log("Microtask sentinel removed as a reentrancy detector: it cannot run until the blocking JS call returns.");
-    log("WebAssembly is not used.");
+    log("UA: " + navigator.userAgent);
+    log("URL do arquivo: " + url);
+    log("Rodadas dos testes de finalização: " + rounds + "\n");
+
+    record(await runInPage({ test: "api" }));
+    record(await runInWorker({ test: "api" }));
+    record(await runInWorker({ test: "heartbeat" }));
+    record(await runInPage({ test: "heartbeat", where: "page" }));
+    record(await runInWorker({ test: "msg" }));
+    record(await runInPage({ test: "msg", where: "page" }));
+    record(await runInWorker({ test: "dyn" }));
+    record(await moduleWorkerTest());
+    record(await runInWorker({ test: "sync", op: "xhr", url: url }));
+    record(await runInWorker({ test: "sync", op: "import", url: url }));
+
+    for (var i = 1; i <= rounds; i++) record(await runInPage({ test: "fr", where: "page", op: "none" }), i);
+    for (var j = 1; j <= rounds; j++) record(await runInWorker({ test: "fr", op: "none", url: url }), j);
+    for (var k = 1; k <= rounds; k++) record(await runInWorker({ test: "fr", op: "xhr", url: url }), k);
+    for (var m = 1; m <= rounds; m++) record(await runInWorker({ test: "fr", op: "import", url: url }), m);
+
+    sumEl.textContent = buildSummary(results);
+  }
+
+  document.getElementById("run").onclick = function () {
+    if (running) return;
+    running = true;
+    logEl.textContent = "";
+    sumEl.textContent = "(rodando; pode levar alguns minutos)";
+    main()
+      .catch(function (e) { log("ERRO: " + (e && e.message ? e.message : e)); })
+      .then(function () { running = false; });
+  };
+  document.getElementById("clear").onclick = function () {
+    if (!running) { logEl.textContent = ""; sumEl.textContent = "(aguardando)"; }
+  };
 })();
 </script>
 </body>
