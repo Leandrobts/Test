@@ -2,12 +2,12 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<title>FontFaceSet Reentrancy / UAF Test — WorkerRunLoop commit 416954cc</title>
+<title>FontFaceSet Reentrancy / UAF Test — aggressive variants</title>
 </head>
 <body>
-<p><strong>WorkerDedicatedRunLoop + FontFaceSet — reentrancy probes</strong></p>
+<p><strong>FontFaceSet — aggressive reentrancy probes</strong></p>
 <p>Target commit: 416954cc18ff0269c4783a7d76b3d18ecfec2517</p>
-<p>Dedicated Worker only. WebAssembly is not used. No Service Worker.</p>
+<p>Dedicated Worker only. No Service Worker. No WebAssembly.</p>
 
 <p>
   Ahem.woff URL:
@@ -18,21 +18,24 @@
   <input id="rounds" type="number" min="1" max="8" value="2">
 </p>
 <p>
-  <label><input id="optThen" type="checkbox" checked> Install FontFace.prototype.then getter (mutates FontFaceSet on Promise resolution)</label><br>
-  <label><input id="optTimer" type="checkbox" checked> Schedule setTimeout(0) FontFaceSet mutation before each blocking call</label><br>
+  <label><input id="optThen" type="checkbox" checked> Install FontFace.prototype.then getter (aggressive FontFaceSet mutation)</label><br>
+  <label><input id="optTimer" type="checkbox" checked> Schedule setTimeout(0) FontFaceSet mutation before each call</label><br>
   <label><input id="optEvents" type="checkbox" checked> Attach FontFaceSet / FontFace event listeners that mutate the set</label><br>
   <label><input id="optThenable" type="checkbox"> Return a callable then (thenable assimilation path)</label><br>
+  <label><input id="optCanvas" type="checkbox" checked> Use OffscreenCanvas 2D measureText during reentrant mutation (if available)</label><br>
   <label><input id="optClose" type="checkbox"> Aggressive: call self.close() from reentrant callback</label>
 </p>
 
 <p>
   <button id="runAll">Run all FontFaceSet scenarios</button>
-  <button id="runMultiLoad">FFS-1: fonts.load() multi-family + then mutation</button>
+  <button id="runMultiLoad">FFS-1: multiLoad + then mutation</button>
   <button id="runDataError">FFS-2: data: URL sync error + local mix</button>
   <button id="runEvents">FFS-3: FontFaceSet/Face event reentrancy</button>
   <button id="runReady">FFS-4: fonts.ready + then mutation</button>
-  <button id="runInvalidate">FFS-5: clear()/delete()/add() iterator invalidation</button>
-  <button id="runNested">FFS-6: nested fonts.load() + check() recursion</button>
+  <button id="runInvalidate">FFS-5: iterator invalidation (clear/delete/add/load)</button>
+  <button id="runNested">FFS-6: nested check()/load() (fixed shorthand)</button>
+  <button id="runThenable">FFS-7: thenable assimilation (callable then)</button>
+  <button id="runCanvas">FFS-8: OffscreenCanvas measureText reentrancy</button>
   <button id="clear">Clear log</button>
 </p>
 
@@ -49,6 +52,7 @@
     var optTimer = document.getElementById("optTimer");
     var optEvents = document.getElementById("optEvents");
     var optThenable = document.getElementById("optThenable");
+    var optCanvas = document.getElementById("optCanvas");
     var optClose = document.getElementById("optClose");
     var buttons = Array.prototype.slice.call(document.getElementsByTagName("button"));
     var running = false;
@@ -86,11 +90,31 @@ var aggressiveClose = false;
 var scheduleTimer = true;
 var installEvents = true;
 var returnCallableThen = false;
+var useCanvas = true;
 
 var finalizationSupported = typeof FinalizationRegistry === "function";
 var fontFaceSupported = typeof FontFace === "function";
 var fontsSet = (typeof self !== "undefined" && self.fonts && typeof self.fonts.add === "function") ? self.fonts : null;
 var fontsSetSupported = !!fontsSet;
+
+var callbacksTotal = 0, callbacksBefore = 0, callbacksDuring = 0, callbacksAfter = 0;
+var microtasksTotal = 0, microtasksBefore = 0, microtasksDuring = 0, microtasksAfter = 0;
+var timerFiredTotal = 0, timerFiredDuring = 0, timerFiredAfter = 0;
+var eventsTotal = 0, eventsDuring = 0, eventsAfter = 0;
+var thenGetterHits = 0, thenGetterDuring = 0, thenGetterAfter = 0;
+var thenableCalls = 0, thenableDuring = 0, thenableAfter = 0;
+var readyGetterHits = 0, readyGetterDuring = 0, readyGetterAfter = 0;
+var checkCallsDuring = 0;
+var loadCallsDuring = 0;
+var addLoopTotal = 0, addLoopDuring = 0;
+var iteratorHitsDuring = 0;
+var canvasMeasureCallsDuring = 0;
+var canvas2dSupported = false;
+var mutationCounter = 0;
+var nestedLoadDepth = 0;
+var MAX_MUTATION_DEPTH = 3;
+var ADDS_PER_MUTATION = 24;
+var mutationDepth = 0;
 
 var registry = null;
 if (finalizationSupported) {
@@ -102,23 +126,22 @@ if (finalizationSupported) {
     });
 }
 
-var callbacksTotal = 0, callbacksBefore = 0, callbacksDuring = 0, callbacksAfter = 0;
-var microtasksTotal = 0, microtasksBefore = 0, microtasksDuring = 0, microtasksAfter = 0;
-var timerFiredTotal = 0, timerFiredDuring = 0, timerFiredAfter = 0;
-var eventsTotal = 0, eventsDuring = 0, eventsAfter = 0;
-var thenGetterHits = 0, thenGetterDuring = 0, thenGetterAfter = 0;
-var thenableCalls = 0, thenableDuring = 0, thenableAfter = 0;
-var readyGetterHits = 0, readyGetterDuring = 0, readyGetterAfter = 0;
-var checkCallsDuring = 0;
-var loadCallsDuring = 0;
-var mutationCounter = 0;
-var nestedLoadDepth = 0;
-var maxNestedLoadDepth = 3;
-
-var activeFace = null;
-var thenGetterInstalled = false;
-var readyGetterInstalled = false;
-var eventsInstalled = false;
+var canvas2d = null;
+var canvasInitTried = false;
+function getCanvasContext() {
+    if (canvasInitTried) return canvas2d;
+    canvasInitTried = true;
+    try {
+        if (typeof OffscreenCanvas === "function") {
+            var c = new OffscreenCanvas(64, 64);
+            if (c && typeof c.getContext === "function") {
+                var ctx = c.getContext("2d");
+                if (ctx) { canvas2d = ctx; canvas2dSupported = true; }
+            }
+        }
+    } catch (e) { canvas2d = null; }
+    return canvas2d;
+}
 
 function dropTargets(count) {
     if (!registry) return;
@@ -188,9 +211,69 @@ function doSetMutation(sourceTag) {
         var repl = new FontFace("FFS_Mut_" + (mutationCounter++), 'local("Helvetica")');
         fontsSet.add(repl);
     } catch (e) {}
-    if (activeFace) {
-        try { fontsSet.delete(activeFace); } catch (e) {}
+}
+
+function aggressiveMutation(face) {
+    if (!fontsSet) return;
+    if (mutationDepth > MAX_MUTATION_DEPTH) return;
+    mutationDepth++;
+
+    try { fontsSet.delete(face); } catch (e) {}
+    try { fontsSet.clear(); } catch (e) {}
+
+    var family = (face && face.family) ? face.family : "FFS_Unknown";
+
+    var i;
+    for (i = 0; i < ADDS_PER_MUTATION; ++i) {
+        try {
+            var name = "FFS_Add_" + (mutationCounter++);
+            var src = (i % 2 === 0) ? 'local("Helvetica")' : 'url("data:font/woff2;base64,AAAA")';
+            var f = new FontFace(name, src);
+            fontsSet.add(f);
+            addLoopTotal++;
+            if (phase === "during") addLoopDuring++;
+        } catch (e) {}
     }
+
+    try {
+        var lf = "FFS_Nested_" + (mutationCounter++);
+        var p = fontsSet.load('1em "' + lf + '"');
+        if (p && typeof p.then === "function") p.then(function () {}, function () {});
+        if (phase === "during") loadCallsDuring++;
+    } catch (e) {}
+
+    try {
+        fontsSet.check('1em "' + family + '"');
+        if (phase === "during") checkCallsDuring++;
+    } catch (e) {}
+
+    try {
+        if (typeof Symbol !== "undefined" && Symbol.iterator && typeof fontsSet[Symbol.iterator] === "function") {
+            var iter = fontsSet[Symbol.iterator]();
+            var step, count = 0;
+            while (count < 8) {
+                step = iter.next();
+                if (step.done) break;
+                count++;
+                try { fontsSet.delete(step.value); } catch (e) {}
+                if (phase === "during") iteratorHitsDuring++;
+            }
+        }
+    } catch (e) {}
+
+    if (useCanvas) {
+        try {
+            var ctx = getCanvasContext();
+            if (ctx) {
+                ctx.font = '16px "' + family + '", "Helvetica"';
+                var m = ctx.measureText("Ahem FF");
+                if (m) { /* keep alive */ }
+                if (phase === "during") canvasMeasureCallsDuring++;
+            }
+        } catch (e) {}
+    }
+
+    mutationDepth--;
 }
 
 function scheduleReentrantMutation() {
@@ -198,6 +281,7 @@ function scheduleReentrantMutation() {
     setTimeout(function () {
         timerFiredTotal++;
         if (phase === "during") timerFiredDuring++; else timerFiredAfter++;
+        aggressiveMutation(null);
         doSetMutation("timer");
         if (aggressiveClose && typeof self.close === "function") { try { self.close(); } catch (e) {} }
     }, 0);
@@ -210,29 +294,17 @@ function onFontEvent(event) {
     try {
         var target = event && event.target;
         if (target && fontsSet && typeof fontsSet.delete === "function") fontsSet.delete(target);
-        if (target && target !== fontsSet && typeof target.load === "function" && activeFace === target) {
-            // no-op: avoid recursive load of same face
-        }
     } catch (e) {}
-    doSetMutation("event");
-    try {
-        if (fontsSet && typeof fontsSet.load === "function" && nestedLoadDepth < maxNestedLoadDepth) {
-            nestedLoadDepth++;
-            var fam = "FFS_Evt_" + (mutationCounter++);
-            fontsSet.load('1em "' + fam + '"');
-            nestedLoadDepth--;
-        }
-    } catch (e) {}
+    aggressiveMutation(null);
     if (aggressiveClose && typeof self.close === "function") { try { self.close(); } catch (e) {} }
 }
 
 function installFontSetEvents() {
-    if (eventsInstalled || !fontsSet || typeof fontsSet.addEventListener !== "function") return;
+    if (!fontsSet || typeof fontsSet.addEventListener !== "function") return;
     try {
         fontsSet.addEventListener("loading", onFontEvent);
         fontsSet.addEventListener("loadingdone", onFontEvent);
         fontsSet.addEventListener("loadingerror", onFontEvent);
-        eventsInstalled = true;
     } catch (e) {}
 }
 
@@ -246,7 +318,7 @@ function attachFaceEvents(face) {
 }
 
 function installThenGetter() {
-    if (thenGetterInstalled || !fontFaceSupported) return;
+    if (!fontFaceSupported) return;
     var desc = Object.getOwnPropertyDescriptor(FontFace.prototype, "then");
     var originalGet = desc && desc.get;
     var originalValue = (desc && typeof desc.value === "function") ? desc.value : null;
@@ -256,25 +328,7 @@ function installThenGetter() {
         get: function () {
             thenGetterHits++;
             if (phase === "during") thenGetterDuring++; else thenGetterAfter++;
-            try { if (fontsSet && typeof fontsSet.delete === "function") fontsSet.delete(this); } catch (e) {}
-            try { if (fontsSet && typeof fontsSet.clear === "function") fontsSet.clear(); } catch (e) {}
-            try {
-                var repl = new FontFace("FFS_Then_" + (mutationCounter++), 'local("Helvetica")');
-                if (fontsSet) fontsSet.add(repl);
-            } catch (e) {}
-            try {
-                if (fontsSet && typeof fontsSet.load === "function" && nestedLoadDepth < maxNestedLoadDepth) {
-                    nestedLoadDepth++;
-                    fontsSet.load('1em "FFS_Then_' + (mutationCounter - 1) + '"');
-                    nestedLoadDepth--;
-                }
-            } catch (e) {}
-            try {
-                if (fontsSet && typeof fontsSet.check === "function") {
-                    fontsSet.check('1em "' + (this && this.family ? this.family : "FFS") + '"');
-                    if (phase === "during") checkCallsDuring++;
-                }
-            } catch (e) {}
+            aggressiveMutation(this);
             if (aggressiveClose && typeof self.close === "function") { try { self.close(); } catch (e) {} }
 
             if (returnCallableThen) {
@@ -282,8 +336,7 @@ function installThenGetter() {
                 return function (resolve, reject) {
                     thenableCalls++;
                     if (phase === "during") thenableDuring++; else thenableAfter++;
-                    try { if (fontsSet && typeof fontsSet.delete === "function") fontsSet.delete(selfFace); } catch (e) {}
-                    try { if (fontsSet && typeof fontsSet.clear === "function") fontsSet.clear(); } catch (e) {}
+                    aggressiveMutation(selfFace);
                     resolve(selfFace);
                 };
             }
@@ -292,11 +345,10 @@ function installThenGetter() {
             return undefined;
         }
     });
-    thenGetterInstalled = true;
 }
 
 function installReadyObserver() {
-    if (readyGetterInstalled || !fontsSet) return;
+    if (!fontsSet) return;
     try {
         var proto = Object.getPrototypeOf(fontsSet);
         if (!proto) return;
@@ -311,7 +363,6 @@ function installReadyObserver() {
                     return desc.get.call(this);
                 }
             });
-            readyGetterInstalled = true;
         }
     } catch (e) {}
 }
@@ -339,6 +390,15 @@ function makeFaces(round, scenario) {
     return faces;
 }
 
+function makeFontShorthand(families) {
+    var i, out = "";
+    for (i = 0; i < families.length; ++i) {
+        if (i > 0) out += ", ";
+        out += '"' + families[i] + '"';
+    }
+    return "1em " + out;
+}
+
 function sendDone(results) {
     setTimeout(function () {
         postMessage({
@@ -348,9 +408,7 @@ function sendDone(results) {
             finalizationSupported: finalizationSupported,
             fontFaceSupported: fontFaceSupported,
             fontsSetSupported: fontsSetSupported,
-            thenGetterInstalled: thenGetterInstalled,
-            readyGetterInstalled: readyGetterInstalled,
-            eventsInstalled: eventsInstalled,
+            canvas2dSupported: canvas2dSupported,
             callbacksTotal: callbacksTotal,
             callbacksBefore: callbacksBefore,
             callbacksDuring: callbacksDuring,
@@ -375,9 +433,14 @@ function sendDone(results) {
             readyGetterDuring: readyGetterDuring,
             readyGetterAfter: readyGetterAfter,
             checkCallsDuring: checkCallsDuring,
-            loadCallsDuring: loadCallsDuring
+            loadCallsDuring: loadCallsDuring,
+            addLoopTotal: addLoopTotal,
+            addLoopDuring: addLoopDuring,
+            iteratorHitsDuring: iteratorHitsDuring,
+            canvasMeasureCallsDuring: canvasMeasureCallsDuring,
+            fontSizeAtEnd: fontsSet ? fontsSet.size : -1
         });
-    }, 1000);
+    }, 1200);
 }
 
 function runProbe(cfg) {
@@ -386,10 +449,12 @@ function runProbe(cfg) {
     scheduleTimer = config.scheduleTimer !== false;
     installEvents = config.installEvents !== false;
     returnCallableThen = !!config.returnCallableThen;
+    useCanvas = config.useCanvas !== false;
 
     if (config.thenGetter !== false) installThenGetter();
     installReadyObserver();
-    if (installEvents) installFontSetEvents();
+    installFontSetEvents();
+    getCanvasContext();
 
     var rounds = Math.max(1, Math.min(8, Number(config.rounds) || 1));
     var results = [];
@@ -424,11 +489,7 @@ function runProbe(cfg) {
             var families = [];
             var i;
             for (i = 0; i < faces.length; ++i) families.push(faces[i].family);
-            var fontList = "";
-            for (i = 0; i < families.length; ++i) {
-                if (i > 0) fontList += ", ";
-                fontList += '1em "' + families[i] + '"';
-            }
+            var shorthand = makeFontShorthand(families);
 
             phase = "during";
             queueMicrotaskProbe();
@@ -436,67 +497,56 @@ function runProbe(cfg) {
 
             var opPromise = null;
 
-            if (config.scenario === "multiLoad" || config.scenario === "dataError" || config.scenario === "invalidate" || config.scenario === "nested") {
-                if (typeof fontsSet.load === "function") {
-                    loadCallsDuring++;
-                    opPromise = fontsSet.load(fontList);
-                }
-                // Also call individual load() on each face to maximize synchronous settlement paths
-                // while still inside the during window.
-                for (i = 0; i < faces.length; ++i) {
-                    try {
-                        activeFace = faces[i].face;
-                        faces[i].face.load();
-                    } catch (e) {}
-                }
+            if (config.scenario === "canvas") {
+                try {
+                    var ctx = getCanvasContext();
+                    if (ctx && families.length > 0) {
+                        ctx.font = '16px "' + families[0] + '"';
+                        ctx.measureText("Ahem Canvas Probe");
+                        canvasMeasureCallsDuring++;
+                    }
+                } catch (e) {}
             }
 
-            if (config.scenario === "events") {
-                if (typeof fontsSet.load === "function") {
-                    loadCallsDuring++;
-                    opPromise = fontsSet.load(fontList);
-                }
-                for (i = 0; i < faces.length; ++i) {
-                    try {
-                        activeFace = faces[i].face;
-                        faces[i].face.load();
-                    } catch (e) {}
-                }
+            if (typeof fontsSet.load === "function") {
+                loadCallsDuring++;
+                opPromise = fontsSet.load(shorthand);
+            }
+
+            for (i = 0; i < faces.length; ++i) {
+                try { faces[i].face.load(); } catch (e) {}
             }
 
             if (config.scenario === "ready") {
                 try {
-                    var ready = (typeof fontsSet.ready === "function") ? fontsSet.ready() : fontsSet.ready;
+                    var ready = fontsSet.ready;
                     if (ready && typeof ready.then === "function") {
                         ready.then(function () {
                             eventsTotal++;
                             if (phase === "during") eventsDuring++; else eventsAfter++;
-                            doSetMutation("ready");
+                            aggressiveMutation(null);
                         }, function () {});
                     }
                 } catch (e) {}
-                if (typeof fontsSet.load === "function") {
-                    loadCallsDuring++;
-                    opPromise = fontsSet.load(fontList);
-                }
-                for (i = 0; i < faces.length; ++i) {
-                    try {
-                        activeFace = faces[i].face;
-                        faces[i].face.load();
-                    } catch (e) {}
-                }
             }
 
             if (config.scenario === "nested") {
-                if (typeof fontsSet.check === "function") {
-                    fontsSet.check(fontList);
-                    checkCallsDuring++;
+                try {
+                    fontsSet.check(shorthand);
+                    if (phase === "during") checkCallsDuring++;
+                } catch (e) {}
+                if (typeof fontsSet.load === "function") {
+                    var p2 = fontsSet.load('1em "' + families[0] + '"');
+                    if (p2 && typeof p2.then === "function") p2.then(function () {}, function () {});
                 }
-                if (typeof fontsSet.load === "function" && nestedLoadDepth < maxNestedLoadDepth) {
-                    nestedLoadDepth++;
-                    try { fontsSet.load(fontList); } catch (e) {}
-                    nestedLoadDepth--;
-                }
+            }
+
+            if (config.scenario === "invalidate") {
+                try {
+                    fontsSet.forEach(function (f) {
+                        try { fontsSet.delete(f); } catch (e) {}
+                    });
+                } catch (e) {}
             }
 
             if (opPromise && typeof opPromise.then === "function") {
@@ -518,7 +568,7 @@ function runProbe(cfg) {
             detail: detail
         });
 
-        setTimeout(nextRound, 400);
+        setTimeout(nextRound, 500);
     }
 
     nextRound();
@@ -534,7 +584,7 @@ self.onmessage = function (event) {
 `;
     }
 
-     function makeWorkerSource() {
+    function makeWorkerSource() {
         return workerBody();
     }
 
@@ -620,17 +670,21 @@ self.onmessage = function (event) {
                     ", after=" + data.eventsAfter + "]");
                 log(scenario + ": then-getter hits=" + data.thenGetterHits +
                     " [during=" + data.thenGetterDuring +
-                    ", after=" + data.thenGetterAfter + "]" +
-                    (data.thenGetterInstalled ? "" : " (not installed)"));
+                    ", after=" + data.thenGetterAfter + "]");
                 log(scenario + ": thenable calls=" + data.thenableCalls +
                     " [during=" + data.thenableDuring +
                     ", after=" + data.thenableAfter + "]");
                 log(scenario + ": ready-getter hits=" + data.readyGetterHits +
                     " [during=" + data.readyGetterDuring +
-                    ", after=" + data.readyGetterAfter + "]" +
-                    (data.readyGetterInstalled ? "" : " (not installed)"));
+                    ", after=" + data.readyGetterAfter + "]");
+                log(scenario + ": Aggressive adds total=" + data.addLoopTotal +
+                    " [during=" + data.addLoopDuring + "]");
+                log(scenario + ": JS iterator steps during=" + data.iteratorHitsDuring);
+                log(scenario + ": Canvas measureText during=" + data.canvasMeasureCallsDuring +
+                    " (2d supported=" + data.canvas2dSupported + ")");
                 log(scenario + ": fonts.load calls during=" + data.loadCallsDuring +
-                    ", fonts.check calls during=" + data.checkCallsDuring);
+                    ", fonts.check calls during=" + data.checkCallsDuring +
+                    ", fonts.size at end=" + data.fontSizeAtEnd);
 
                 var reentrant = (data.timerFiredDuring > 0) ||
                                 (data.eventsDuring > 0) ||
@@ -667,6 +721,7 @@ self.onmessage = function (event) {
                 scheduleTimer: optTimer.checked,
                 installEvents: optEvents.checked,
                 returnCallableThen: optThenable.checked,
+                useCanvas: optCanvas.checked,
                 aggressiveClose: optClose.checked
             });
         });
@@ -706,8 +761,14 @@ self.onmessage = function (event) {
     document.getElementById("runNested").onclick = function () {
         runSequence(["nested"]);
     };
+    document.getElementById("runThenable").onclick = function () {
+        runSequence(["thenable"]);
+    };
+    document.getElementById("runCanvas").onclick = function () {
+        runSequence(["canvas"]);
+    };
     document.getElementById("runAll").onclick = function () {
-        runSequence(["multiLoad", "dataError", "events", "ready", "invalidate", "nested"]);
+        runSequence(["multiLoad", "dataError", "events", "ready", "invalidate", "nested", "thenable", "canvas"]);
     };
     document.getElementById("clear").onclick = function () {
         if (!running) logElement.textContent = "";
