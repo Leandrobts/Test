@@ -1,38 +1,133 @@
 <!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>0bab5af - oráculo de slotchange espúrio</title>
+</head>
 <body>
 <script>
+// ------------------------------------------------------------------
+// Configuração
+// ------------------------------------------------------------------
+const USE_GC = true;          // false = controle negativo (sem coleta explícita)
+const GHOST_MIN = 20;
+const GHOST_MAX = 100;
+const GHOST_STEP = 10;
+const CONTROL_CASES = 60;     // casos sem fantasmas, para a linha de base
 
-const host = document.createElement('div');
-document.body.appendChild(host);
-const shadowRoot = host.attachShadow({mode:'open'}); // NamedSlotAssignment (default)
-
-// Shadow tree: shadowRoot -> c -> [slot1(name=X), slot2(name=X)]
-const container = document.createElement('div');
-shadowRoot.appendChild(container);
-
-const slot1 = document.createElement('slot');
-slot1.setAttribute('name','X');
-container.appendChild(slot1);
-
-const slot2 = document.createElement('slot');
-slot2.setAttribute('name','X');
-container.appendChild(slot2);
-
-// Host child with slot='X' -> didChangeSlot('X') -> m_slotAssignmentsIsValid=false
-const spanChild = document.createElement('span');
-spanChild.setAttribute('slot','X');
-host.appendChild(spanChild);
-
-// Many host children with FRESH slot names not in m_slots.
-for (let i = 0; i < 10; i++) {
-    const span = document.createElement('span');
-    span.setAttribute('slot', 'new' + i);
-    host.appendChild(span);
+// ------------------------------------------------------------------
+// gc(): função do usuário, sem alteração
+// ------------------------------------------------------------------
+function gc() {
+    function gcRec(n) {
+        if (n < 1)
+            return {};
+        var temp = { i: "ab" + i + (i / 100000) };
+        temp += "foo";
+        gcRec(n - 1);
+    }
+    for (var i = 0; i < 10000; i++)
+        gcRec(10);
 }
 
-// Trigger: removeAllChildren on container (inside shadow tree).
-container.replaceChildren();
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 
-document.write('PASS');
+// Um canário (WeakRef) por caso com fantasmas, no primeiro fantasma.
+const canaries = [];
 
+function setup(ghosts, pumps) {
+    const host = document.body.appendChild(document.createElement('div'));
+    const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
+
+    const targetSlot = shadowRoot.appendChild(document.createElement('slot'));
+    const otherSlot = shadowRoot.appendChild(document.createElement('slot'));
+    const childA = host.appendChild(document.createElement('span'));
+    const childB = host.appendChild(document.createElement('span'));
+    targetSlot.assign(childA);
+    otherSlot.assign(childB);
+
+    // Fantasmas: slots inseridos e removidos. Suas chaves WeakPtr ficam nulas após a coleta.
+    for (let i = 0; i < ghosts; ++i) {
+        const ghost = document.createElement('slot');
+        shadowRoot.appendChild(ghost).remove();
+        if (i === 0)
+            canaries.push(new WeakRef(ghost));
+    }
+
+    const counter = { ghosts, pumps, events: 0, armed: false };
+    targetSlot.addEventListener('slotchange', () => {
+        if (counter.armed)
+            counter.events++;
+    });
+    return { host, targetSlot, childA, counter };
+}
+
+// ------------------------------------------------------------------
+// Disparo: avança o contador do WeakHashMap e reatribui ao mesmo nó.
+// Semântica correta: nenhum slotchange, porque previous == current.
+// ------------------------------------------------------------------
+function trigger({ targetSlot, childA, counter }) {
+    for (let i = 0; i < counter.pumps; ++i)
+        targetSlot.assignedNodes();
+    targetSlot.assign(childA);
+}
+
+async function main() {
+    const cases = [];
+    for (let ghosts = GHOST_MIN; ghosts <= GHOST_MAX; ghosts += GHOST_STEP)
+        for (let pumps = ghosts; pumps <= ghosts * 3; ++pumps)
+            cases.push(setup(ghosts, pumps));
+    for (let pumps = 0; pumps < CONTROL_CASES; ++pumps)
+        cases.push(setup(0, pumps));
+
+    // Cada await encerra o turno: um WeakRef mantém o alvo vivo até o fim do turno em que foi criado.
+    let collected = 0;
+    if (USE_GC) {
+        for (let round = 0; round < 20 && collected < canaries.length; ++round) {
+            await tick();
+            gc();
+            collected = canaries.filter(ref => !ref.deref()).length;
+        }
+    }
+
+    // Entrega os slotchange do setup antes de armar os contadores.
+    await tick();
+    for (const c of cases)
+        c.counter.armed = true;
+
+    // O host precisa de renderer para o teardown acontecer.
+    void document.body.offsetHeight;
+
+    for (const c of cases)
+        trigger(c);
+
+    // Entrega os slotchange enfileirados pelos disparos.
+    await tick();
+
+    const ghostCases = cases.filter(c => c.counter.ghosts > 0);
+    const controlCases = cases.filter(c => c.counter.ghosts === 0);
+    const ghostFired = ghostCases.filter(c => c.counter.events > 0);
+    const controlFired = controlCases.filter(c => c.counter.events > 0);
+    const sample = ghostFired.slice(0, 40)
+        .map(c => `g${c.counter.ghosts}p${c.counter.pumps}(${c.counter.events})`)
+        .join(' ');
+
+    for (const c of cases)
+        c.host.remove();
+
+    const out = document.createElement('pre');
+    out.textContent = [
+        'This test passes if it does not crash.',
+        `USE_GC=${USE_GC}`,
+        `Canários coletados: ${collected}/${canaries.length}`,
+        `Casos com fantasmas: ${ghostCases.length}; com slotchange espúrio: ${ghostFired.length}`,
+        `Controle sem fantasmas: ${controlCases.length}; com slotchange espúrio: ${controlFired.length} (esperado 0)`,
+        `Amostra g/p(eventos): ${sample}`,
+    ].join('\n');
+    document.body.replaceChildren(out);
+}
+
+main();
 </script>
+</body>
+</html>
