@@ -3,27 +3,33 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>PS4 Ghost Slot GC Diagnostic</title>
+<title>ManualSlotAssignment GC Timing</title>
 <style>
 body {
-    font-family: sans-serif;
     background: white;
     color: black;
+    font-family: sans-serif;
 }
-#host {
+button {
     display: block;
-    width: 200px;
-    min-height: 40px;
+    margin: 6px 0;
+    padding: 8px;
+}
+pre {
+    white-space: pre-wrap;
 }
 </style>
 </head>
 <body>
 
-<h3>Ghost Slot GC Diagnostic</h3>
-<button onclick="startTest()">Start GC Test</button>
-<pre id="log">Ready.</pre>
+<h3>ManualSlotAssignment - GC Timing</h3>
 
-<div id="host"></div>
+<button onclick="run('before')">TEST A - GC before pumps</button>
+<button onclick="run('between')">TEST B - GC after pumps</button>
+<button onclick="run('afterAssign')">TEST C - GC after assign</button>
+<button onclick="run('control')">TEST D - No GC control</button>
+
+<pre id="log">Ready.</pre>
 
 <script>
 const output = document.getElementById('log');
@@ -44,59 +50,80 @@ function gc() {
         gcRec(10);
 }
 
-const host = document.getElementById('host');
+function collect() {
+    gc();
 
-const root = host.attachShadow({
-    mode: 'open',
-    slotAssignment: 'manual'
-});
-
-const target = document.createElement('slot');
-const other = document.createElement('slot');
-
-root.appendChild(target);
-root.appendChild(other);
-
-const childA = document.createElement('span');
-const childB = document.createElement('span');
-
-host.appendChild(childA);
-host.appendChild(childB);
-
-target.assign(childA);
-other.assign(childB);
-
-const registry = new FinalizationRegistry((id) => {
-    collected.push(id);
-});
-
-let collected = [];
-let ghostRefs = [];
-let liveRefs = [];
-
-function createGhosts(count) {
-    for (let i = 0; i < count; i++) {
-        let slot = document.createElement('slot');
-
-        root.appendChild(slot);
-
-        ghostRefs.push(new WeakRef(slot));
-        registry.register(slot, i);
-
-        slot.remove();
-        slot = null;
+    if (window.GCController &&
+        typeof GCController.collect === 'function') {
+        GCController.collect();
     }
 }
 
-function createLiveSlots(count) {
-    for (let i = 0; i < count; i++) {
-        let slot = document.createElement('slot');
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
 
-        root.appendChild(slot);
+function setup(ghosts, pumps) {
+    const host = document.body.appendChild(
+        document.createElement('div')
+    );
 
-        liveRefs.push(new WeakRef(slot));
-        registry.register(slot, 'LIVE-' + i);
+    host.style.width = '100px';
+    host.style.height = '40px';
+
+    const root = host.attachShadow({
+        mode: 'open',
+        slotAssignment: 'manual'
+    });
+
+    const target = root.appendChild(
+        document.createElement('slot')
+    );
+
+    const other = root.appendChild(
+        document.createElement('slot')
+    );
+
+    const a = host.appendChild(
+        document.createElement('span')
+    );
+
+    const b = host.appendChild(
+        document.createElement('span')
+    );
+
+    target.assign(a);
+    other.assign(b);
+
+    const refs = [];
+    const finalized = [];
+
+    const registry = new FinalizationRegistry(id => {
+        finalized.push(id);
+    });
+
+    for (let i = 0; i < ghosts; ++i) {
+        let ghost = document.createElement('slot');
+
+        root.appendChild(ghost);
+
+        refs.push(new WeakRef(ghost));
+        registry.register(ghost, i);
+
+        ghost.remove();
+        ghost = null;
     }
+
+    return {
+        host,
+        root,
+        target,
+        other,
+        pumps,
+        refs,
+        finalized,
+        registry
+    };
 }
 
 function countCollected(refs) {
@@ -110,71 +137,91 @@ function countCollected(refs) {
     return count;
 }
 
-function sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
+async function forceLayout() {
+    document.body.offsetHeight;
+    await sleep(100);
 }
 
-async function startTest() {
+async function run(mode) {
     output.textContent = '';
-    collected = [];
-    ghostRefs = [];
-    liveRefs = [];
 
-    log('CREATING GHOST SLOTS');
+    log('MODE: ' + mode);
+    log('Preparing cases...');
 
-    createGhosts(200);
+    const cases = [];
 
-    log('Ghost slots created: 200');
-    log('Creating live control slots...');
+    // Same ghost count and pump range in every mode.
+    for (let i = 0; i < 10; ++i) {
+        cases.push(setup(200, 200));
+    }
 
-    createLiveSlots(20);
+    await forceLayout();
 
-    log('Live slots created: 20');
-    log('Root children: ' + root.children.length);
+    log('Prepared cases: ' + cases.length);
+    log('Ghosts per case: 200');
+    log('Pumps per case: 200');
 
-    document.body.offsetHeight;
-
-    log('');
-    log('STARTING GC PRESSURE');
-
-    for (let i = 0; i < 30; i++) {
-        gc();
-
-        if (window.GCController &&
-            typeof GCController.collect === 'function') {
-            GCController.collect();
-        }
-
+    if (mode === 'before') {
+        log('GC before pumps...');
+        collect();
         await sleep(100);
     }
 
+    log('Executing assignedNodes pumps...');
+
+    for (const c of cases) {
+        for (let i = 0; i < c.pumps; ++i)
+            c.target.assignedNodes();
+    }
+
+    if (mode === 'between') {
+        log('GC after pumps, before assign...');
+        collect();
+        await sleep(100);
+    }
+
+    log('Executing reassignments...');
+
+    for (const c of cases) {
+        c.target.assign(
+            c.host.appendChild(document.createElement('span'))
+        );
+    }
+
+    if (mode === 'afterAssign') {
+        log('GC after assign, before teardown...');
+        collect();
+        await sleep(100);
+    }
+
+    log('Removing hosts...');
+
+    for (const c of cases)
+        c.host.remove();
+
+    await forceLayout();
+
     log('');
     log('RESULTS');
-    log('Ghosts collected (WeakRef): ' +
-        countCollected(ghostRefs) + ' / ' + ghostRefs.length);
 
-    log('Live slots collected (WeakRef): ' +
-        countCollected(liveRefs) + ' / ' + liveRefs.length);
+    let totalCollected = 0;
+    let totalGhosts = 0;
 
-    log('Finalization callbacks: ' + collected.length);
+    for (let i = 0; i < cases.length; ++i) {
+        const c = cases[i];
+        const n = countCollected(c.refs);
 
-    const ghostCallbacks = collected.filter(
-        x => typeof x === 'number'
-    ).length;
+        totalCollected += n;
+        totalGhosts += c.refs.length;
 
-    const liveCallbacks = collected.filter(
-        x => typeof x === 'string'
-    ).length;
+        log('Case ' + (i + 1) +
+            ': ghosts collected = ' + n +
+            '/' + c.refs.length +
+            ', callbacks = ' + c.finalized.length);
+    }
 
-    log('Ghost finalization callbacks: ' + ghostCallbacks);
-    log('Live finalization callbacks: ' + liveCallbacks);
-
-    log('');
-    log('Target assignedNodes: ' +
-        target.assignedNodes().length);
-
-    log('Other assignedNodes: ' +
-        other.assignedNodes().length);
+    log('Total ghost collection: ' +
+        totalCollected + '/' + totalGhosts);
 
     log('TEST FINISHED');
 }
