@@ -2,7 +2,7 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<title>0bab5af - busca de crash (v6)</title>
+<title>0bab5af - reuso do bloco liberado (v7)</title>
 <style>
   body { font-family: sans-serif; margin: 12px; }
   button { font-size: 15px; margin: 3px 0; padding: 7px 9px; display: block; width: 100%; text-align: left; }
@@ -12,8 +12,8 @@
 </style>
 </head>
 <body>
-<h3>0bab5af - busca de crash (v6)</h3>
-<p>Um teste por carregamento da página. Se a página reiniciar, o aviso indica o teste que estava rodando.</p>
+<h3>0bab5af - reuso do bloco liberado (v7)</h3>
+<p>Um teste por carregamento da página. Depois de cada teste, recarregue a página antes de rodar outro.</p>
 <div id="status"></div>
 <div id="buttons"></div>
 <h4>Resultado</h4>
@@ -67,23 +67,28 @@ function range(a, b) {
     return out;
 }
 
-const sum = (arr, f) => arr.reduce((acc, x) => acc + f(x), 0);
+// Início previsto da janela de pumps, por tamanho de g (modelo de contagem do WeakHashMap).
+function windowStart(g) {
+    if (g < 250) return g - 16;
+    if (g < 500) return 491 - g;
+    return 1517 - g;
+}
 
-const GHOSTS_STD = range(2, 10).map(k => k * 10);   // 20, 30, ..., 100
+function pumpsFor(v, g) {
+    const s = windowStart(g) + (v.offset || 0);
+    return range(s, s + 3);
+}
 
-// Pressão de alocação genérica: strings de tamanhos variados, liberadas pelo GC.
-function pressure() {
-    let keep = [];
-    for (let i = 0; i < 20000; ++i)
-        keep.push('s'.repeat(1 + ((i * 37) % 300)) + i);
-    keep = null;
-    gc();
+function inWindow(g, p) {
+    const s = windowStart(g);
+    return p >= s && p <= s + 3;
 }
 
 // ------------------------------------------------------------------
-// Construção de um caso
+// Construção de um caso.
+// depth: cadeia de spans dentro do nó atribuído, percorrida no teardown.
 // ------------------------------------------------------------------
-function setup(ghosts, pumps, kind, extraSlots, canaries, listen) {
+function setup(ghosts, pumps, depth, kind, canaries) {
     const host = document.body.appendChild(document.createElement('div'));
     const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
 
@@ -94,10 +99,11 @@ function setup(ghosts, pumps, kind, extraSlots, canaries, listen) {
     targetSlot.assign(childA);
     otherSlot.assign(childB);
 
-    // Slots extras atribuídos: aumentam as reentradas no teardown.
-    for (let i = 0; i < extraSlots; ++i) {
-        const extra = shadowRoot.appendChild(document.createElement('slot'));
-        extra.assign(host.appendChild(document.createElement('span')));
+    let cur = childA;
+    for (let d = 0; d < depth; ++d) {
+        const s = document.createElement('span');
+        cur.appendChild(s);
+        cur = s;
     }
 
     // Fantasmas: slots inseridos e removidos (entram em m_slots, sem referência de JS).
@@ -110,265 +116,145 @@ function setup(ghosts, pumps, kind, extraSlots, canaries, listen) {
             canaries.last.push(new WeakRef(ghost));
     }
 
-    const counter = { kind, ghosts, pumps, events: 0, armed: false };
-    if (listen) {
-        targetSlot.addEventListener('slotchange', () => {
-            if (counter.armed)
-                counter.events++;
-        });
-    }
+    const counter = { kind, ghosts, pumps, depth, events: 0, armed: false };
+    targetSlot.addEventListener('slotchange', () => {
+        if (counter.armed)
+            counter.events++;
+    });
     return { host, targetSlot, childA, counter };
 }
 
-// ------------------------------------------------------------------
-// Disparo.
-// upstream: nó novo + remove o host, como no seu teste.
-// oracle  : mesmo nó (repeat vezes); 'positive' usa nó novo.
-// ------------------------------------------------------------------
-function trigger(c, v) {
+// Disparo: pumps e reatribuição (mesmo nó; 'positive' usa nó novo).
+function trigger(c) {
     const { host, targetSlot, childA, counter } = c;
     for (let i = 0; i < counter.pumps; ++i)
         targetSlot.assignedNodes();
-
-    if (v.mode === 'upstream') {
-        targetSlot.assign(host.appendChild(document.createElement('span')));
-        host.remove();
-        return;
-    }
-
-    for (let r = 0; r < v.repeat; ++r) {
-        const next = counter.kind === 'positive'
-            ? host.appendChild(document.createElement('span'))
-            : childA;
-        targetSlot.assign(next);
-    }
-    if (v.removeHostEach)
-        host.remove();
+    const next = counter.kind === 'positive'
+        ? host.appendChild(document.createElement('span'))
+        : childA;
+    targetSlot.assign(next);
 }
 
 // ------------------------------------------------------------------
-// Uma passada: monta casos, coleta, dispara e resume.
+// Execução de uma variante
 // ------------------------------------------------------------------
-async function runPass(v) {
-    const canaries = (v.gc && v.canaries) ? { first: [], last: [] } : null;
+async function runVariant(v) {
+    const t0 = performance.now();
+    const canaries = { first: [], last: [] };
     const cases = [];
 
-    for (const g of v.ghostSizes)
-        for (const p of v.pumpsFor(g))
-            cases.push(setup(g, p, 'ghost', v.extraSlots, canaries, v.count));
-    for (let i = 0; i < v.positive; ++i)
-        cases.push(setup(0, 0, 'positive', v.extraSlots, null, v.count));
+    for (const g of v.gs)
+        for (const d of v.depths)
+            for (const p of pumpsFor(v, g))
+                cases.push(setup(g, p, d, 'ghost', canaries));
+    for (let i = 0; i < 5; ++i)
+        cases.push(setup(0, 0, 0, 'positive', null));
 
     let collectedFirst = 0;
     let collectedLast = 0;
-    if (v.gc) {
-        if (canaries) {
-            for (let round = 0; round < 20; ++round) {
-                await tick();
-                gc();
-                collectedFirst = canaries.first.filter(r => !r.deref()).length;
-                collectedLast = canaries.last.filter(r => !r.deref()).length;
-                if (collectedFirst === canaries.first.length && collectedLast === canaries.last.length)
-                    break;
-            }
-        } else {
-            gc();
-        }
+    for (let round = 0; round < 20; ++round) {
+        await tick();
+        gc();
+        collectedFirst = canaries.first.filter(r => !r.deref()).length;
+        collectedLast = canaries.last.filter(r => !r.deref()).length;
+        if (collectedFirst === canaries.first.length && collectedLast === canaries.last.length)
+            break;
     }
 
-    if (v.mode === 'oracle') {
-        await tick();                      // entrega os slotchange do setup antes de armar
-        for (const c of cases)
-            c.counter.armed = true;
-    }
-
-    if (v.pressure)
-        pressure();
+    await tick();                          // entrega os slotchange do setup antes de armar
+    for (const c of cases)
+        c.counter.armed = true;
 
     void document.body.offsetHeight;       // o host precisa de renderer para o teardown
 
-    for (const c of cases) {
-        trigger(c, v);
-        if (v.awaitEach)
-            await tick();
-    }
-
-    if (v.mode === 'upstream') {
-        return {
-            total: cases.length, ghostTotal: 0, ghostFired: 0,
-            positiveTotal: 0, positiveOk: 0, byG: [],
-            collectedFirst, collectedLast, canaryTotal: 0,
-        };
-    }
+    for (const c of cases)
+        trigger(c);
 
     await tick();                          // entrega os slotchange enfileirados
 
     const ghostCases = cases.filter(c => c.counter.kind === 'ghost');
     const positiveCases = cases.filter(c => c.counter.kind === 'positive');
-    const ghostFired = ghostCases.filter(c => c.counter.events > 0);
-    const positiveOk = positiveCases.filter(c => c.counter.events === 1);
+    const positiveOk = positiveCases.filter(c => c.counter.events === 1).length;
 
-    const byG = new Map();
-    for (const c of ghostFired) {
-        if (!byG.has(c.counter.ghosts))
-            byG.set(c.counter.ghosts, []);
-        byG.get(c.counter.ghosts).push(c.counter.pumps);
+    // Agrupa por (g, D); cada p mostra + (evento) ou - (sem evento).
+    const groups = new Map();
+    for (const c of ghostCases) {
+        const key = `g=${c.counter.ghosts} D=${c.counter.depth}`;
+        if (!groups.has(key))
+            groups.set(key, []);
+        groups.get(key).push(c);
+    }
+
+    const lines = [];
+    const candidates = [];
+    for (const [key, arr] of groups) {
+        arr.sort((a, b) => a.counter.pumps - b.counter.pumps);
+        const g = arr[0].counter.ghosts;
+        const parts = arr.map(c => {
+            const fired = c.counter.events > 0;
+            const inW = inWindow(g, c.counter.pumps);
+            if (inW && !fired)
+                candidates.push(`${key} p=${c.counter.pumps}: janela sem evento`);
+            if (!inW && fired)
+                candidates.push(`${key} p=${c.counter.pumps}: evento fora da janela`);
+            return `p${c.counter.pumps}${fired ? '+' : '-'}`;
+        });
+        lines.push(`  ${key}: ${parts.join(' ')}`);
     }
 
     for (const c of cases)
         c.host.remove();
 
-    return {
-        total: cases.length,
-        ghostTotal: ghostCases.length,
-        ghostFired: ghostFired.length,
-        positiveTotal: positiveCases.length,
-        positiveOk: positiveOk.length,
-        byG: [...byG.entries()],
-        collectedFirst,
-        collectedLast,
-        canaryTotal: canaries ? canaries.first.length : 0,
-    };
-}
-
-// ------------------------------------------------------------------
-// Variantes: valores padrão do modo oracle, sobrescritos por variant()
-// ------------------------------------------------------------------
-function variant(o) {
-    return Object.assign({
-        id: 'x', label: 'x', mode: 'oracle',
-        ghostSizes: GHOSTS_STD,
-        pumpsFor: g => range(Math.max(0, g - 18), g - 11),
-        gc: true, canaries: true, count: true, positive: 5,
-        extraSlots: 0, repeat: 1, pressure: false, awaitEach: false,
-        removeHostEach: false, passes: 1,
-    }, o);
-}
-
-const VARIANTS = [
-    variant({
-        id: 'u1', mode: 'upstream', count: false, canaries: false, positive: 0,
-        label: 'U1. Upstream exato (seu teste, sem alteração)',
-        pumpsFor: g => range(g, 3 * g),
-    }),
-    variant({
-        id: 'u2', mode: 'upstream', count: false, canaries: false, positive: 0,
-        label: 'U2. Upstream com banda g-20..g+20',
-        pumpsFor: g => range(Math.max(0, g - 20), g + 20),
-    }),
-    variant({
-        id: 'u3', mode: 'upstream', count: false, canaries: false, positive: 0, pressure: true,
-        label: 'U3. Upstream com banda g-20..g+20 e pressão de alocação',
-        pumpsFor: g => range(Math.max(0, g - 20), g + 20),
-    }),
-    variant({
-        id: 'o1',
-        label: 'O1. Reprodução: mesmo nó, banda g-18..g-11',
-    }),
-    variant({
-        id: 'o2', extraSlots: 3,
-        label: 'O2. Mesmo nó, 3 slots extras, banda g-24..g-5',
-        pumpsFor: g => range(Math.max(0, g - 24), g - 5),
-    }),
-    variant({
-        id: 'o3', repeat: 2,
-        label: 'O3. Mesmo nó reatribuído 2 vezes por caso',
-    }),
-    variant({
-        id: 'o4', pressure: true,
-        label: 'O4. Pressão de alocação antes do disparo',
-    }),
-    variant({
-        id: 'o5', awaitEach: true,
-        label: 'O5. Um turno de evento por caso (await entre disparos)',
-    }),
-    variant({
-        id: 'o6', removeHostEach: true,
-        label: 'O6. Remove o host após cada disparo (eventos de remoção também contam)',
-    }),
-    variant({
-        id: 'o7', passes: 3,
-        label: 'O7. Três passadas da banda g-18..g-11',
-    }),
-    variant({
-        id: 'o8', gc: false,
-        label: 'O8. Controle negativo: sem GC',
-    }),
-    variant({
-        id: 'o9', extraSlots: 3, repeat: 2, pressure: true, awaitEach: true, passes: 2,
-        label: 'O9. Tudo junto: 3 slots extras, 2 reatribuições, pressão, await e 2 passadas',
-        pumpsFor: g => range(Math.max(0, g - 24), g - 5),
-    }),
-    variant({
-        id: 'b800', ghostSizes: [800], pumpsFor: () => range(712, 724),
-        label: 'B1. Tabela grande: g=800, p=712..724 (previsto 717..720)',
-    }),
-    variant({
-        id: 'b1000', ghostSizes: [1000], pumpsFor: () => range(512, 524),
-        label: 'B2. Tabela grande: g=1000, p=512..524 (previsto 517..520)',
-    }),
-    variant({
-        id: 'b1000p', ghostSizes: [1000], pumpsFor: () => range(512, 524), pressure: true,
-        label: 'B3. Tabela grande: g=1000, p=512..524, com pressão',
-    }),
-    variant({
-        id: 'b2000', ghostSizes: [2000], pumpsFor: () => range(1560, 1575),
-        label: 'B4. Tabela grande: g=2000, p=1560..1575 (usa bastante memória)',
-    }),
-    variant({
-        id: 'b4000', ghostSizes: [4000], pumpsFor: () => range(3655, 3675),
-        label: 'B5. Tabela grande: g=4000, p=3655..3675 (muita memória; pode faltar memória)',
-    }),
-];
-
-// ------------------------------------------------------------------
-// Execução e formatação
-// ------------------------------------------------------------------
-async function runVariant(v) {
-    const t0 = performance.now();
-    const res = [];
-    for (let i = 0; i < v.passes; ++i)
-        res.push(await runPass(v));
-
-    const lines = [
+    const out = [
         `Teste: ${v.label}`,
-        `Passadas: ${v.passes}; tempo: ${Math.round(performance.now() - t0)} ms`,
-        `Casos executados: ${sum(res, r => r.total)}`,
+        `Casos: ${cases.length}; tempo: ${Math.round(performance.now() - t0)} ms`,
+        `Canários primeiro fantasma: ${collectedFirst}/${canaries.first.length}`,
+        `Canários último fantasma: ${collectedLast}/${canaries.last.length}`,
+        `Controle positivo (esperado 1 cada): ${positiveOk}/${positiveCases.length}`,
+        'Resultado por (g, D); + = evento, - = sem evento:',
+        ...lines,
+        `Candidatas: ${candidates.length ? candidates.length : 'nenhuma'}`,
+        ...candidates.map(s => `  ${s}`),
+        candidates.length
+            ? 'Veredito: há candidatas; verifique crash e divergências de janela.'
+            : 'Veredito: nenhuma candidata; comportamento igual ao esperado.',
     ];
-
-    if (v.mode === 'upstream') {
-        lines.push('Concluído sem crash.');
-        return lines.join('\n');
-    }
-
-    if (v.gc && v.canaries) {
-        const ct = sum(res, r => r.canaryTotal);
-        lines.push(`Canários primeiro fantasma: ${sum(res, r => r.collectedFirst)}/${ct}`);
-        lines.push(`Canários último fantasma: ${sum(res, r => r.collectedLast)}/${ct}`);
-    }
-
-    const gF = sum(res, r => r.ghostFired);
-    lines.push(`Controle positivo (nó novo, esperado 1 cada): ${sum(res, r => r.positiveOk)}/${sum(res, r => r.positiveTotal)}`);
-    lines.push(`Casos com fantasmas: ${sum(res, r => r.ghostTotal)}; com slotchange espúrio: ${gF}`);
-
-    const agg = new Map();
-    for (const r of res)
-        for (const [g, ps] of r.byG) {
-            if (!agg.has(g))
-                agg.set(g, []);
-            agg.get(g).push(...ps);
-        }
-    lines.push('Janela observada (g: pumps que dispararam):');
-    if (agg.size === 0)
-        lines.push('  nenhuma');
-    for (const [g, ps] of agg)
-        lines.push(`  g=${g}: p=${ps.join(',')}`);
-
-    lines.push(gF
-        ? 'Veredito: EVENTO ESPÚRIO observado nos casos com fantasmas.'
-        : 'Veredito: nenhum evento espúrio nos casos com fantasmas.');
-    return lines.join('\n');
+    return out.join('\n');
 }
+
+// ------------------------------------------------------------------
+// Variantes: um botão para cada uma
+// ------------------------------------------------------------------
+const VARIANTS = [
+    {
+        id: 't32', label: '1. Classes pequenas: g=20, 40, 90 (janela), D=0',
+        gs: [20, 40, 90], depths: [0],
+    },
+    {
+        id: 't256', label: '2. Classes médias: g=180, 380, 400 (janela), D=0',
+        gs: [180, 380, 400], depths: [0],
+    },
+    {
+        id: 't2048', label: '3. Classes grandes: g=800, 1000 (janela), D=0',
+        gs: [800, 1000], depths: [0],
+    },
+    {
+        id: 'd16', label: '4. Profundidade D=16 em g=180 (janela)',
+        gs: [180], depths: [16],
+    },
+    {
+        id: 'd64', label: '5. Profundidade D=64 em g=180 (janela)',
+        gs: [180], depths: [64],
+    },
+    {
+        id: 'd256', label: '6. Profundidade D=256 em g=180 (janela)',
+        gs: [180], depths: [256],
+    },
+    {
+        id: 'ctrl', label: '7. Controle fora de fase: g=180, janela−10, D=0 e D=256',
+        gs: [180], depths: [0, 256], offset: -10,
+    },
+];
 
 // ------------------------------------------------------------------
 // Interface
@@ -400,7 +286,7 @@ async function runSelected(v) {
     store.set('run', { id: v.id, label: v.label, startedAt: new Date().toISOString() });
     const out = document.getElementById('output');
     out.textContent = `Rodando: ${v.label} ...`;
-    await tick();                          // deixa a tela atualizar antes do trabalho pesado
+    await tick();
 
     let text;
     try {
