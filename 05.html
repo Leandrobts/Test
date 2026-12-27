@@ -2,18 +2,45 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<title>0bab5af - oráculo de slotchange espúrio</title>
+<title>0bab5af - bateria de testes (v5)</title>
+<style>
+  body { font-family: sans-serif; margin: 12px; }
+  button { font-size: 16px; margin: 4px 0; padding: 8px 10px; display: block; width: 100%; text-align: left; }
+  button:disabled { opacity: 0.5; }
+  pre { background: #eee; padding: 8px; white-space: pre-wrap; font-size: 13px; }
+  #status { color: #a00; font-weight: bold; }
+</style>
 </head>
 <body>
+<h3>0bab5af - bateria de testes (v5): tabela grande</h3>
+<p>Um teste por carregamento da página. Depois de cada teste, recarregue a página antes de rodar outro.</p>
+<div id="status"></div>
+<div id="buttons"></div>
+<h4>Resultado</h4>
+<pre id="output">Nenhum teste rodado nesta página.</pre>
+<h4>Histórico (salvo neste navegador)</h4>
+<pre id="history"></pre>
+
 <script>
 // ------------------------------------------------------------------
-// Configuração
+// Persistência: registra o teste em andamento, para identificar crash
 // ------------------------------------------------------------------
-const USE_GC = true;          // false = controle negativo (sem coleta explícita)
-const GHOST_MIN = 20;
-const GHOST_MAX = 100;
-const GHOST_STEP = 10;
-const CONTROL_CASES = 60;     // casos sem fantasmas, para a linha de base
+const store = {
+    get(key, fallback) {
+        try {
+            const raw = localStorage.getItem(key);
+            return raw === null ? fallback : JSON.parse(raw);
+        } catch (e) {
+            return fallback;
+        }
+    },
+    set(key, value) {
+        try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { }
+    },
+    del(key) {
+        try { localStorage.removeItem(key); } catch (e) { }
+    }
+};
 
 // ------------------------------------------------------------------
 // gc(): função do usuário, sem alteração
@@ -32,10 +59,18 @@ function gc() {
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 
-// Um canário (WeakRef) por caso com fantasmas, no primeiro fantasma.
-const canaries = [];
+// Intervalo inclusivo [a, b].
+function range(a, b) {
+    const out = [];
+    for (let i = a; i <= b; ++i)
+        out.push(i);
+    return out;
+}
 
-function setup(ghosts, pumps) {
+// ------------------------------------------------------------------
+// Construção de um caso
+// ------------------------------------------------------------------
+function setup(ghosts, pumps, kind, canaries, listen) {
     const host = document.body.appendChild(document.createElement('div'));
     const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
 
@@ -46,88 +81,219 @@ function setup(ghosts, pumps) {
     targetSlot.assign(childA);
     otherSlot.assign(childB);
 
-    // Fantasmas: slots inseridos e removidos. Suas chaves WeakPtr ficam nulas após a coleta.
+    // Fantasmas: slots inseridos e removidos (entram em m_slots, sem referência de JS).
     for (let i = 0; i < ghosts; ++i) {
         const ghost = document.createElement('slot');
         shadowRoot.appendChild(ghost).remove();
-        if (i === 0)
-            canaries.push(new WeakRef(ghost));
+        if (canaries && i === 0)
+            canaries.first.push(new WeakRef(ghost));
+        if (canaries && i === ghosts - 1)
+            canaries.last.push(new WeakRef(ghost));
     }
 
-    const counter = { ghosts, pumps, events: 0, armed: false };
-    targetSlot.addEventListener('slotchange', () => {
-        if (counter.armed)
-            counter.events++;
-    });
+    const counter = { kind, ghosts, pumps, events: 0, armed: false };
+    if (listen) {
+        targetSlot.addEventListener('slotchange', () => {
+            if (counter.armed)
+                counter.events++;
+        });
+    }
     return { host, targetSlot, childA, counter };
 }
 
 // ------------------------------------------------------------------
 // Disparo: avança o contador do WeakHashMap e reatribui ao mesmo nó.
-// Semântica correta: nenhum slotchange, porque previous == current.
+// 'positive' usa nó novo (controle de contagem).
 // ------------------------------------------------------------------
-function trigger({ targetSlot, childA, counter }) {
+function trigger(c) {
+    const { targetSlot, childA, host, counter } = c;
     for (let i = 0; i < counter.pumps; ++i)
         targetSlot.assignedNodes();
-    targetSlot.assign(childA);
+    const next = counter.kind === 'positive'
+        ? host.appendChild(document.createElement('span'))
+        : childA;
+    targetSlot.assign(next);
 }
 
-async function main() {
+// ------------------------------------------------------------------
+// Execução de uma variante
+// ------------------------------------------------------------------
+async function runVariant(v) {
+    const t0 = performance.now();
+    const canaries = v.canaries ? { first: [], last: [] } : null;
     const cases = [];
-    for (let ghosts = GHOST_MIN; ghosts <= GHOST_MAX; ghosts += GHOST_STEP)
-        for (let pumps = ghosts; pumps <= ghosts * 3; ++pumps)
-            cases.push(setup(ghosts, pumps));
-    for (let pumps = 0; pumps < CONTROL_CASES; ++pumps)
-        cases.push(setup(0, pumps));
 
-    // Cada await encerra o turno: um WeakRef mantém o alvo vivo até o fim do turno em que foi criado.
-    let collected = 0;
-    if (USE_GC) {
-        for (let round = 0; round < 20 && collected < canaries.length; ++round) {
+    for (const g of v.ghostSizes)
+        for (const p of v.pumpsFor(g))
+            cases.push(setup(g, p, 'ghost', canaries, v.listen));
+    for (let i = 0; i < v.controls.positive; ++i)
+        cases.push(setup(0, 0, 'positive', null, v.listen));
+
+    let collectedFirst = 0;
+    let collectedLast = 0;
+
+    if (v.useGC && canaries) {
+        for (let round = 0; round < 20; ++round) {
             await tick();
             gc();
-            collected = canaries.filter(ref => !ref.deref()).length;
+            collectedFirst = canaries.first.filter(r => !r.deref()).length;
+            collectedLast = canaries.last.filter(r => !r.deref()).length;
+            if (collectedFirst === canaries.first.length && collectedLast === canaries.last.length)
+                break;
         }
     }
-
-    // Entrega os slotchange do setup antes de armar os contadores.
-    await tick();
+    await tick();                          // entrega os slotchange do setup antes de armar
     for (const c of cases)
         c.counter.armed = true;
 
-    // O host precisa de renderer para o teardown acontecer.
-    void document.body.offsetHeight;
+    void document.body.offsetHeight;       // o host precisa de renderer para o teardown
 
     for (const c of cases)
         trigger(c);
 
-    // Entrega os slotchange enfileirados pelos disparos.
-    await tick();
+    await tick();                          // entrega os slotchange enfileirados
 
-    const ghostCases = cases.filter(c => c.counter.ghosts > 0);
-    const controlCases = cases.filter(c => c.counter.ghosts === 0);
+    const ghostCases = cases.filter(c => c.counter.kind === 'ghost');
+    const positiveCases = cases.filter(c => c.counter.kind === 'positive');
     const ghostFired = ghostCases.filter(c => c.counter.events > 0);
-    const controlFired = controlCases.filter(c => c.counter.events > 0);
-    const sample = ghostFired.slice(0, 40)
-        .map(c => `g${c.counter.ghosts}p${c.counter.pumps}(${c.counter.events})`)
-        .join(' ');
+    const positiveOk = positiveCases.filter(c => c.counter.events === 1);
+
+    const byG = new Map();
+    for (const c of ghostFired) {
+        if (!byG.has(c.counter.ghosts))
+            byG.set(c.counter.ghosts, []);
+        byG.get(c.counter.ghosts).push(c.counter.pumps);
+    }
+    const windowLines = [...byG].map(([g, ps]) => `  g=${g}: p=${ps.join(',')}`);
 
     for (const c of cases)
         c.host.remove();
 
-    const out = document.createElement('pre');
-    out.textContent = [
-        'This test passes if it does not crash.',
-        `USE_GC=${USE_GC}`,
-        `Canários coletados: ${collected}/${canaries.length}`,
-        `Casos com fantasmas: ${ghostCases.length}; com slotchange espúrio: ${ghostFired.length}`,
-        `Controle sem fantasmas: ${controlCases.length}; com slotchange espúrio: ${controlFired.length} (esperado 0)`,
-        `Amostra g/p(eventos): ${sample}`,
-    ].join('\n');
-    document.body.replaceChildren(out);
+    const lines = [
+        `Teste: ${v.label}`,
+        `Casos: ${cases.length}; tempo: ${Math.round(performance.now() - t0)} ms`,
+    ];
+    if (canaries) {
+        lines.push(`Canários primeiro fantasma: ${collectedFirst}/${canaries.first.length}`);
+        lines.push(`Canários último fantasma: ${collectedLast}/${canaries.last.length}`);
+    }
+    if (positiveCases.length)
+        lines.push(`Controle positivo (nó novo, esperado 1 cada): ${positiveOk.length}/${positiveCases.length}`);
+    lines.push(`Casos com fantasmas: ${ghostCases.length}; com slotchange espúrio: ${ghostFired.length}`);
+    lines.push('Janela observada (g: pumps que dispararam):');
+    lines.push(...(windowLines.length ? windowLines : ['  nenhuma']));
+    lines.push(ghostFired.length
+        ? 'Veredito: EVENTO ESPÚRIO observado nos casos com fantasmas.'
+        : 'Veredito: nenhum evento espúrio nos casos com fantasmas.');
+    return lines.join('\n');
 }
 
-main();
+// ------------------------------------------------------------------
+// Variantes: um botão para cada uma.
+// Modelo para g >= ~500 (limpeza no setup zera o contador):
+//   janela em p ≈ 1517 - g (4 valores consecutivos).
+// ------------------------------------------------------------------
+const VARIANTS = [
+    {
+        id: 'g800',
+        label: '1. g=800, p=705..730 (esperado: eventos em p≈717..720)',
+        ghostSizes: [800],
+        pumpsFor: () => range(705, 730),
+        useGC: true, canaries: true, listen: true,
+        controls: { positive: 5 },
+    },
+    {
+        id: 'neg800',
+        label: '2. Controle negativo: g=800, p=690..704 (esperado: nenhum evento)',
+        ghostSizes: [800],
+        pumpsFor: () => range(690, 704),
+        useGC: true, canaries: true, listen: true,
+        controls: { positive: 5 },
+    },
+    {
+        id: 'g1000',
+        label: '3. g=1000, p=505..530 (esperado: eventos em p≈517..520)',
+        ghostSizes: [1000],
+        pumpsFor: () => range(505, 530),
+        useGC: true, canaries: true, listen: true,
+        controls: { positive: 5 },
+    },
+    {
+        id: 'neg1000',
+        label: '4. Controle negativo: g=1000, p=530..545 (esperado: nenhum evento)',
+        ghostSizes: [1000],
+        pumpsFor: () => range(530, 545),
+        useGC: true, canaries: true, listen: true,
+        controls: { positive: 5 },
+    },
+];
+
+// ------------------------------------------------------------------
+// Interface
+// ------------------------------------------------------------------
+let usedThisLoad = false;
+
+function render() {
+    const box = document.getElementById('buttons');
+    box.replaceChildren();
+    for (const v of VARIANTS) {
+        const b = document.createElement('button');
+        b.textContent = v.label;
+        b.disabled = usedThisLoad;
+        b.onclick = () => runSelected(v);
+        box.appendChild(b);
+    }
+}
+
+function showHistory() {
+    const h = store.get('history', []);
+    document.getElementById('history').textContent = h.length
+        ? h.map(e => `[${e.at}] ${e.id}\n${e.text}`).join('\n\n----\n\n')
+        : '(vazio)';
+}
+
+async function runSelected(v) {
+    usedThisLoad = true;
+    render();
+    store.set('run', { id: v.id, label: v.label, startedAt: new Date().toISOString() });
+    const out = document.getElementById('output');
+    out.textContent = `Rodando: ${v.label} ...`;
+    await tick();                          // deixa a tela atualizar antes do trabalho pesado
+
+    let text;
+    try {
+        text = await runVariant(v);
+    } catch (e) {
+        text = `Teste: ${v.label}\nErro JS: ${e && e.message}`;
+    }
+
+    store.del('run');
+    const history = store.get('history', []);
+    history.push({ id: v.id, at: new Date().toISOString(), text });
+    store.set('history', history.slice(-20));
+    out.textContent = text + '\n\nRecarregue a página para rodar outro teste.';
+    showHistory();
+}
+
+// ------------------------------------------------------------------
+// Carregamento: se a página morreu durante um teste, registra isso.
+// ------------------------------------------------------------------
+const pending = store.get('run', null);
+if (pending) {
+    const h = store.get('history', []);
+    h.push({
+        id: pending.id,
+        at: pending.startedAt,
+        text: `Teste: ${pending.label}\nNÃO TERMINOU: provável crash, travamento ou falta de memória.`,
+    });
+    store.set('history', h.slice(-20));
+    store.del('run');
+    document.getElementById('status').textContent =
+        `Atenção: o teste "${pending.label}" estava em execução quando a página foi encerrada.`;
+}
+
+render();
+showHistory();
 </script>
 </body>
 </html>
