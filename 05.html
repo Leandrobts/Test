@@ -3,36 +3,30 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>ManualSlotAssignment GC Timing</title>
+<title>ManualSlotAssignment Reentrancy Battery</title>
 <style>
-body {
-    background: white;
-    color: black;
-    font-family: sans-serif;
-}
-button {
-    display: block;
-    margin: 6px 0;
-    padding: 8px;
-}
-pre {
-    white-space: pre-wrap;
-}
+body { background:white; color:black; font-family:sans-serif; }
+button { display:block; margin:5px; padding:8px; }
+pre { white-space:pre-wrap; }
 </style>
 </head>
 <body>
 
-<h3>ManualSlotAssignment - GC Timing</h3>
+<h3>ManualSlotAssignment - Reentrancy Battery</h3>
 
-<button onclick="run('before')">TEST A - GC before pumps</button>
-<button onclick="run('between')">TEST B - GC after pumps</button>
-<button onclick="run('afterAssign')">TEST C - GC after assign</button>
-<button onclick="run('control')">TEST D - No GC control</button>
+<button onclick="run('connected')">TEST A - connectedCallback</button>
+<button onclick="run('disconnected')">TEST B - disconnectedCallback</button>
+<button onclick="run('attribute')">TEST C - attributeChangedCallback</button>
+<button onclick="run('mutation')">TEST D - DOMNodeRemoved</button>
+<button onclick="run('slotchange')">TEST E - slotchange</button>
+<button onclick="run('observer')">TEST F - MutationObserver</button>
 
 <pre id="log">Ready.</pre>
 
 <script>
 const output = document.getElementById('log');
+
+let active = null;
 
 function log(s) {
     output.textContent += s + '\n';
@@ -50,26 +44,60 @@ function gc() {
         gcRec(10);
 }
 
-function collect() {
-    gc();
+function reenter(c, source) {
+    if (!c || c.fired)
+        return;
 
-    if (window.GCController &&
-        typeof GCController.collect === 'function') {
-        GCController.collect();
+    c.fired = true;
+    c.reentries++;
+
+    log('REENTRY: ' + source);
+
+    try {
+        c.target.assignedNodes();
+
+        c.target.assign(c.extra);
+
+        c.target.assignedNodes();
+
+        log('Reentry completed: ' + source);
+    } catch (e) {
+        log('Reentry error: ' + e);
     }
 }
 
-function sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
+class ReentryElement extends HTMLElement {
+    connectedCallback() {
+        if (active && active.mode === 'connected')
+            reenter(active, 'connectedCallback');
+    }
+
+    disconnectedCallback() {
+        if (active && active.mode === 'disconnected')
+            reenter(active, 'disconnectedCallback');
+    }
+
+    attributeChangedCallback() {
+        if (active && active.mode === 'attribute')
+            reenter(active, 'attributeChangedCallback');
+    }
+
+    static get observedAttributes() {
+        return ['trigger'];
+    }
 }
 
-function setup(ghosts, pumps) {
-    const host = document.body.appendChild(
-        document.createElement('div')
-    );
+if (!customElements.get('x-reentry'))
+    customElements.define('x-reentry', ReentryElement);
 
-    host.style.width = '100px';
-    host.style.height = '40px';
+function setup(mode) {
+    const host = document.createElement('div');
+
+    host.style.width = '200px';
+    host.style.height = '50px';
+    host.style.position = 'relative';
+
+    document.body.appendChild(host);
 
     const root = host.attachShadow({
         mode: 'open',
@@ -92,138 +120,165 @@ function setup(ghosts, pumps) {
         document.createElement('span')
     );
 
+    const extra = host.appendChild(
+        document.createElement('span')
+    );
+
     target.assign(a);
     other.assign(b);
 
-    const refs = [];
-    const finalized = [];
-
-    const registry = new FinalizationRegistry(id => {
-        finalized.push(id);
-    });
-
-    for (let i = 0; i < ghosts; ++i) {
+    // Prepare ghost slots.
+    for (let i = 0; i < 200; i++) {
         let ghost = document.createElement('slot');
-
         root.appendChild(ghost);
-
-        refs.push(new WeakRef(ghost));
-        registry.register(ghost, i);
-
         ghost.remove();
-        ghost = null;
     }
 
+    const element = document.createElement('x-reentry');
+    host.appendChild(element);
+
     return {
+        mode,
         host,
         root,
         target,
         other,
-        pumps,
-        refs,
-        finalized,
-        registry
+        a,
+        b,
+        extra,
+        element,
+        fired: false,
+        reentries: 0,
+        observer: null
     };
 }
 
-function countCollected(refs) {
-    let count = 0;
-
-    for (const ref of refs) {
-        if (ref.deref() === undefined)
-            count++;
+function prepareMode(c) {
+    if (c.mode === 'mutation') {
+        c.extra.addEventListener('DOMNodeRemoved', function() {
+            reenter(c, 'DOMNodeRemoved');
+        });
     }
 
-    return count;
+    if (c.mode === 'slotchange') {
+        c.target.addEventListener('slotchange', function() {
+            reenter(c, 'slotchange');
+        });
+    }
+
+    if (c.mode === 'observer') {
+        c.observer = new MutationObserver(function() {
+            reenter(c, 'MutationObserver');
+        });
+
+        c.observer.observe(c.host, {
+            childList: true,
+            subtree: true
+        });
+    }
 }
 
-async function forceLayout() {
-    document.body.offsetHeight;
-    await sleep(100);
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 async function run(mode) {
     output.textContent = '';
-
     log('MODE: ' + mode);
-    log('Preparing cases...');
 
-    const cases = [];
+    active = null;
 
-    // Same ghost count and pump range in every mode.
-    for (let i = 0; i < 10; ++i) {
-        cases.push(setup(200, 200));
-    }
+    let c;
 
-    await forceLayout();
+    try {
+        c = setup(mode);
+        prepareMode(c);
 
-    log('Prepared cases: ' + cases.length);
-    log('Ghosts per case: 200');
-    log('Pumps per case: 200');
+        log('Host and ShadowRoot prepared.');
+        log('Ghost slots: 200');
 
-    if (mode === 'before') {
-        log('GC before pumps...');
-        collect();
+        document.body.offsetHeight;
+
+        log('Running GC...');
+        gc();
+
         await sleep(100);
-    }
 
-    log('Executing assignedNodes pumps...');
+        if (mode === 'connected') {
+            active = c;
 
-    for (const c of cases) {
-        for (let i = 0; i < c.pumps; ++i)
-            c.target.assignedNodes();
-    }
+            const node = document.createElement('x-reentry');
+            c.host.appendChild(node);
 
-    if (mode === 'between') {
-        log('GC after pumps, before assign...');
-        collect();
+            c.target.assign(node);
+        }
+
+        else if (mode === 'disconnected') {
+            active = c;
+            c.host.remove();
+        }
+
+        else if (mode === 'attribute') {
+            active = c;
+            c.element.setAttribute('trigger', '1');
+        }
+
+        else if (mode === 'mutation') {
+            active = c;
+
+            const node = document.createElement('span');
+            c.host.appendChild(node);
+
+            node.remove();
+        }
+
+        else if (mode === 'slotchange') {
+            active = c;
+
+            c.target.assign(c.extra);
+
+            await sleep(100);
+        }
+
+        else if (mode === 'observer') {
+            active = c;
+
+            const node = document.createElement('span');
+            c.host.appendChild(node);
+
+            await sleep(100);
+        }
+
+        // Preserve the original teardown operation for
+        // cases whose host has not already been removed.
+        if (c.host.isConnected) {
+            c.target.assign(
+                c.host.appendChild(document.createElement('span'))
+            );
+
+            c.host.remove();
+        }
+
         await sleep(100);
+
+        log('');
+        log('RESULT');
+        log('Reentry fired: ' + c.fired);
+        log('Reentry count: ' + c.reentries);
+        log('Mode: ' + mode);
+        log('TEST FINISHED');
+
+    } catch (e) {
+        log('TEST ERROR: ' + e);
+    } finally {
+        active = null;
+
+        if (c && c.observer)
+            c.observer.disconnect();
+
+        if (c && c.host.isConnected)
+            c.host.remove();
     }
-
-    log('Executing reassignments...');
-
-    for (const c of cases) {
-        c.target.assign(
-            c.host.appendChild(document.createElement('span'))
-        );
-    }
-
-    if (mode === 'afterAssign') {
-        log('GC after assign, before teardown...');
-        collect();
-        await sleep(100);
-    }
-
-    log('Removing hosts...');
-
-    for (const c of cases)
-        c.host.remove();
-
-    await forceLayout();
-
-    log('');
-    log('RESULTS');
-
-    let totalCollected = 0;
-    let totalGhosts = 0;
-
-    for (let i = 0; i < cases.length; ++i) {
-        const c = cases[i];
-        const n = countCollected(c.refs);
-
-        totalCollected += n;
-        totalGhosts += c.refs.length;
-
-        log('Case ' + (i + 1) +
-            ': ghosts collected = ' + n +
-            '/' + c.refs.length +
-            ', callbacks = ' + c.finalized.length);
-    }
-
-    log('Total ghost collection: ' +
-        totalCollected + '/' + totalGhosts);
-
-    log('TEST FINISHED');
 }
 </script>
 
