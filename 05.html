@@ -1,6 +1,50 @@
 <!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>0bab5af - busca de crash (v6)</title>
+<style>
+  body { font-family: sans-serif; margin: 12px; }
+  button { font-size: 15px; margin: 3px 0; padding: 7px 9px; display: block; width: 100%; text-align: left; }
+  button:disabled { opacity: 0.5; }
+  pre { background: #eee; padding: 8px; white-space: pre-wrap; font-size: 13px; }
+  #status { color: #a00; font-weight: bold; }
+</style>
+</head>
 <body>
+<h3>0bab5af - busca de crash (v6)</h3>
+<p>Um teste por carregamento da página. Se a página reiniciar, o aviso indica o teste que estava rodando.</p>
+<div id="status"></div>
+<div id="buttons"></div>
+<h4>Resultado</h4>
+<pre id="output">Nenhum teste rodado nesta página.</pre>
+<h4>Histórico (salvo neste navegador)</h4>
+<pre id="history"></pre>
+
 <script>
+// ------------------------------------------------------------------
+// Persistência: registra o teste em andamento, para identificar crash
+// ------------------------------------------------------------------
+const store = {
+    get(key, fallback) {
+        try {
+            const raw = localStorage.getItem(key);
+            return raw === null ? fallback : JSON.parse(raw);
+        } catch (e) {
+            return fallback;
+        }
+    },
+    set(key, value) {
+        try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { }
+    },
+    del(key) {
+        try { localStorage.removeItem(key); } catch (e) { }
+    }
+};
+
+// ------------------------------------------------------------------
+// gc(): função do usuário, sem alteração
+// ------------------------------------------------------------------
 function gc() {
     function gcRec(n) {
         if (n < 1)
@@ -10,10 +54,36 @@ function gc() {
         gcRec(n - 1);
     }
     for (var i = 0; i < 10000; i++)
-        gcRec(10);  
+        gcRec(10);
 }
 
-function setup(ghosts, pumps) {
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+
+// Intervalo inclusivo [a, b].
+function range(a, b) {
+    const out = [];
+    for (let i = a; i <= b; ++i)
+        out.push(i);
+    return out;
+}
+
+const sum = (arr, f) => arr.reduce((acc, x) => acc + f(x), 0);
+
+const GHOSTS_STD = range(2, 10).map(k => k * 10);   // 20, 30, ..., 100
+
+// Pressão de alocação genérica: strings de tamanhos variados, liberadas pelo GC.
+function pressure() {
+    let keep = [];
+    for (let i = 0; i < 20000; ++i)
+        keep.push('s'.repeat(1 + ((i * 37) % 300)) + i);
+    keep = null;
+    gc();
+}
+
+// ------------------------------------------------------------------
+// Construção de um caso
+// ------------------------------------------------------------------
+function setup(ghosts, pumps, kind, extraSlots, canaries, listen) {
     const host = document.body.appendChild(document.createElement('div'));
     const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
 
@@ -24,46 +94,253 @@ function setup(ghosts, pumps) {
     targetSlot.assign(childA);
     otherSlot.assign(childB);
 
-    // Insert and remove ghost slots so m_slots accumulates entries whose WeakPtr keys go null after GC.
-    for (let i = 0; i < ghosts; ++i)
-        shadowRoot.appendChild(document.createElement('slot')).remove();
+    // Slots extras atribuídos: aumentam as reentradas no teardown.
+    for (let i = 0; i < extraSlots; ++i) {
+        const extra = shadowRoot.appendChild(document.createElement('slot'));
+        extra.assign(host.appendChild(document.createElement('span')));
+    }
 
-    return { host, targetSlot, pumps };
+    // Fantasmas: slots inseridos e removidos (entram em m_slots, sem referência de JS).
+    for (let i = 0; i < ghosts; ++i) {
+        const ghost = document.createElement('slot');
+        shadowRoot.appendChild(ghost).remove();
+        if (canaries && i === 0)
+            canaries.first.push(new WeakRef(ghost));
+        if (canaries && i === ghosts - 1)
+            canaries.last.push(new WeakRef(ghost));
+    }
+
+    const counter = { kind, ghosts, pumps, events: 0, armed: false };
+    if (listen) {
+        targetSlot.addEventListener('slotchange', () => {
+            if (counter.armed)
+                counter.events++;
+        });
+    }
+    return { host, targetSlot, childA, counter };
 }
 
-function trigger({ host, targetSlot, pumps }) {
-    // Advance the WeakHashMap operation counter toward its amortized-cleanup threshold.
-    for (let i = 0; i < pumps; ++i)
+// ------------------------------------------------------------------
+// Disparo.
+// upstream: nó novo + remove o host, como no seu teste.
+// oracle  : mesmo nó (repeat vezes); 'positive' usa nó novo.
+// ------------------------------------------------------------------
+function trigger(c, v) {
+    const { host, targetSlot, childA, counter } = c;
+    for (let i = 0; i < counter.pumps; ++i)
         targetSlot.assignedNodes();
 
-    // Reassigning targetSlot tears down renderers; the composed-tree iterator visits otherSlot,
-    // re-enters assignedNodesForSlot, and may trigger a rehash that frees the bucket array.
-    targetSlot.assign(host.appendChild(document.createElement('span')));
-    host.remove();
+    if (v.mode === 'upstream') {
+        targetSlot.assign(host.appendChild(document.createElement('span')));
+        host.remove();
+        return;
+    }
+
+    for (let r = 0; r < v.repeat; ++r) {
+        const next = counter.kind === 'positive'
+            ? host.appendChild(document.createElement('span'))
+            : childA;
+        targetSlot.assign(next);
+    }
+    if (v.removeHostEach)
+        host.remove();
 }
 
-// Each case uses its own shadow root (its own m_slots), and GC only nulls the ghost WeakPtr keys
-// without touching the operation counter, so building every case before a single GCController.collect()
-// is equivalent to collecting per case but avoids ~1000 separate full GCs.
-//
-// The reentrant rehash fires when the WeakHashMap operation counter crosses its amortized-cleanup
-// threshold, which is reset to 2 * table size after each cleanup. With ~ghosts entries in the table
-// that threshold sits near 2 * ghosts, so sweep a band of pump counts bracketing it.
-const cases = [];
-for (let ghosts = 20; ghosts <= 100; ghosts += 10)
-    for (let pumps = ghosts; pumps <= ghosts * 3; ++pumps)
-        cases.push(setup(ghosts, pumps));
+// ------------------------------------------------------------------
+// Uma passada: monta casos, coleta, dispara e resume.
+// ------------------------------------------------------------------
+async function runPass(v) {
+    const canaries = (v.gc && v.canaries) ? { first: [], last: [] } : null;
+    const cases = [];
 
-gc();
+    for (const g of v.ghostSizes)
+        for (const p of v.pumpsFor(g))
+            cases.push(setup(g, p, 'ghost', v.extraSlots, canaries, v.count));
+    for (let i = 0; i < v.positive; ++i)
+        cases.push(setup(0, 0, 'positive', v.extraSlots, null, v.count));
 
-// One layout pass gives every host a renderer so tearDownRenderersAfterSlotChange traverses the
-// composed tree. Doing it once up front (rather than per case) avoids O(n^2) relayout, since each
-// host.remove() below would otherwise re-dirty the document for the next case's forced layout.
-document.body.offsetHeight;
+    let collectedFirst = 0;
+    let collectedLast = 0;
+    if (v.gc) {
+        if (canaries) {
+            for (let round = 0; round < 20; ++round) {
+                await tick();
+                gc();
+                collectedFirst = canaries.first.filter(r => !r.deref()).length;
+                collectedLast = canaries.last.filter(r => !r.deref()).length;
+                if (collectedFirst === canaries.first.length && collectedLast === canaries.last.length)
+                    break;
+            }
+        } else {
+            gc();
+        }
+    }
 
-for (const testCase of cases)
-    trigger(testCase);
+    if (v.mode === 'oracle') {
+        await tick();                      // entrega os slotchange do setup antes de armar
+        for (const c of cases)
+            c.counter.armed = true;
+    }
 
-document.body.textContent = 'This test passes if it does not crash.';
-</script>
-</body>
+    if (v.pressure)
+        pressure();
+
+    void document.body.offsetHeight;       // o host precisa de renderer para o teardown
+
+    for (const c of cases) {
+        trigger(c, v);
+        if (v.awaitEach)
+            await tick();
+    }
+
+    if (v.mode === 'upstream') {
+        return {
+            total: cases.length, ghostTotal: 0, ghostFired: 0,
+            positiveTotal: 0, positiveOk: 0, byG: [],
+            collectedFirst, collectedLast, canaryTotal: 0,
+        };
+    }
+
+    await tick();                          // entrega os slotchange enfileirados
+
+    const ghostCases = cases.filter(c => c.counter.kind === 'ghost');
+    const positiveCases = cases.filter(c => c.counter.kind === 'positive');
+    const ghostFired = ghostCases.filter(c => c.counter.events > 0);
+    const positiveOk = positiveCases.filter(c => c.counter.events === 1);
+
+    const byG = new Map();
+    for (const c of ghostFired) {
+        if (!byG.has(c.counter.ghosts))
+            byG.set(c.counter.ghosts, []);
+        byG.get(c.counter.ghosts).push(c.counter.pumps);
+    }
+
+    for (const c of cases)
+        c.host.remove();
+
+    return {
+        total: cases.length,
+        ghostTotal: ghostCases.length,
+        ghostFired: ghostFired.length,
+        positiveTotal: positiveCases.length,
+        positiveOk: positiveOk.length,
+        byG: [...byG.entries()],
+        collectedFirst,
+        collectedLast,
+        canaryTotal: canaries ? canaries.first.length : 0,
+    };
+}
+
+// ------------------------------------------------------------------
+// Variantes: valores padrão do modo oracle, sobrescritos por variant()
+// ------------------------------------------------------------------
+function variant(o) {
+    return Object.assign({
+        id: 'x', label: 'x', mode: 'oracle',
+        ghostSizes: GHOSTS_STD,
+        pumpsFor: g => range(Math.max(0, g - 18), g - 11),
+        gc: true, canaries: true, count: true, positive: 5,
+        extraSlots: 0, repeat: 1, pressure: false, awaitEach: false,
+        removeHostEach: false, passes: 1,
+    }, o);
+}
+
+const VARIANTS = [
+    variant({
+        id: 'u1', mode: 'upstream', count: false, canaries: false, positive: 0,
+        label: 'U1. Upstream exato (seu teste, sem alteração)',
+        pumpsFor: g => range(g, 3 * g),
+    }),
+    variant({
+        id: 'u2', mode: 'upstream', count: false, canaries: false, positive: 0,
+        label: 'U2. Upstream com banda g-20..g+20',
+        pumpsFor: g => range(Math.max(0, g - 20), g + 20),
+    }),
+    variant({
+        id: 'u3', mode: 'upstream', count: false, canaries: false, positive: 0, pressure: true,
+        label: 'U3. Upstream com banda g-20..g+20 e pressão de alocação',
+        pumpsFor: g => range(Math.max(0, g - 20), g + 20),
+    }),
+    variant({
+        id: 'o1',
+        label: 'O1. Reprodução: mesmo nó, banda g-18..g-11',
+    }),
+    variant({
+        id: 'o2', extraSlots: 3,
+        label: 'O2. Mesmo nó, 3 slots extras, banda g-24..g-5',
+        pumpsFor: g => range(Math.max(0, g - 24), g - 5),
+    }),
+    variant({
+        id: 'o3', repeat: 2,
+        label: 'O3. Mesmo nó reatribuído 2 vezes por caso',
+    }),
+    variant({
+        id: 'o4', pressure: true,
+        label: 'O4. Pressão de alocação antes do disparo',
+    }),
+    variant({
+        id: 'o5', awaitEach: true,
+        label: 'O5. Um turno de evento por caso (await entre disparos)',
+    }),
+    variant({
+        id: 'o6', removeHostEach: true,
+        label: 'O6. Remove o host após cada disparo (eventos de remoção também contam)',
+    }),
+    variant({
+        id: 'o7', passes: 3,
+        label: 'O7. Três passadas da banda g-18..g-11',
+    }),
+    variant({
+        id: 'o8', gc: false,
+        label: 'O8. Controle negativo: sem GC',
+    }),
+    variant({
+        id: 'o9', extraSlots: 3, repeat: 2, pressure: true, awaitEach: true, passes: 2,
+        label: 'O9. Tudo junto: 3 slots extras, 2 reatribuições, pressão, await e 2 passadas',
+        pumpsFor: g => range(Math.max(0, g - 24), g - 5),
+    }),
+    variant({
+        id: 'b800', ghostSizes: [800], pumpsFor: () => range(712, 724),
+        label: 'B1. Tabela grande: g=800, p=712..724 (previsto 717..720)',
+    }),
+    variant({
+        id: 'b1000', ghostSizes: [1000], pumpsFor: () => range(512, 524),
+        label: 'B2. Tabela grande: g=1000, p=512..524 (previsto 517..520)',
+    }),
+    variant({
+        id: 'b1000p', ghostSizes: [1000], pumpsFor: () => range(512, 524), pressure: true,
+        label: 'B3. Tabela grande: g=1000, p=512..524, com pressão',
+    }),
+    variant({
+        id: 'b2000', ghostSizes: [2000], pumpsFor: () => range(1560, 1575),
+        label: 'B4. Tabela grande: g=2000, p=1560..1575 (usa bastante memória)',
+    }),
+    variant({
+        id: 'b4000', ghostSizes: [4000], pumpsFor: () => range(3655, 3675),
+        label: 'B5. Tabela grande: g=4000, p=3655..3675 (muita memória; pode faltar memória)',
+    }),
+];
+
+// ------------------------------------------------------------------
+// Execução e formatação
+// ------------------------------------------------------------------
+async function runVariant(v) {
+    const t0 = performance.now();
+    const res = [];
+    for (let i = 0; i < v.passes; ++i)
+        res.push(await runPass(v));
+
+    const lines = [
+        `Teste: ${v.label}`,
+        `Passadas: ${v.passes}; tempo: ${Math.round(performance.now() - t0)} ms`,
+        `Casos executados: ${sum(res, r => r.total)}`,
+    ];
+
+    if (v.mode === 'upstream') {
+        lines.push('Concluído sem crash.');
+        return lines.join('\n');
+    }
+
+    if (v.gc && v.canaries) {
+        const ct = sum(res, r => r.canaryTotal);
+        lines.push(`Canários primeiro fantasma: ${sum(res, r => r.collected
