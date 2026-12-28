@@ -1,160 +1,204 @@
+
 <!DOCTYPE html>
-<html lang="pt-BR">
+<html>
 <head>
 <meta charset="utf-8">
-<title>0bab5af - oráculo de slotchange espúrio (v2)</title>
+<title>PS4 WebKit - RuleSetBuilder @font-face Reentrancy</title>
+
+<style id="active-style">
+@font-face {
+    font-family: "InitialProbe";
+    src: url("resources/Lato-Medium.ttf?probe=rsb-fontface-20261228") format("truetype");
+    font-weight: normal;
+    font-style: normal;
+    font-display: block;
+}
+
+#initial-target {
+    font-family: "InitialProbe";
+    font-size: 48px;
+}
+
+#reentry-target {
+    font-family: sans-serif;
+    font-size: 32px;
+}
+</style>
 </head>
+
 <body>
+<div id="initial-target">Initial font loading</div>
+<div id="reentry-target">Reentry target</div>
+<div id="output"></div>
+
 <script>
-// ------------------------------------------------------------------
-// Configuração
-// ------------------------------------------------------------------
-const USE_GC = true;          // false = controle negativo (sem coleta explícita)
-const GHOST_MIN = 20;
-const GHOST_MAX = 100;
-const GHOST_STEP = 10;
-const BAND = 12;              // varredura de pumps: [g - BAND, g + BAND]
-const CONTROL_CASES = 60;     // sem fantasmas, mesmo nó: esperado 0 eventos
-const POSITIVE_CASES = 20;    // sem fantasmas, nó novo: esperado 1 evento cada
+(function () {
+    var output = document.getElementById("output");
 
-// ------------------------------------------------------------------
-// gc(): função do usuário, sem alteração
-// ------------------------------------------------------------------
-function gc() {
-    function gcRec(n) {
-        if (n < 1)
-            return {};
-        var temp = { i: "ab" + i + (i / 100000) };
-        temp += "foo";
-        gcRec(n - 1);
-    }
-    for (var i = 0; i < 10000; i++)
-        gcRec(10);
-}
-
-const tick = () => new Promise(resolve => setTimeout(resolve, 0));
-
-// Canários: primeiro e último fantasma de cada caso com fantasmas.
-const firstCanaries = [];
-const lastCanaries = [];
-
-function setup(ghosts, pumps, kind) {
-    const host = document.body.appendChild(document.createElement('div'));
-    const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
-
-    const targetSlot = shadowRoot.appendChild(document.createElement('slot'));
-    const otherSlot = shadowRoot.appendChild(document.createElement('slot'));
-    const childA = host.appendChild(document.createElement('span'));
-    const childB = host.appendChild(document.createElement('span'));
-    targetSlot.assign(childA);
-    otherSlot.assign(childB);
-
-    // Fantasmas: slots inseridos e removidos (entram em m_slots, sem referência de JS).
-    for (let i = 0; i < ghosts; ++i) {
-        const ghost = document.createElement('slot');
-        shadowRoot.appendChild(ghost).remove();
-        if (i === 0)
-            firstCanaries.push(new WeakRef(ghost));
-        if (i === ghosts - 1)
-            lastCanaries.push(new WeakRef(ghost));
+    function log(message) {
+        output.innerHTML += message + "<br>";
     }
 
-    const counter = { kind, ghosts, pumps, events: 0, armed: false };
-    targetSlot.addEventListener('slotchange', () => {
-        if (counter.armed)
-            counter.events++;
-    });
-    return { host, targetSlot, childA, counter };
-}
+    var sheet = document.getElementById("active-style").sheet;
+    var fontSet = document.fonts;
+    var proto = Object.getPrototypeOf(fontSet);
+    var originalDescriptor =
+        Object.getOwnPropertyDescriptor(proto, "then");
 
-// ------------------------------------------------------------------
-// Disparo: avança o contador do WeakHashMap e reatribui.
-// 'ghost' e 'control': mesmo nó (esperado: sem evento fora da janela).
-// 'positive': nó novo (esperado: exatamente 1 evento).
-// ------------------------------------------------------------------
-function trigger(c) {
-    const { host, targetSlot, childA, counter } = c;
-    for (let i = 0; i < counter.pumps; ++i)
-        targetSlot.assignedNodes();
-    const next = counter.kind === 'positive'
-        ? host.appendChild(document.createElement('span'))
-        : childA;
-    targetSlot.assign(next);
-}
+    var getterCount = 0;
+    var mutationStarted = false;
+    var mutationFinished = false;
+    var insideGetter = false;
+    var nestedGetter = false;
+    var readyPromise = fontSet.ready;
 
-async function main() {
-    const cases = [];
-    for (let ghosts = GHOST_MIN; ghosts <= GHOST_MAX; ghosts += GHOST_STEP)
-        for (let pumps = Math.max(0, ghosts - BAND); pumps <= ghosts + BAND; ++pumps)
-            cases.push(setup(ghosts, pumps, 'ghost'));
-    for (let pumps = 0; pumps < CONTROL_CASES; ++pumps)
-        cases.push(setup(0, pumps, 'control'));
-    for (let i = 0; i < POSITIVE_CASES; ++i)
-        cases.push(setup(0, 0, 'positive'));
+    log("Starting @font-face reentrancy test");
+    log("Initial status: " + fontSet.status);
 
-    // Cada await encerra o turno: um WeakRef mantém o alvo vivo até o fim do turno em que foi criado.
-    let collectedFirst = 0;
-    let collectedLast = 0;
-    if (USE_GC) {
-        for (let round = 0; round < 20; ++round) {
-            await tick();
-            gc();
-            collectedFirst = firstCanaries.filter(ref => !ref.deref()).length;
-            collectedLast = lastCanaries.filter(ref => !ref.deref()).length;
-            if (collectedFirst === firstCanaries.length && collectedLast === lastCanaries.length)
-                break;
+    var loadPromise = fontSet.load(
+        "48px InitialProbe",
+        "Initial font loading"
+    );
+
+    log("Initial font load requested");
+    log("Status after load(): " + fontSet.status);
+
+    Object.defineProperty(proto, "then", {
+        configurable: true,
+        enumerable: false,
+
+        get: function () {
+            getterCount++;
+
+            if (insideGetter)
+                nestedGetter = true;
+
+            insideGetter = true;
+
+            log("FontFaceSet.then getter reached: " + getterCount);
+            log("Status inside getter: " + fontSet.status);
+
+            if (!mutationStarted) {
+                mutationStarted = true;
+
+                log("Inserting @font-face into active stylesheet");
+
+                try {
+                    sheet.insertRule(
+                        '@font-face {' +
+                        'font-family: "ReentryFace";' +
+                        'src: local("Helvetica");' +
+                        'font-weight: normal;' +
+                        'font-style: normal;' +
+                        '}',
+                        sheet.cssRules.length
+                    );
+
+                    log("@font-face inserted");
+                } catch (e) {
+                    log("@font-face insertion error: " + e);
+                }
+
+                try {
+                    sheet.insertRule(
+                        '#reentry-target {' +
+                        'font-family: "ReentryFace";' +
+                        'font-size: 32px;' +
+                        '}',
+                        sheet.cssRules.length
+                    );
+
+                    log("Target rule inserted");
+                } catch (e) {
+                    log("Target rule insertion error: " + e);
+                }
+
+                log("Forcing document.fonts.size");
+
+                try {
+                    var count = fontSet.size;
+                    log("document.fonts.size: " + count);
+                } catch (e) {
+                    log("fonts.size error: " + e);
+                }
+
+                log("Forcing computed style");
+
+                try {
+                    var style = getComputedStyle(
+                        document.getElementById("reentry-target")
+                    );
+
+                    log("Computed font-family: " + style.fontFamily);
+
+                    var width = document.getElementById(
+                        "reentry-target"
+                    ).offsetWidth;
+
+                    log("Target offsetWidth: " + width);
+                } catch (e) {
+                    log("Computed style error: " + e);
+                }
+
+                try {
+                    log("Final status inside getter: " + fontSet.status);
+                } catch (e) {
+                    log("Final status error: " + e);
+                }
+
+                mutationFinished = true;
+                log("Mutation sequence finished");
+            }
+
+            insideGetter = false;
+            return undefined;
         }
-    }
+    });
 
-    // Entrega os slotchange do setup antes de armar os contadores.
-    await tick();
-    for (const c of cases)
-        c.counter.armed = true;
+    log("Getter installed");
 
-    // O host precisa de renderer para o teardown acontecer.
-    void document.body.offsetHeight;
+    loadPromise.then(function (faces) {
+        log("Initial font load promise resolved");
+        log("Loaded faces: " + faces.length);
+    }, function (error) {
+        log("Initial font load rejected: " + error);
+    });
 
-    for (const c of cases)
-        trigger(c);
+    readyPromise.then(function () {
+        log("document.fonts.ready resolved");
+        log("Getter count: " + getterCount);
+        log("Nested getter: " + nestedGetter);
+        log("Mutation started: " + mutationStarted);
+        log("Mutation finished: " + mutationFinished);
 
-    // Entrega os slotchange enfileirados pelos disparos.
-    await tick();
+        if (originalDescriptor)
+            Object.defineProperty(proto, "then", originalDescriptor);
+        else
+            delete proto.then;
 
-    const ghostCases = cases.filter(c => c.counter.kind === 'ghost');
-    const controlCases = cases.filter(c => c.counter.kind === 'control');
-    const positiveCases = cases.filter(c => c.counter.kind === 'positive');
-    const ghostFired = ghostCases.filter(c => c.counter.events > 0);
-    const controlFired = controlCases.filter(c => c.counter.events > 0);
-    const positiveOk = positiveCases.filter(c => c.counter.events === 1);
+        log("Original then property restored");
+        log("TEST FINISHED");
+    }, function (error) {
+        log("Ready promise rejected: " + error);
+    });
 
-    const byGhosts = new Map();
-    for (const c of ghostFired) {
-        if (!byGhosts.has(c.counter.ghosts))
-            byGhosts.set(c.counter.ghosts, []);
-        byGhosts.get(c.counter.ghosts).push(c.counter.pumps);
-    }
-    const windowLines = [...byGhosts].map(([g, pumps]) => `  g=${g}: p=${pumps.join(',')}`);
+    window.addEventListener("load", function () {
+        log("Window load event");
+        log("Font status at load: " + fontSet.status);
+    });
 
-    for (const c of cases)
-        c.host.remove();
+    setTimeout(function () {
+        log("Timeout diagnostic");
+        log("Final font status: " + fontSet.status);
+        log("Getter count: " + getterCount);
+        log("Mutation finished: " + mutationFinished);
 
-    const lines = [
-        'This test passes if it does not crash.',
-        `USE_GC=${USE_GC}`,
-        `Canários primeiro fantasma: ${collectedFirst}/${firstCanaries.length}`,
-        `Canários último fantasma: ${collectedLast}/${lastCanaries.length}`,
-        `Controle positivo (nó novo, esperado 1 cada): ${positiveOk.length}/${positiveCases.length}`,
-        `Casos com fantasmas: ${ghostCases.length}; com slotchange espúrio: ${ghostFired.length}`,
-        `Controle sem fantasmas: ${controlCases.length}; com slotchange espúrio: ${controlFired.length} (esperado 0)`,
-        'Janela observada (g: pumps que dispararam):',
-        ...(windowLines.length ? windowLines : ['  nenhuma']),
-    ];
-    const out = document.createElement('pre');
-    out.textContent = lines.join('\n');
-    document.body.replaceChildren(out);
-}
-
-main();
+        if (originalDescriptor)
+            Object.defineProperty(proto, "then", originalDescriptor);
+        else
+            delete proto.then;
+    }, 15000);
+})();
 </script>
 </body>
 </html>
