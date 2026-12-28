@@ -3,170 +3,199 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>RuleSetBuilder - Failed Stylesheet Reentrancy</title>
+<title>CSSSelectorList Invalidation Test</title>
+<style id="base">
+.scope { position: relative; }
+.target { display: block; width: 20px; height: 20px; }
+</style>
 </head>
 <body>
-<pre id="log">Starting tests...</pre>
-<div id="root">
-    <div class="item">One</div>
-    <div class="item">Two</div>
-</div>
+<div id="output">Starting tests...</div>
+<div id="root"></div>
 
 <script>
 (function () {
-    const logElement = document.getElementById("log");
+    const output = document.getElementById("output");
     const root = document.getElementById("root");
-    let completed = 0;
+
+    let operations = 0;
     let errors = 0;
-    let loads = 0;
-    let failures = 0;
+    let checksum = 0;
 
     function log(s) {
-        logElement.textContent += "\n" + s;
+        output.textContent += "\n" + s;
     }
 
-    function forceStyle() {
-        void root.offsetTop;
-        getComputedStyle(root).color;
+    function forceStyle(el) {
+        checksum += el.offsetHeight;
+        checksum += getComputedStyle(el).width.length;
+        operations++;
     }
 
-    function addStyle(text) {
+    function makeTree(index) {
+        const scope = document.createElement("div");
+        scope.className = "scope s" + (index % 4);
+
+        const a = document.createElement("div");
+        a.className = "probe";
+
+        const b = document.createElement("div");
+        b.className = "target";
+
+        const c = document.createElement("div");
+        c.className = "peer";
+
+        const d = document.createElement("div");
+        d.className = "probe";
+
+        c.appendChild(d);
+        scope.appendChild(a);
+        scope.appendChild(b);
+        scope.appendChild(c);
+
+        return { scope, a, b, c, d };
+    }
+
+    function installSheet(index) {
         const style = document.createElement("style");
-        style.textContent = text;
+
+        const rules = [
+            ".scope:has(.probe) .target { width: " + (20 + index % 30) + "px; }",
+            ".scope:has(> .probe) .target { height: " + (20 + index % 25) + "px; }",
+            ".scope:has(.peer .probe) .target { margin-left: " + (index % 10) + "px; }",
+            ".scope:has(.probe + .peer) .target { padding-left: " + (index % 5) + "px; }"
+        ];
+
+        style.textContent = rules.join("\n");
         document.head.appendChild(style);
-        forceStyle();
         return style;
     }
 
-    function run(name, callback) {
-        log(name);
-        try {
-            callback();
-            completed++;
-        } catch (e) {
-            errors++;
-            log("Caught: " + e);
+    function runCase1() {
+        log("Case 1: :has() invalidation and subtree mutations");
+
+        for (let i = 0; i < 100; i++) {
+            const t = makeTree(i);
+            root.appendChild(t.scope);
+
+            forceStyle(t.b);
+
+            t.a.className = "changed";
+            forceStyle(t.b);
+
+            t.a.className = "probe";
+            t.scope.removeChild(t.a);
+            forceStyle(t.b);
+
+            t.scope.insertBefore(t.a, t.b);
+            forceStyle(t.b);
+
+            t.scope.remove();
         }
     }
 
-    // Case 1: invalid @import schemes.
-    run("Case 1: invalid @import", function () {
-        const style = addStyle(`
-            @import url("about:blank");
-            .item { color: red; }
-        `);
+    function runCase2() {
+        log("Case 2: stylesheet replacement during repeated invalidation");
 
-        forceStyle();
-        style.remove();
-        forceStyle();
-    });
+        const t = makeTree(1);
+        root.appendChild(t.scope);
 
-    // Case 2: data URL imports.
-    run("Case 2: data URL @import", function () {
-        const style = addStyle(`
-            @import url("data:text/css,.imported%7Bcolor:blue%7D");
-            #root { color: green; }
-        `);
+        let sheet = installSheet(1);
 
-        forceStyle();
-        style.remove();
-        forceStyle();
-    });
+        for (let i = 0; i < 100; i++) {
+            t.a.className = i % 2 ? "probe" : "other";
+            forceStyle(t.b);
 
-    // Case 3: failed stylesheet links and active-sheet changes.
-    run("Case 3: failed link stylesheets", function () {
-        const urls = [
-            "about:blank",
-            "data:text/css,",
-            "https://example.invalid/stylesheet.css"
-        ];
+            const replacement = installSheet(i + 10);
+            sheet.remove();
+            sheet = replacement;
 
-        for (let i = 0; i < urls.length; i++) {
-            const link = document.createElement("link");
-            link.rel = "stylesheet";
-            link.href = urls[i];
-
-            link.onload = function () {
-                loads++;
-                forceStyle();
-                link.disabled = true;
-                forceStyle();
-                link.remove();
-            };
-
-            link.onerror = function () {
-                failures++;
-                forceStyle();
-                link.disabled = true;
-                forceStyle();
-                link.remove();
-            };
-
-            document.head.appendChild(link);
-            forceStyle();
-        }
-    });
-
-    // Case 4: repeatedly replace active sheets during recalculation.
-    run("Case 4: active stylesheet replacement", function () {
-        const styles = [];
-
-        for (let i = 0; i < 40; i++) {
-            const style = document.createElement("style");
-            style.textContent = `
-                @import url("about:blank");
-                #root { --iteration: ${i}; }
-                .item:nth-child(${(i % 2) + 1}) {
-                    color: rgb(${i * 5}, 30, 70);
-                }
-            `;
-
-            document.head.appendChild(style);
-            styles.push(style);
-            forceStyle();
-
-            if (styles.length > 2) {
-                styles.shift().remove();
-                forceStyle();
-            }
+            forceStyle(t.b);
         }
 
-        for (const style of styles)
-            style.remove();
+        t.scope.remove();
+        sheet.remove();
+    }
 
-        forceStyle();
-    });
+    function runCase3() {
+        log("Case 3: nested :has() selector relationships");
 
-    // Case 5: media-query-driven stylesheet activation.
-    run("Case 5: media changes", function () {
         const style = document.createElement("style");
-        style.media = "screen";
-        style.textContent = `
-            @media screen {
-                #root { color: red; }
-            }
-            @media print {
-                #root { color: blue; }
-            }
-        `;
+        style.textContent = [
+            ".scope:has(.probe:not(.disabled)) .target { width: 41px; }",
+            ".scope:has(.probe:is(.active, .probe)) .target { height: 42px; }",
+            ".scope:has(.peer .probe) .target { margin-top: 3px; }"
+        ].join("\n");
         document.head.appendChild(style);
 
-        for (let i = 0; i < 50; i++) {
-            style.media = i % 2 ? "screen" : "print";
-            forceStyle();
+        for (let i = 0; i < 100; i++) {
+            const t = makeTree(i);
+            root.appendChild(t.scope);
+
+            t.a.className = "probe active";
+            forceStyle(t.b);
+
+            t.a.className = "probe disabled";
+            forceStyle(t.b);
+
+            t.d.className = "probe active";
+            forceStyle(t.b);
+
+            t.c.removeChild(t.d);
+            forceStyle(t.b);
+
+            t.scope.remove();
         }
 
         style.remove();
-        forceStyle();
-    });
+    }
 
-    setTimeout(function () {
+    function runCase4() {
+        log("Case 4: scope removal and reconstruction");
+
+        const style = document.createElement("style");
+        style.textContent =
+            ".scope:has(> .probe) .target { width: 55px; }";
+        document.head.appendChild(style);
+
+        for (let i = 0; i < 150; i++) {
+            const t = makeTree(i);
+            root.appendChild(t.scope);
+
+            forceStyle(t.b);
+
+            t.scope.className = "other";
+            forceStyle(t.b);
+
+            t.scope.className = "scope";
+            forceStyle(t.b);
+
+            t.scope.replaceChildren();
+            forceStyle(t.b);
+
+            t.scope.appendChild(t.a);
+            t.scope.appendChild(t.b);
+            forceStyle(t.b);
+
+            t.scope.remove();
+        }
+
+        style.remove();
+    }
+
+    function run() {
+        try { runCase1(); } catch (e) { errors++; log("Case 1 error: " + e); }
+        try { runCase2(); } catch (e) { errors++; log("Case 2 error: " + e); }
+        try { runCase3(); } catch (e) { errors++; log("Case 3 error: " + e); }
+        try { runCase4(); } catch (e) { errors++; log("Case 4 error: " + e); }
+
         log("TEST FINISHED");
-        log("Completed cases: " + completed);
+        log("Operations: " + operations);
         log("Caught errors: " + errors);
-        log("Stylesheet loads: " + loads);
-        log("Stylesheet failures: " + failures);
-    }, 3000);
+        log("Checksum: " + checksum);
+    }
+
+    setTimeout(run, 100);
 })();
 </script>
 </body>
