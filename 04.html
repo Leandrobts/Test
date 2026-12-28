@@ -1,25 +1,173 @@
+
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>WebKit CSS Feature Check</title>
+<title>RuleSetBuilder - Failed Stylesheet Reentrancy</title>
 </head>
 <body>
-<pre id="out"></pre>
-<script>
-const tests = {
-    has: CSS.supports("selector(:has(*))"),
-    hasNested: CSS.supports("selector(.a:has(:is(.b, .c)))"),
-    cssNesting: CSS.supports("selector(.a { & .b })"),
-    scope: CSS.supports("selector(:scope)"),
-    scopeAtRule: CSS.supports("@scope (.a) { .b { color: red } }"),
-    nthOf: CSS.supports("selector(:nth-child(2 of .a))")
-};
+<pre id="log">Starting tests...</pre>
+<div id="root">
+    <div class="item">One</div>
+    <div class="item">Two</div>
+</div>
 
-document.getElementById("out").textContent =
-    Object.entries(tests)
-        .map(([name, value]) => name + ": " + value)
-        .join("\n");
+<script>
+(function () {
+    const logElement = document.getElementById("log");
+    const root = document.getElementById("root");
+    let completed = 0;
+    let errors = 0;
+    let loads = 0;
+    let failures = 0;
+
+    function log(s) {
+        logElement.textContent += "\n" + s;
+    }
+
+    function forceStyle() {
+        void root.offsetTop;
+        getComputedStyle(root).color;
+    }
+
+    function addStyle(text) {
+        const style = document.createElement("style");
+        style.textContent = text;
+        document.head.appendChild(style);
+        forceStyle();
+        return style;
+    }
+
+    function run(name, callback) {
+        log(name);
+        try {
+            callback();
+            completed++;
+        } catch (e) {
+            errors++;
+            log("Caught: " + e);
+        }
+    }
+
+    // Case 1: invalid @import schemes.
+    run("Case 1: invalid @import", function () {
+        const style = addStyle(`
+            @import url("about:blank");
+            .item { color: red; }
+        `);
+
+        forceStyle();
+        style.remove();
+        forceStyle();
+    });
+
+    // Case 2: data URL imports.
+    run("Case 2: data URL @import", function () {
+        const style = addStyle(`
+            @import url("data:text/css,.imported%7Bcolor:blue%7D");
+            #root { color: green; }
+        `);
+
+        forceStyle();
+        style.remove();
+        forceStyle();
+    });
+
+    // Case 3: failed stylesheet links and active-sheet changes.
+    run("Case 3: failed link stylesheets", function () {
+        const urls = [
+            "about:blank",
+            "data:text/css,",
+            "https://example.invalid/stylesheet.css"
+        ];
+
+        for (let i = 0; i < urls.length; i++) {
+            const link = document.createElement("link");
+            link.rel = "stylesheet";
+            link.href = urls[i];
+
+            link.onload = function () {
+                loads++;
+                forceStyle();
+                link.disabled = true;
+                forceStyle();
+                link.remove();
+            };
+
+            link.onerror = function () {
+                failures++;
+                forceStyle();
+                link.disabled = true;
+                forceStyle();
+                link.remove();
+            };
+
+            document.head.appendChild(link);
+            forceStyle();
+        }
+    });
+
+    // Case 4: repeatedly replace active sheets during recalculation.
+    run("Case 4: active stylesheet replacement", function () {
+        const styles = [];
+
+        for (let i = 0; i < 40; i++) {
+            const style = document.createElement("style");
+            style.textContent = `
+                @import url("about:blank");
+                #root { --iteration: ${i}; }
+                .item:nth-child(${(i % 2) + 1}) {
+                    color: rgb(${i * 5}, 30, 70);
+                }
+            `;
+
+            document.head.appendChild(style);
+            styles.push(style);
+            forceStyle();
+
+            if (styles.length > 2) {
+                styles.shift().remove();
+                forceStyle();
+            }
+        }
+
+        for (const style of styles)
+            style.remove();
+
+        forceStyle();
+    });
+
+    // Case 5: media-query-driven stylesheet activation.
+    run("Case 5: media changes", function () {
+        const style = document.createElement("style");
+        style.media = "screen";
+        style.textContent = `
+            @media screen {
+                #root { color: red; }
+            }
+            @media print {
+                #root { color: blue; }
+            }
+        `;
+        document.head.appendChild(style);
+
+        for (let i = 0; i < 50; i++) {
+            style.media = i % 2 ? "screen" : "print";
+            forceStyle();
+        }
+
+        style.remove();
+        forceStyle();
+    });
+
+    setTimeout(function () {
+        log("TEST FINISHED");
+        log("Completed cases: " + completed);
+        log("Caught errors: " + errors);
+        log("Stylesheet loads: " + loads);
+        log("Stylesheet failures: " + failures);
+    }, 3000);
+})();
 </script>
 </body>
 </html>
