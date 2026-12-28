@@ -1,333 +1,332 @@
+
 <!DOCTYPE html>
-<html lang="pt-BR">
+<html>
 <head>
 <meta charset="utf-8">
-<title>0bab5af - bateria de testes</title>
+<title>PS4 WebKit - RuleSetBuilder Reentrancy Battery</title>
+
+<style id="warmup-style">
+@font-face {
+    font-family: "WarmCache";
+    src: url("resources/Lato-Medium.ttf") format("truetype");
+    font-weight: normal;
+    font-style: normal;
+}
+</style>
+
 <style>
-  body { font-family: sans-serif; margin: 12px; }
-  button { font-size: 16px; margin: 4px 0; padding: 8px 10px; display: block; width: 100%; text-align: left; }
-  button:disabled { opacity: 0.5; }
-  pre { background: #eee; padding: 8px; white-space: pre-wrap; font-size: 13px; }
-  #status { color: #a00; font-weight: bold; }
+body {
+    background: white;
+    color: black;
+    font-family: sans-serif;
+}
+button {
+    display: block;
+    margin: 7px 0;
+    padding: 8px;
+}
+.target {
+    margin: 8px;
+    font-size: 24px;
+}
 </style>
 </head>
+
 <body>
-<h3>0bab5af - bateria de testes</h3>
-<p>Um teste por carregamento da página. Depois de cada teste, recarregue a página antes de rodar outro.</p>
-<div id="status"></div>
-<div id="buttons"></div>
-<h4>Resultado</h4>
-<pre id="output">Nenhum teste rodado nesta página.</pre>
-<h4>Histórico (salvo neste navegador)</h4>
-<pre id="history"></pre>
+<h3>RuleSetBuilder Reentrancy Battery</h3>
+
+<button onclick="test1()">1 - Local font synchronous callback</button>
+<button onclick="test2()">2 - Cached URL font callback</button>
+<button onclick="test3()">3 - Replace existing @font-face</button>
+<button onclick="test4()">4 - Multiple @font-face rules in one build</button>
+<button onclick="test5()">5 - @keyframes resolver mutation</button>
+<button onclick="test6()">6 - @property registration</button>
+
+<div id="targets"></div>
+<pre id="log"></pre>
 
 <script>
-// ------------------------------------------------------------------
-// Persistência: registra o teste em andamento, para identificar crash
-// ------------------------------------------------------------------
-const store = {
-    get(key, fallback) {
+(function () {
+    var output = document.getElementById("log");
+    var sequence = 0;
+
+    function log(message) {
+        output.textContent += message + "\n";
+    }
+
+    function newTarget(name) {
+        var element = document.createElement("div");
+        element.className = "target";
+        element.textContent = name;
+        document.getElementById("targets").appendChild(element);
+        return element;
+    }
+
+    function newSheet(name) {
+        var style = document.createElement("style");
+        style.type = "text/css";
+        style.setAttribute("data-test", name);
+        document.head.appendChild(style);
+        return style.sheet;
+    }
+
+    function flush(element) {
+        var computed = getComputedStyle(element);
+        var family = computed.fontFamily;
+        var width = element.offsetWidth;
+        var height = element.offsetHeight;
+
+        log("Computed family: " + family);
+        log("Layout: " + width + " x " + height);
+
+        return width + height;
+    }
+
+    function start(name) {
+        sequence++;
+        log("");
+        log("================================");
+        log("TEST " + sequence + ": " + name);
+        log("Font status before: " + document.fonts.status);
+    }
+
+    function finish(element) {
+        flush(element);
+        log("Font status after: " + document.fonts.status);
+        log("TEST END");
+    }
+
+    window.test1 = function () {
+        start("Local font synchronous callback");
+
         try {
-            const raw = localStorage.getItem(key);
-            return raw === null ? fallback : JSON.parse(raw);
+            var sheet = newSheet("local-sync");
+            var target = newTarget("Local Helvetica callback");
+
+            sheet.insertRule(
+                '@font-face {' +
+                'font-family: "LocalSync";' +
+                'src: local("Helvetica");' +
+                'font-weight: normal;' +
+                '}',
+                0
+            );
+
+            sheet.insertRule(
+                '.target:last-child {' +
+                'font-family: "LocalSync";' +
+                'font-size: 32px;' +
+                '}',
+                1
+            );
+
+            log("@font-face inserted");
+            finish(target);
         } catch (e) {
-            return fallback;
+            log("ERROR: " + e);
         }
-    },
-    set(key, value) {
-        try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { }
-    },
-    del(key) {
-        try { localStorage.removeItem(key); } catch (e) { }
-    }
-};
+    };
 
-// ------------------------------------------------------------------
-// gc(): função do usuário, sem alteração
-// ------------------------------------------------------------------
-function gc() {
-    function gcRec(n) {
-        if (n < 1)
-            return {};
-        var temp = { i: "ab" + i + (i / 100000) };
-        temp += "foo";
-        gcRec(n - 1);
-    }
-    for (var i = 0; i < 10000; i++)
-        gcRec(10);
-}
+    window.test2 = async function () {
+        start("Cached URL font callback");
 
-const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+        try {
+            log("Warming URL font cache");
 
-// Intervalo inclusivo [a, b].
-function range(a, b) {
-    const out = [];
-    for (let i = a; i <= b; ++i)
-        out.push(i);
-    return out;
-}
+            var warm = await document.fonts.load(
+                "16px WarmCache",
+                "Warmup text"
+            );
 
-const GHOSTS_STD = range(2, 10).map(k => k * 10);   // 20, 30, ..., 100
+            log("Warmup completed: " + warm.length);
 
-// ------------------------------------------------------------------
-// Construção de um caso
-// ------------------------------------------------------------------
-function setup(ghosts, pumps, kind, canaries, listen) {
-    const host = document.body.appendChild(document.createElement('div'));
-    const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
+            var sheet = newSheet("cached-url");
+            var target = newTarget("Cached URL callback");
 
-    const targetSlot = shadowRoot.appendChild(document.createElement('slot'));
-    const otherSlot = shadowRoot.appendChild(document.createElement('slot'));
-    const childA = host.appendChild(document.createElement('span'));
-    const childB = host.appendChild(document.createElement('span'));
-    targetSlot.assign(childA);
-    otherSlot.assign(childB);
+            sheet.insertRule(
+                '@font-face {' +
+                'font-family: "CachedURL";' +
+                'src: url("resources/Lato-Medium.ttf") format("truetype");' +
+                'font-weight: normal;' +
+                '}',
+                0
+            );
 
-    // Fantasmas: slots inseridos e removidos (entram em m_slots, sem referência de JS).
-    for (let i = 0; i < ghosts; ++i) {
-        const ghost = document.createElement('slot');
-        shadowRoot.appendChild(ghost).remove();
-        if (canaries && i === 0)
-            canaries.first.push(new WeakRef(ghost));
-        if (canaries && i === ghosts - 1)
-            canaries.last.push(new WeakRef(ghost));
-    }
+            sheet.insertRule(
+                '.target:last-child {' +
+                'font-family: "CachedURL";' +
+                'font-size: 32px;' +
+                '}',
+                1
+            );
 
-    const counter = { kind, ghosts, pumps, events: 0, armed: false };
-    if (listen) {
-        targetSlot.addEventListener('slotchange', () => {
-            if (counter.armed)
-                counter.events++;
-        });
-    }
-    return { host, targetSlot, childA, counter };
-}
+            log("Cached @font-face inserted");
+            finish(target);
+        } catch (e) {
+            log("ERROR: " + e);
+        }
+    };
 
-// ------------------------------------------------------------------
-// Disparo
-// upstream = true : nó novo + remove o host, como no commit.
-// upstream = false: mesmo nó (oráculo); 'positive' usa nó novo.
-// ------------------------------------------------------------------
-function trigger(c, upstream) {
-    const { host, targetSlot, childA, counter } = c;
-    for (let i = 0; i < counter.pumps; ++i)
-        targetSlot.assignedNodes();
+    window.test3 = function () {
+        start("Replace existing @font-face");
 
-    if (upstream) {
-        targetSlot.assign(host.appendChild(document.createElement('span')));
-        host.remove();
-        return;
-    }
-    const next = counter.kind === 'positive'
-        ? host.appendChild(document.createElement('span'))
-        : childA;
-    targetSlot.assign(next);
-}
+        try {
+            var sheet = newSheet("replace-face");
+            var target = newTarget("Replace face target");
 
-// ------------------------------------------------------------------
-// Execução de uma variante
-// ------------------------------------------------------------------
-async function runVariant(v) {
-    const t0 = performance.now();
-    const canaries = v.canaries ? { first: [], last: [] } : null;
-    const cases = [];
+            sheet.insertRule(
+                '@font-face {' +
+                'font-family: "ReplaceFace";' +
+                'src: local("Helvetica");' +
+                'font-weight: normal;' +
+                '}',
+                0
+            );
 
-    for (const g of v.ghostSizes)
-        for (const p of v.pumpsFor(g))
-            cases.push(setup(g, p, 'ghost', canaries, v.listen));
-    for (let p = 0; p < v.controls.zero; ++p)
-        cases.push(setup(0, p, 'control', null, v.listen));
-    for (let i = 0; i < v.controls.positive; ++i)
-        cases.push(setup(0, 0, 'positive', null, v.listen));
+            sheet.insertRule(
+                '.target:last-child {' +
+                'font-family: "ReplaceFace";' +
+                '}',
+                1
+            );
 
-    let collectedFirst = 0;
-    let collectedLast = 0;
+            log("Initial face inserted");
+            flush(target);
 
-    if (v.upstream) {
-        if (v.useGC)
-            gc();                          // como no commit: uma chamada após o setup
-    } else {
-        if (v.useGC && canaries) {
-            for (let round = 0; round < 20; ++round) {
-                await tick();
-                gc();
-                collectedFirst = canaries.first.filter(r => !r.deref()).length;
-                collectedLast = canaries.last.filter(r => !r.deref()).length;
-                if (collectedFirst === canaries.first.length && collectedLast === canaries.last.length)
-                    break;
+            log("Deleting original @font-face");
+            sheet.deleteRule(0);
+
+            log("Inserting replacement @font-face");
+
+            sheet.insertRule(
+                '@font-face {' +
+                'font-family: "ReplaceFace";' +
+                'src: local("Arial");' +
+                'font-weight: normal;' +
+                '}',
+                0
+            );
+
+            log("Replacement inserted");
+            finish(target);
+        } catch (e) {
+            log("ERROR: " + e);
+        }
+    };
+
+    window.test4 = function () {
+        start("Multiple @font-face rules in one build");
+
+        try {
+            var sheet = newSheet("multiple-faces");
+            var target = newTarget("Multiple face target");
+
+            var rules = [
+                '@font-face {' +
+                'font-family: "BatchA";' +
+                'src: local("Helvetica");' +
+                '}',
+
+                '@font-face {' +
+                'font-family: "BatchB";' +
+                'src: local("Arial");' +
+                '}',
+
+                '@font-face {' +
+                'font-family: "BatchC";' +
+                'src: url("resources/Lato-Medium.ttf") format("truetype");' +
+                '}'
+            ];
+
+            for (var i = 0; i < rules.length; i++) {
+                sheet.insertRule(rules[i], sheet.cssRules.length);
+                log("Inserted face " + (i + 1));
             }
+
+            sheet.insertRule(
+                '.target:last-child {' +
+                'font-family: "BatchA", "BatchB", "BatchC";' +
+                'font-size: 32px;' +
+                '}',
+                sheet.cssRules.length
+            );
+
+            finish(target);
+        } catch (e) {
+            log("ERROR: " + e);
         }
-        await tick();                      // entrega os slotchange do setup antes de armar
-        for (const c of cases)
-            c.counter.armed = true;
-    }
+    };
 
-    void document.body.offsetHeight;       // o host precisa de renderer para o teardown
+    window.test5 = function () {
+        start("@keyframes resolver mutation");
 
-    for (const c of cases)
-        trigger(c, v.upstream);
+        try {
+            var sheet = newSheet("keyframes");
+            var target = newTarget("Keyframes target");
 
-    if (v.upstream) {
-        return [
-            `Teste: ${v.label}`,
-            `Casos executados: ${cases.length}; tempo: ${Math.round(performance.now() - t0)} ms`,
-            'Concluído sem crash.',
-        ].join('\n');
-    }
+            sheet.insertRule(
+                '@keyframes ReentryAnimation {' +
+                '0% { opacity: 0.2; transform: translateX(0px); }' +
+                '50% { opacity: 1; transform: translateX(30px); }' +
+                '100% { opacity: 0.2; transform: translateX(0px); }' +
+                '}',
+                0
+            );
 
-    await tick();                          // entrega os slotchange enfileirados
+            sheet.insertRule(
+                '.target:last-child {' +
+                'animation: ReentryAnimation 1s infinite;' +
+                '}',
+                1
+            );
 
-    const ghostCases = cases.filter(c => c.counter.kind === 'ghost');
-    const controlCases = cases.filter(c => c.counter.kind === 'control');
-    const positiveCases = cases.filter(c => c.counter.kind === 'positive');
-    const ghostFired = ghostCases.filter(c => c.counter.events > 0);
-    const controlFired = controlCases.filter(c => c.counter.events > 0);
-    const positiveOk = positiveCases.filter(c => c.counter.events === 1);
+            log("@keyframes inserted");
+            finish(target);
 
-    const byG = new Map();
-    for (const c of ghostFired) {
-        if (!byG.has(c.counter.ghosts))
-            byG.set(c.counter.ghosts, []);
-        byG.get(c.counter.ghosts).push(c.counter.pumps);
-    }
-    const windowLines = [...byG].map(([g, ps]) => `  g=${g}: p=${ps.join(',')}`);
+            var animation = target.getAnimations();
+            log("Animations returned: " + animation.length);
+        } catch (e) {
+            log("ERROR: " + e);
+        }
+    };
 
-    for (const c of cases)
-        c.host.remove();
+    window.test6 = function () {
+        start("@property registration");
 
-    const lines = [
-        `Teste: ${v.label}`,
-        `Casos: ${cases.length}; tempo: ${Math.round(performance.now() - t0)} ms`,
-    ];
-    if (canaries) {
-        lines.push(`Canários primeiro fantasma: ${collectedFirst}/${canaries.first.length}`);
-        lines.push(`Canários último fantasma: ${collectedLast}/${canaries.last.length}`);
-    }
-    if (positiveCases.length)
-        lines.push(`Controle positivo (nó novo, esperado 1 cada): ${positiveOk.length}/${positiveCases.length}`);
-    lines.push(`Casos com fantasmas: ${ghostCases.length}; com slotchange espúrio: ${ghostFired.length}`);
-    if (controlCases.length)
-        lines.push(`Controle sem fantasmas: ${controlCases.length}; com slotchange espúrio: ${controlFired.length} (esperado 0)`);
-    lines.push('Janela observada (g: pumps que dispararam):');
-    lines.push(...(windowLines.length ? windowLines : ['  nenhuma']));
-    lines.push(ghostFired.length
-        ? 'Veredito: EVENTO ESPÚRIO observado nos casos com fantasmas.'
-        : 'Veredito: nenhum evento espúrio nos casos com fantasmas.');
-    return lines.join('\n');
-}
+        try {
+            var sheet = newSheet("property");
+            var target = newTarget("Registered property target");
 
-// ------------------------------------------------------------------
-// Variantes: um botão para cada uma
-// ------------------------------------------------------------------
-const VARIANTS = [
-    {
-        id: 'upstream',
-        label: '1. Upstream fiel (turno único, nó novo, host removido)',
-        ghostSizes: GHOSTS_STD,
-        pumpsFor: g => range(g, 3 * g),
-        useGC: true, upstream: true, canaries: false, listen: false,
-        controls: { zero: 0, positive: 0 },
-    },
-    {
-        id: 'band',
-        label: '2. Oráculo mesmo nó, banda g±12 (com GC)',
-        ghostSizes: GHOSTS_STD,
-        pumpsFor: g => range(Math.max(0, g - 12), g + 12),
-        useGC: true, upstream: false, canaries: true, listen: true,
-        controls: { zero: 60, positive: 20 },
-    },
-    {
-        id: 'sweep',
-        label: '3. Oráculo mesmo nó, varredura ampla 0..3g+4 (g=20..60)',
-        ghostSizes: [20, 30, 40, 50, 60],
-        pumpsFor: g => range(0, 3 * g + 4),
-        useGC: true, upstream: false, canaries: true, listen: true,
-        controls: { zero: 60, positive: 20 },
-    },
-    {
-        id: 'bigtable',
-        label: '4. Tabela grande (g=600, 1200, 2000), banda g±4',
-        ghostSizes: [600, 1200, 2000],
-        pumpsFor: g => range(g - 4, g + 4),
-        useGC: true, upstream: false, canaries: true, listen: true,
-        controls: { zero: 20, positive: 5 },
-    },
-    {
-        id: 'nogc',
-        label: '5. Controle negativo: sem GC (banda g±12)',
-        ghostSizes: GHOSTS_STD,
-        pumpsFor: g => range(Math.max(0, g - 12), g + 12),
-        useGC: false, upstream: false, canaries: false, listen: true,
-        controls: { zero: 60, positive: 20 },
-    },
-];
+            sheet.insertRule(
+                '@property --reentry-length {' +
+                'syntax: "<length>";' +
+                'inherits: false;' +
+                'initial-value: 2px;' +
+                '}',
+                0
+            );
 
-// ------------------------------------------------------------------
-// Interface
-// ------------------------------------------------------------------
-let usedThisLoad = false;
+            log("@property inserted");
 
-function render() {
-    const box = document.getElementById('buttons');
-    box.replaceChildren();
-    for (const v of VARIANTS) {
-        const b = document.createElement('button');
-        b.textContent = v.label;
-        b.disabled = usedThisLoad;
-        b.onclick = () => runSelected(v);
-        box.appendChild(b);
-    }
-}
+            sheet.insertRule(
+                '.target:last-child {' +
+                '--reentry-length: 18px;' +
+                'padding-left: var(--reentry-length);' +
+                '}',
+                1
+            );
 
-function showHistory() {
-    const h = store.get('history', []);
-    document.getElementById('history').textContent = h.length
-        ? h.map(e => `[${e.at}] ${e.id}\n${e.text}`).join('\n\n----\n\n')
-        : '(vazio)';
-}
+            log("Custom property rule inserted");
+            finish(target);
+        } catch (e) {
+            log("ERROR: " + e);
+        }
+    };
 
-async function runSelected(v) {
-    usedThisLoad = true;
-    render();
-    store.set('run', { id: v.id, label: v.label, startedAt: new Date().toISOString() });
-    const out = document.getElementById('output');
-    out.textContent = `Rodando: ${v.label} ...`;
-    await tick();                          // deixa a tela atualizar antes do trabalho pesado
-
-    let text;
-    try {
-        text = await runVariant(v);
-    } catch (e) {
-        text = `Teste: ${v.label}\nErro JS: ${e && e.message}`;
-    }
-
-    store.del('run');
-    const history = store.get('history', []);
-    history.push({ id: v.id, at: new Date().toISOString(), text });
-    store.set('history', history.slice(-10));
-    out.textContent = text + '\n\nRecarregue a página para rodar outro teste.';
-    showHistory();
-}
-
-// ------------------------------------------------------------------
-// Carregamento: se a página morreu durante um teste, registra isso.
-// ------------------------------------------------------------------
-const pending = store.get('run', null);
-if (pending) {
-    const h = store.get('history', []);
-    h.push({
-        id: pending.id,
-        at: pending.startedAt,
-        text: `Teste: ${pending.label}\nNÃO TERMINOU: provável crash, travamento ou falta de memória.`,
-    });
-    store.set('history', h.slice(-10));
-    store.del('run');
-    document.getElementById('status').textContent =
-        `Atenção: o teste "${pending.label}" estava em execução quando a página foi encerrada.`;
-}
-
-render();
-showHistory();
+    log("Battery ready");
+    log("PS4 RuleSetBuilder source-targeted tests");
+    log("Run one button at a time.");
+})();
 </script>
 </body>
 </html>
