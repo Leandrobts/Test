@@ -3,164 +3,203 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>PS4 WebKit - RuleSetBuilder Reentrancy 80b437e</title>
+<title>PS4 WebKit - RuleSetBuilder Reentrancy</title>
 
-<style id="font-style">
-@font-face {
-    font-family: "ProbeFont";
-    src: url("resources/Lato-Medium.ttf?probe=rule-set-20261228") format("truetype");
-    font-weight: normal;
-    font-style: normal;
-    font-display: block;
-}
-
-#font-target {
-    font-family: "ProbeFont";
-    font-size: 48px;
-}
-</style>
-
-<style id="tail-style">
-#tail-target {
-    color: black;
-}
+<style id="baseStyle">
+    #target {
+        font-family: Helvetica, sans-serif;
+        width: 200px;
+        height: 50px;
+        color: black;
+    }
 </style>
 </head>
 
 <body>
-<div id="font-target">RuleSetBuilder font loading probe</div>
-<div id="tail-target">Secondary stylesheet target</div>
+<h3>RuleSetBuilder Reentrancy Test</h3>
+
+<button id="run">Run test</button>
+<pre id="log"></pre>
+
+<div id="target">Reentry target</div>
 
 <script>
 (function () {
-    var log = function (message) {
-        var output = document.getElementById("output");
-        if (output)
-            output.innerHTML += message + "<br>";
-    };
+    var output = document.getElementById("log");
+    var target = document.getElementById("target");
+    var runButton = document.getElementById("run");
 
-    var output = document.createElement("div");
-    output.id = "output";
-    document.body.appendChild(output);
+    var sequence = 0;
+    var running = false;
 
-    var tailStyle = document.getElementById("tail-style");
-    var tailSheet = tailStyle.sheet;
+    function log(message) {
+        output.textContent += (++sequence) + ". " + message + "\n";
+    }
 
-    var proto = Object.getPrototypeOf(document.fonts);
-    var originalDescriptor = Object.getOwnPropertyDescriptor(proto, "then");
+    function forceStyle(label) {
+        log("Before getComputedStyle: " + label);
 
-    var getterReached = false;
-    var mutationDone = false;
-    var armed = false;
+        var style = getComputedStyle(target);
 
-    log("Starting explicit font load");
+        log("Computed color: " + style.color);
+        log("Computed font: " + style.fontFamily);
+        log("After getComputedStyle: " + label);
+    }
 
-    /*
-     * Capture the ready promise before installing the getter.
-     * It should remain pending until the document has finished
-     * loading and the active font load has completed.
-     */
-    var readyPromise = document.fonts.ready;
+    function addStyle(id, css) {
+        var style = document.createElement("style");
+        style.id = id;
+        style.textContent = css;
+        document.head.appendChild(style);
+        return style;
+    }
 
-    /*
-     * Start the actual @font-face load before window.load.
-     * Do not await this promise.
-     */
-    var fontPromise = document.fonts.load(
-        "48px ProbeFont",
-        "RuleSetBuilder"
-    );
+    function runTest() {
+        if (running)
+            return;
 
-    log("document.fonts.load() called");
-    log("Font status immediately: " + document.fonts.status);
+        running = true;
+        runButton.disabled = true;
 
-    fontPromise.then(function (faces) {
-        log("Explicit font load promise resolved");
-        log("Loaded faces: " + faces.length);
-    }, function (error) {
-        log("Explicit font load rejected: " + error);
-    });
+        log("Starting test");
 
-    /*
-     * Install the getter synchronously, before the load event.
-     * Promise resolution with the FontFaceSet object may read
-     * its "then" property during thenable assimilation.
-     */
-    Object.defineProperty(proto, "then", {
-        configurable: true,
-        enumerable: false,
-        get: function () {
-            getterReached = true;
+        /*
+         * CASE 1:
+         * Add a stylesheet link whose data URL may be rejected
+         * synchronously by the stylesheet loading path.
+         */
+        log("CASE 1: data stylesheet");
 
-            log("FontFaceSet.prototype.then GETTER REACHED");
-            log("Font status inside getter: " + document.fonts.status);
+        var link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.href = "data:text/css,body%7Bcolor%3Ablue%7D";
 
-            if (armed && !mutationDone) {
-                mutationDone = true;
+        document.head.appendChild(link);
 
-                log("Mutating secondary stylesheet");
+        log("Link appended");
 
-                try {
-                    tailSheet.insertRule(
-                        "#tail-target { color: red; margin-left: 1px; }",
-                        tailSheet.cssRules.length
-                    );
+        /*
+         * CASE 2:
+         * Add rules that are processed by RuleSetBuilder.
+         */
+        log("CASE 2: resolver-mutating rules");
 
-                    log("Secondary stylesheet mutated");
-                } catch (e) {
-                    log("insertRule exception: " + e);
-                }
-
-                /*
-                 * FontFaceSet::size() calls updateStyleIfNeeded()
-                 * on its backing CSSFontFaceSet.
-                 */
-                try {
-                    var count = document.fonts.size;
-                    log("document.fonts.size returned: " + count);
-                } catch (e) {
-                    log("fonts.size exception: " + e);
-                }
+        addStyle("rulesA", `
+            @font-face {
+                font-family: "RuleSetFontA";
+                src: local("Helvetica");
             }
 
-            return undefined;
-        }
-    });
+            @keyframes ruleSetAnimationA {
+                from { opacity: 0.2; }
+                to   { opacity: 1; }
+            }
 
-    armed = true;
-    log("Getter installed and armed");
+            @property --rule-set-value {
+                syntax: "<length>";
+                inherits: false;
+                initial-value: 1px;
+            }
 
-    readyPromise.then(function () {
-        log("document.fonts.ready resolved");
-        log("Getter reached: " + getterReached);
-        log("Stylesheet mutation: " + mutationDone);
+            #target {
+                font-family: "RuleSetFontA";
+                animation: ruleSetAnimationA 1s;
+                --rule-set-value: 5px;
+            }
+        `);
 
-        if (!getterReached)
-            log("NOTE: ready resolved without accessing the getter");
+        log("First stylesheet inserted");
 
-        if (originalDescriptor) {
-            Object.defineProperty(proto, "then", originalDescriptor);
-        } else {
-            delete proto.then;
-        }
+        /*
+         * CASE 3:
+         * Replace stylesheet contents while forcing style resolution.
+         */
+        forceStyle("first flush");
 
-        log("Original then property restored");
-        log("TEST FINISHED");
-    }, function (error) {
-        log("ready promise rejected: " + error);
-    });
+        log("Replacing stylesheet");
 
-    window.addEventListener("load", function () {
-        log("Window load event");
-        log("Font status at window.load: " + document.fonts.status);
-    });
+        var styleA = document.getElementById("rulesA");
 
-    setTimeout(function () {
-        log("Timeout diagnostic");
-        log("Final font status: " + document.fonts.status);
-        log("Getter reached: " + getterReached);
-        log("Mutation done: " + mutationDone);
-    }, 15000);
+        styleA.textContent = `
+            @font-face {
+                font-family: "RuleSetFontB";
+                src: local("Helvetica");
+            }
+
+            @keyframes ruleSetAnimationB {
+                from { transform: translateX(0px); }
+                to   { transform: translateX(10px); }
+            }
+
+            @property --rule-set-value {
+                syntax: "<length>";
+                inherits: false;
+                initial-value: 2px;
+            }
+
+            #target {
+                font-family: "RuleSetFontB";
+                animation: ruleSetAnimationB 1s;
+                --rule-set-value: 10px;
+                color: red;
+            }
+        `;
+
+        forceStyle("second flush");
+
+        /*
+         * CASE 4:
+         * Remove and insert stylesheet candidates before another
+         * synchronous style read.
+         */
+        log("CASE 4: stylesheet candidate changes");
+
+        var extra = addStyle("extraStyle", `
+            #target {
+                color: green;
+                margin-left: 10px;
+            }
+        `);
+
+        forceStyle("after insertion");
+
+        extra.disabled = true;
+        forceStyle("after disabling");
+
+        extra.disabled = false;
+        forceStyle("after enabling");
+
+        /*
+         * CASE 5:
+         * Remove a stylesheet and force another resolver update.
+         */
+        log("CASE 5: stylesheet removal");
+
+        styleA.remove();
+
+        forceStyle("after removal");
+
+        log("All synchronous cases completed");
+
+        /*
+         * Delayed observations are separate from the synchronous
+         * execution path.
+         */
+        setTimeout(function () {
+            log("Timer callback");
+
+            forceStyle("timer flush");
+
+            log("Final stylesheet count: " +
+                document.styleSheets.length);
+
+            log("Test finished");
+            running = false;
+            runButton.disabled = false;
+        }, 100);
+    }
+
+    runButton.addEventListener("click", runTest);
 })();
 </script>
 </body>
