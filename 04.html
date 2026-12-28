@@ -3,263 +3,228 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>CSSSelectorList Lifetime Test</title>
-<style>
-#root { position: relative; }
-.scope { position: relative; }
-.target { display: block; width: 20px; height: 20px; }
-</style>
-</head>
-<body>
-<div id="output">Starting tests...</div>
-<div id="root"></div>
+<title>PS4 WebKit - RuleSetBuilder Reentrancy 80b437e</title>
 
 <script>
 (function () {
-    const output = document.getElementById("output");
-    const root = document.getElementById("root");
+    var logs = [];
+    var fonts = document.fonts;
+    var fontSetPrototype;
+    var fontStyle;
+    var tailStyle;
 
-    let operations = 0;
-    let errors = 0;
-    let checksum = 0;
+    var armed = false;
+    var fired = false;
+    var earlyReadyResolution = false;
 
-    function log(s) {
-        output.textContent += "\n" + s;
+    window.__ps4Log = function (message) {
+        logs.push(message);
+
+        var output = document.getElementById("log");
+        if (output)
+            output.textContent = logs.join("\n");
+    };
+
+    if (!fonts) {
+        window.__ps4Log("document.fonts unavailable");
+        return;
     }
 
-    function force(el) {
-        checksum += el.offsetWidth;
-        checksum += el.offsetHeight;
-        checksum += getComputedStyle(el).marginLeft.length;
-        operations++;
+    fontSetPrototype = Object.getPrototypeOf(fonts);
+
+    try {
+        Object.defineProperty(fontSetPrototype, "then", {
+            configurable: true,
+
+            get: function () {
+                if (!armed || fired) {
+                    earlyReadyResolution = true;
+                    window.__ps4Log(
+                        "FontFaceSet.ready resolved before test was armed"
+                    );
+                    return undefined;
+                }
+
+                fired = true;
+                armed = false;
+
+                try {
+                    delete fontSetPrototype.then;
+                } catch (e) {
+                }
+
+                window.__ps4Log(
+                    "FontFaceSet.then GETTER REACHED"
+                );
+
+                /*
+                 * This mutation schedules ContentsOrInterpretation.
+                 * It is deliberately performed while the outer
+                 * RuleSetBuilder is expected to be active.
+                 */
+                try {
+                    var sheet = tailStyle.sheet;
+
+                    sheet.insertRule(
+                        ".secondary-mutation { color: rgb(180, 0, 0); }",
+                        sheet.cssRules.length
+                    );
+
+                    window.__ps4Log(
+                        "Second stylesheet mutated with insertRule()"
+                    );
+                } catch (e) {
+                    window.__ps4Log(
+                        "insertRule error: " + e
+                    );
+                }
+
+                /*
+                 * FontFaceSet.size()
+                 *   -> CSSFontFaceSet::updateStyleIfNeeded()
+                 *   -> CSSFontSelector::updateStyleIfNeeded()
+                 *   -> Document::updateStyleIfNeeded()
+                 *   -> Scope::flushPendingUpdate()
+                 */
+                try {
+                    var count = fonts.size;
+
+                    window.__ps4Log(
+                        "document.fonts.size returned: " + count
+                    );
+
+                    window.__ps4Log(
+                        "Forced style update returned"
+                    );
+                } catch (e) {
+                    window.__ps4Log(
+                        "fonts.size error: " + e
+                    );
+                }
+
+                return undefined;
+            }
+        });
+
+        window.__ps4Log(
+            "FontFaceSet.prototype.then getter installed"
+        );
+    } catch (e) {
+        window.__ps4Log(
+            "Could not install getter: " + e
+        );
+        return;
     }
 
-    function makeTree(i) {
-        const scope = document.createElement("div");
-        scope.className = "scope";
+    /*
+     * Existing stylesheet containing the CSS-connected font face.
+     */
+    fontStyle = document.createElement("style");
+    fontStyle.id = "fontSheet";
 
-        const a = document.createElement("div");
-        a.className = "probe";
+    var cacheKey = Math.random().toString(36).slice(2);
 
-        const b = document.createElement("div");
-        b.className = "target";
+    fontStyle.textContent =
+        '@font-face {' +
+        '  font-family: PS4RuleSetProbe;' +
+        '  src: url("resources/Lato-Medium.ttf?run=' +
+                cacheKey +
+        '") format("truetype");' +
+        '  font-display: block;' +
+        '}' +
+        '#probe {' +
+        '  font-family: PS4RuleSetProbe;' +
+        '  font-size: 32px;' +
+        '}';
 
-        const c = document.createElement("div");
-        c.className = "peer";
+    document.head.appendChild(fontStyle);
 
-        const d = document.createElement("div");
-        d.className = "probe";
+    /*
+     * Separate stylesheet. The getter will mutate this one.
+     */
+    tailStyle = document.createElement("style");
+    tailStyle.id = "tailSheet";
+    tailStyle.textContent =
+        ".tail-probe { color: black; }";
 
-        c.appendChild(d);
-        scope.appendChild(a);
-        scope.appendChild(b);
-        scope.appendChild(c);
+    document.head.appendChild(tailStyle);
 
-        return { scope, a, b, c, d };
-    }
+    window.addEventListener("load", function () {
+        setTimeout(function () {
+            var status;
 
-    function rules(i) {
-        const n = 10 + (i % 40);
+            try {
+                status = fonts.status;
+            } catch (e) {
+                window.__ps4Log(
+                    "Could not read FontFaceSet.status: " + e
+                );
+                return;
+            }
 
-        return [
-            ".scope:has(> .probe) .target { width:" + n + "px; }",
-            ".scope:has(.peer .probe) .target { height:" + (n + 1) + "px; }",
-            ".scope:has(.probe + .target) .target { margin-left:" + (n + 2) + "px; }",
-            ".scope:has(.probe ~ .peer) .target { margin-top:" + (n + 3) + "px; }",
-            ".scope:has(> .probe:not(.disabled)) .target { padding-left:" + (n + 4) + "px; }"
-        ];
-    }
-
-    function createSheet(i) {
-        const style = document.createElement("style");
-        style.textContent = rules(i).join("\n");
-        document.head.appendChild(style);
-        return style;
-    }
-
-    function case1() {
-        log("Case 1: CSSOM insertRule/deleteRule");
-
-        const t = makeTree(1);
-        root.appendChild(t.scope);
-
-        const style = document.createElement("style");
-        document.head.appendChild(style);
-
-        const sheet = style.sheet;
-
-        for (let i = 0; i < 250; i++) {
-            const list = rules(i);
-
-            for (let j = 0; j < list.length; j++)
-                sheet.insertRule(list[j], sheet.cssRules.length);
-
-            force(t.b);
-
-            while (sheet.cssRules.length)
-                sheet.deleteRule(sheet.cssRules.length - 1);
-
-            force(t.b);
-
-            t.a.className = i % 2 ? "probe" : "probe disabled";
-            force(t.b);
-        }
-
-        style.remove();
-        t.scope.remove();
-    }
-
-    function case2() {
-        log("Case 2: stylesheet destruction and DOM reconstruction");
-
-        for (let i = 0; i < 150; i++) {
-            const t = makeTree(i);
-            root.appendChild(t.scope);
-
-            let style = createSheet(i);
-            force(t.b);
-
-            t.a.remove();
-            force(t.b);
-
-            style.remove();
-            force(t.b);
-
-            style = createSheet(i + 100);
-            t.scope.appendChild(t.a);
-            force(t.b);
-
-            style.remove();
-            t.scope.remove();
-        }
-    }
-
-    function case3() {
-        log("Case 3: selector list replacement");
-
-        const t = makeTree(3);
-        root.appendChild(t.scope);
-
-        const style = document.createElement("style");
-        document.head.appendChild(style);
-
-        const sheet = style.sheet;
-
-        const variants = [
-            ".scope:has(> .probe) .target",
-            ".scope:has(.peer .probe) .target",
-            ".scope:has(.probe + .target) .target",
-            ".scope:has(.probe ~ .peer) .target",
-            ".scope:has(> .probe:not(.disabled)) .target",
-            ".scope:has(.probe:is(.active, .probe)) .target"
-        ];
-
-        for (let i = 0; i < 300; i++) {
-            while (sheet.cssRules.length)
-                sheet.deleteRule(0);
-
-            const selector = variants[i % variants.length];
-
-            sheet.insertRule(
-                selector + " { width:" + (20 + i % 50) + "px; }",
-                0
+            window.__ps4Log(
+                "FontFaceSet.status after load: " + status
             );
 
-            force(t.b);
+            if (earlyReadyResolution) {
+                window.__ps4Log(
+                    "STOP: ready promise was already resolved"
+                );
+                return;
+            }
 
-            t.a.className = i % 2 ? "probe active" : "probe disabled";
-            force(t.b);
+            if (status !== "loading") {
+                window.__ps4Log(
+                    "STOP: no active font load; test not triggered"
+                );
+                return;
+            }
 
-            t.d.className = i % 3 ? "probe" : "other";
-            force(t.b);
-        }
+            armed = true;
 
-        style.remove();
-        t.scope.remove();
-    }
+            /*
+             * Insert before the existing font stylesheet.
+             * analyzeStyleSheetChange() should classify this
+             * as an insertion requiring ResolverUpdateType::Reset.
+             */
+            var middleStyle = document.createElement("style");
+            middleStyle.id = "middleSheet";
+            middleStyle.textContent =
+                ".middle-inserted { color: blue; }";
 
-    function case4() {
-        log("Case 4: remove stylesheet during subtree churn");
+            document.head.insertBefore(
+                middleStyle,
+                fontStyle
+            );
 
-        for (let i = 0; i < 200; i++) {
-            const t = makeTree(i);
-            root.appendChild(t.scope);
+            window.__ps4Log(
+                "Outer stylesheet insertion requested"
+            );
 
-            const style = createSheet(i);
-            force(t.b);
+            setTimeout(function () {
+                if (!fired) {
+                    window.__ps4Log(
+                        "No FontFaceSet.ready getter callback observed"
+                    );
+                }
+            }, 10000);
 
-            t.scope.replaceChildren(t.c, t.b);
-            force(t.b);
+        }, 0);
+    });
 
-            style.remove();
-            force(t.b);
-
-            t.scope.replaceChildren(t.a, t.b, t.c);
-            force(t.b);
-
-            t.scope.remove();
-        }
-    }
-
-    function case5() {
-        log("Case 5: multiple scopes sharing selector rules");
-
-        const style = document.createElement("style");
-        style.textContent = [
-            ".scope:has(> .probe) .target { width:31px; }",
-            ".scope:has(.peer .probe) .target { height:32px; }",
-            ".scope:has(.probe + .target) .target { margin-left:33px; }"
-        ].join("\n");
-        document.head.appendChild(style);
-
-        const trees = [];
-
-        for (let i = 0; i < 100; i++) {
-            const t = makeTree(i);
-            trees.push(t);
-            root.appendChild(t.scope);
-            force(t.b);
-        }
-
-        for (let i = 0; i < trees.length; i++) {
-            const t = trees[i];
-
-            t.a.remove();
-            force(t.b);
-
-            t.scope.remove();
-            force(t.b);
-        }
-
-        style.remove();
-    }
-
-    function runCase(name, fn) {
-        try {
-            fn();
-        } catch (e) {
-            errors++;
-            log(name + " error: " + e);
-        }
-    }
-
-    function run() {
-        log("Running CSSSelectorList lifetime cases...");
-
-        runCase("Case 1", case1);
-        runCase("Case 2", case2);
-        runCase("Case 3", case3);
-        runCase("Case 4", case4);
-        runCase("Case 5", case5);
-
-        log("TEST FINISHED");
-        log("Operations: " + operations);
-        log("Caught errors: " + errors);
-        log("Checksum: " + checksum);
-    }
-
-    setTimeout(run, 100);
 })();
 </script>
+</head>
+
+<body>
+<div id="probe">
+    PS4 RuleSetBuilder reentrancy probe
+</div>
+
+<div class="tail-probe">
+    Secondary stylesheet target
+</div>
+
+<pre id="log"></pre>
 </body>
 </html>
