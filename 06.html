@@ -1,50 +1,160 @@
 <!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>0bab5af - oráculo de slotchange espúrio (v2)</title>
+</head>
 <body>
 <script>
+// ------------------------------------------------------------------
+// Configuração
+// ------------------------------------------------------------------
+const USE_GC = true;          // false = controle negativo (sem coleta explícita)
+const GHOST_MIN = 20;
+const GHOST_MAX = 100;
+const GHOST_STEP = 10;
+const BAND = 12;              // varredura de pumps: [g - BAND, g + BAND]
+const CONTROL_CASES = 60;     // sem fantasmas, mesmo nó: esperado 0 eventos
+const POSITIVE_CASES = 20;    // sem fantasmas, nó novo: esperado 1 evento cada
 
+// ------------------------------------------------------------------
+// gc(): função do usuário, sem alteração
+// ------------------------------------------------------------------
 function gc() {
     function gcRec(n) {
-          if (n < 1)
-              return {};
-          var temp = {i: "ab" + i + (i / 100000)};
-          temp += "foo";
-          gcRec(n-1);
+        if (n < 1)
+            return {};
+        var temp = { i: "ab" + i + (i / 100000) };
+        temp += "foo";
+        gcRec(n - 1);
     }
     for (var i = 0; i < 10000; i++)
-    gcRec(10);
+        gcRec(10);
 }
 
-function setup(ghosts, pumps) {
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+
+// Canários: primeiro e último fantasma de cada caso com fantasmas.
+const firstCanaries = [];
+const lastCanaries = [];
+
+function setup(ghosts, pumps, kind) {
     const host = document.body.appendChild(document.createElement('div'));
     const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
+
     const targetSlot = shadowRoot.appendChild(document.createElement('slot'));
     const otherSlot = shadowRoot.appendChild(document.createElement('slot'));
     const childA = host.appendChild(document.createElement('span'));
     const childB = host.appendChild(document.createElement('span'));
     targetSlot.assign(childA);
     otherSlot.assign(childB);
-   
-    for (let i = 0; i < ghosts; ++i)
-        shadowRoot.appendChild(document.createElement('slot')).remove();
-    return { host, targetSlot, pumps };
+
+    // Fantasmas: slots inseridos e removidos (entram em m_slots, sem referência de JS).
+    for (let i = 0; i < ghosts; ++i) {
+        const ghost = document.createElement('slot');
+        shadowRoot.appendChild(ghost).remove();
+        if (i === 0)
+            firstCanaries.push(new WeakRef(ghost));
+        if (i === ghosts - 1)
+            lastCanaries.push(new WeakRef(ghost));
+    }
+
+    const counter = { kind, ghosts, pumps, events: 0, armed: false };
+    targetSlot.addEventListener('slotchange', () => {
+        if (counter.armed)
+            counter.events++;
+    });
+    return { host, targetSlot, childA, counter };
 }
-function trigger({ host, targetSlot, pumps }) {
-   
-    for (let i = 0; i < pumps; ++i)
+
+// ------------------------------------------------------------------
+// Disparo: avança o contador do WeakHashMap e reatribui.
+// 'ghost' e 'control': mesmo nó (esperado: sem evento fora da janela).
+// 'positive': nó novo (esperado: exatamente 1 evento).
+// ------------------------------------------------------------------
+function trigger(c) {
+    const { host, targetSlot, childA, counter } = c;
+    for (let i = 0; i < counter.pumps; ++i)
         targetSlot.assignedNodes();
-    targetSlot.assign(host.appendChild(document.createElement('span')));
-    host.remove();
+    const next = counter.kind === 'positive'
+        ? host.appendChild(document.createElement('span'))
+        : childA;
+    targetSlot.assign(next);
 }
 
-const cases = [];
-for (let ghosts = 20; ghosts <= 100; ghosts += 10)
-    for (let pumps = ghosts; pumps <= ghosts * 3; ++pumps)
-        cases.push(setup(ghosts, pumps));
-gc();
+async function main() {
+    const cases = [];
+    for (let ghosts = GHOST_MIN; ghosts <= GHOST_MAX; ghosts += GHOST_STEP)
+        for (let pumps = Math.max(0, ghosts - BAND); pumps <= ghosts + BAND; ++pumps)
+            cases.push(setup(ghosts, pumps, 'ghost'));
+    for (let pumps = 0; pumps < CONTROL_CASES; ++pumps)
+        cases.push(setup(0, pumps, 'control'));
+    for (let i = 0; i < POSITIVE_CASES; ++i)
+        cases.push(setup(0, 0, 'positive'));
 
-document.body.offsetHeight;
-for (const testCase of cases)
-    trigger(testCase);
-document.body.textContent = 'This test passes if it does not crash.';
+    // Cada await encerra o turno: um WeakRef mantém o alvo vivo até o fim do turno em que foi criado.
+    let collectedFirst = 0;
+    let collectedLast = 0;
+    if (USE_GC) {
+        for (let round = 0; round < 20; ++round) {
+            await tick();
+            gc();
+            collectedFirst = firstCanaries.filter(ref => !ref.deref()).length;
+            collectedLast = lastCanaries.filter(ref => !ref.deref()).length;
+            if (collectedFirst === firstCanaries.length && collectedLast === lastCanaries.length)
+                break;
+        }
+    }
+
+    // Entrega os slotchange do setup antes de armar os contadores.
+    await tick();
+    for (const c of cases)
+        c.counter.armed = true;
+
+    // O host precisa de renderer para o teardown acontecer.
+    void document.body.offsetHeight;
+
+    for (const c of cases)
+        trigger(c);
+
+    // Entrega os slotchange enfileirados pelos disparos.
+    await tick();
+
+    const ghostCases = cases.filter(c => c.counter.kind === 'ghost');
+    const controlCases = cases.filter(c => c.counter.kind === 'control');
+    const positiveCases = cases.filter(c => c.counter.kind === 'positive');
+    const ghostFired = ghostCases.filter(c => c.counter.events > 0);
+    const controlFired = controlCases.filter(c => c.counter.events > 0);
+    const positiveOk = positiveCases.filter(c => c.counter.events === 1);
+
+    const byGhosts = new Map();
+    for (const c of ghostFired) {
+        if (!byGhosts.has(c.counter.ghosts))
+            byGhosts.set(c.counter.ghosts, []);
+        byGhosts.get(c.counter.ghosts).push(c.counter.pumps);
+    }
+    const windowLines = [...byGhosts].map(([g, pumps]) => `  g=${g}: p=${pumps.join(',')}`);
+
+    for (const c of cases)
+        c.host.remove();
+
+    const lines = [
+        'This test passes if it does not crash.',
+        `USE_GC=${USE_GC}`,
+        `Canários primeiro fantasma: ${collectedFirst}/${firstCanaries.length}`,
+        `Canários último fantasma: ${collectedLast}/${lastCanaries.length}`,
+        `Controle positivo (nó novo, esperado 1 cada): ${positiveOk.length}/${positiveCases.length}`,
+        `Casos com fantasmas: ${ghostCases.length}; com slotchange espúrio: ${ghostFired.length}`,
+        `Controle sem fantasmas: ${controlCases.length}; com slotchange espúrio: ${controlFired.length} (esperado 0)`,
+        'Janela observada (g: pumps que dispararam):',
+        ...(windowLines.length ? windowLines : ['  nenhuma']),
+    ];
+    const out = document.createElement('pre');
+    out.textContent = lines.join('\n');
+    document.body.replaceChildren(out);
+}
+
+main();
 </script>
 </body>
+</html>
