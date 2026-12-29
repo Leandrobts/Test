@@ -1,42 +1,458 @@
+
 <!DOCTYPE html>
-<pre id="out"></pre>
+<html>
+<head>
+<meta charset="utf-8">
+<title>PS4 WebKit - Microtask Reentrancy Battery</title>
+<style>
+body {
+    background: #fff;
+    color: #111;
+    font: 14px Arial, sans-serif;
+    margin: 12px;
+}
+button {
+    display: block;
+    width: 100%;
+    padding: 12px;
+    margin: 5px 0;
+    font-size: 14px;
+}
+#log {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    border: 1px solid #888;
+    padding: 8px;
+    min-height: 100px;
+    margin-top: 12px;
+}
+</style>
+</head>
+<body>
+
+<h3>Microtask Reentrancy Battery</h3>
+<p>PS4 WebKit - 12 independent tests</p>
+
+<button onclick="run(1)">1. Custom Element - remove during microtask</button>
+<button onclick="run(2)">2. Custom Element - replace during microtask</button>
+<button onclick="run(3)">3. Custom Element - mutate parent</button>
+<button onclick="run(4)">4. Nested Custom Element construction</button>
+<button onclick="run(5)">5. Custom Element registry mutation</button>
+
+<button onclick="run(6)">6. Parser - remove active iframe</button>
+<button onclick="run(7)">7. Parser - mutate parsed document</button>
+<button onclick="run(8)">8. Parser - nested document.write</button>
+<button onclick="run(9)">9. Parser - remove pending element</button>
+
+<button onclick="run(10)">10. Module - re-import during close</button>
+<button onclick="run(11)">11. Module - dependency import</button>
+<button onclick="run(12)">12. Module - multiple microtasks</button>
+
+<button onclick="clearLog()">Clear log</button>
+
+<div id="log">Ready.</div>
+
 <script>
-// document.close() from a module script evaluated in a task must not drain microtasks. If it did, the
-// pending import() of the module whose evaluation is still in progress would re-enter that evaluation.
+var output = document.getElementById("log");
+var sequence = 0;
 
+function log(s) {
+    output.textContent += "\n" + s;
+}
 
-const out = document.getElementById("out");
-window.log = message => out.textContent += message + "\n";
-window.outElement = out;
+function clearLog() {
+    output.textContent = "Ready.";
+}
 
-const dependencySource = `
-    window.runs = (window.runs || 0) + 1;
-    log("dep start: run=" + window.runs + " inDocClose=" + !!window.inDocClose);
-    if (window.runs === 1) {
-        document.open();
-        Promise.resolve().then(() => {
-            log("microtask ran inside document.close(): " + !!window.inDocClose);
-        });
-        import(import.meta.url).then(() => {
-            log("re-import resolved inside document.close(): " + !!window.inDocClose);
-            
-        });
-        window.inDocClose = true;
-        document.close();
-        window.inDocClose = false;
-        document.body.appendChild(window.outElement);
+function freshFrame() {
+    var f = document.createElement("iframe");
+    f.style.width = "1px";
+    f.style.height = "1px";
+    f.style.border = "0";
+    document.body.appendChild(f);
+    return f;
+}
+
+function run(n) {
+    sequence++;
+    output.textContent = "\nTEST " + n + " / RUN " + sequence + "\n";
+    try {
+        switch (n) {
+            case 1: test1(); break;
+            case 2: test2(); break;
+            case 3: test3(); break;
+            case 4: test4(); break;
+            case 5: test5(); break;
+            case 6: test6(); break;
+            case 7: test7(); break;
+            case 8: test8(); break;
+            case 9: test9(); break;
+            case 10: test10(); break;
+            case 11: test11(); break;
+            case 12: test12(); break;
+        }
+    } catch (e) {
+        log("ERROR: " + e);
     }
-    log("dep end: run=" + window.runs);
-`;
+}
 
-const dependencyURL = URL.createObjectURL(new Blob([dependencySource], { type: "text/javascript" }));
-const rootURL = URL.createObjectURL(new Blob([`import "${dependencyURL}";`], { type: "text/javascript" }));
+/* A1: Remove the element from a queued microtask. */
+function test1() {
+    var host = document.createElement("div");
+    document.body.appendChild(host);
 
-window.addEventListener("load", () => {
-    const script = document.createElement("script");
+    class A1 extends HTMLElement {
+        constructor() {
+            super();
+            var self = this;
+            log("constructor entered");
+
+            Promise.resolve().then(function() {
+                log("microtask: removing element");
+                if (self.parentNode)
+                    self.parentNode.removeChild(self);
+            });
+
+            log("constructor leaving");
+        }
+    }
+
+    customElements.define("x-a1-" + sequence, A1);
+    var el = document.createElement("x-a1-" + sequence);
+    host.appendChild(el);
+    log("append completed; connected=" + el.isConnected);
+}
+
+/* A2: Replace the element during the microtask. */
+function test2() {
+    var host = document.createElement("div");
+    document.body.appendChild(host);
+
+    var name = "x-a2-" + sequence;
+    class A2 extends HTMLElement {
+        constructor() {
+            super();
+            var self = this;
+            Promise.resolve().then(function() {
+                log("microtask: replacing element");
+                var replacement = document.createElement("div");
+                replacement.textContent = "replacement";
+                if (self.parentNode)
+                    self.parentNode.replaceChild(replacement, self);
+            });
+            log("constructor leaving");
+        }
+    }
+
+    customElements.define(name, A2);
+    host.innerHTML = "<" + name + "></" + name + ">";
+    log("HTML insertion completed");
+}
+
+/* A3: Mutate the parent during construction. */
+function test3() {
+    var host = document.createElement("div");
+    document.body.appendChild(host);
+
+    var name = "x-a3-" + sequence;
+    class A3 extends HTMLElement {
+        constructor() {
+            super();
+            var parent = host;
+            Promise.resolve().then(function() {
+                log("microtask: clearing parent");
+                parent.textContent = "";
+                parent.appendChild(document.createElement("i"));
+            });
+            log("constructor leaving");
+        }
+    }
+
+    customElements.define(name, A3);
+    host.innerHTML = "<" + name + "></" + name + ">";
+    log("insertion completed");
+}
+
+/* A4: Nested custom element construction. */
+function test4() {
+    var nameB = "x-b4-" + sequence;
+    var nameA = "x-a4-" + sequence;
+
+    class B4 extends HTMLElement {
+        constructor() {
+            super();
+            log("B constructor");
+            Promise.resolve().then(function() {
+                log("B microtask");
+            });
+        }
+    }
+
+    class A4 extends HTMLElement {
+        constructor() {
+            super();
+            log("A constructor");
+            var child = document.createElement(nameB);
+            this.appendChild(child);
+            Promise.resolve().then(function() {
+                log("A microtask");
+            });
+            log("A constructor leaving");
+        }
+    }
+
+    customElements.define(nameB, B4);
+    customElements.define(nameA, A4);
+
+    var el = document.createElement(nameA);
+    document.body.appendChild(el);
+    log("nested construction completed");
+}
+
+/* A5: Define another custom element from a microtask. */
+function test5() {
+    var nameA = "x-a5-" + sequence;
+    var nameB = "x-b5-" + sequence;
+
+    class B5 extends HTMLElement {
+        constructor() {
+            super();
+            log("B constructor");
+        }
+    }
+
+    class A5 extends HTMLElement {
+        constructor() {
+            super();
+            Promise.resolve().then(function() {
+                log("microtask: defining B");
+                customElements.define(nameB, B5);
+            });
+            log("A constructor leaving");
+        }
+    }
+
+    customElements.define(nameA, A5);
+    var el = document.createElement(nameA);
+    document.body.appendChild(el);
+    log("A insertion completed");
+}
+
+/* B1: Remove the iframe during parser activity. */
+function test6() {
+    var f = freshFrame();
+    var w = f.contentWindow;
+    var d = f.contentDocument;
+
+    w.Promise.resolve().then(function() {
+        log("microtask: removing iframe");
+        if (f.parentNode)
+            f.parentNode.removeChild(f);
+    });
+
+    d.open();
+    d.write("<html><body><p>parser test</p></body></html>");
+    d.close();
+
+    log("document.close returned");
+}
+
+/* B2: Mutate the parsed document in a microtask. */
+function test7() {
+    var f = freshFrame();
+    var w = f.contentWindow;
+    var d = f.contentDocument;
+
+    w.Promise.resolve().then(function() {
+        log("microtask: mutating parsed document");
+        var p = d.getElementById("target");
+        if (p)
+            p.remove();
+        d.body.appendChild(d.createElement("section"));
+    });
+
+    d.open();
+    d.write("<html><body><div id='target'>target</div></body></html>");
+    d.close();
+
+    log("document.close returned");
+}
+
+/* B3: Nested document.write during parsing. */
+function test8() {
+    var f = freshFrame();
+    var d = f.contentDocument;
+
+    d.open();
+    d.write(
+        "<html><body>" +
+        "<script>" +
+        "Promise.resolve().then(function() {" +
+        " parent.postMessage('microtask nested write', '*');" +
+        " document.write('<p id=\\\"nested\\\">nested</p>');" +
+        "});" +
+        "<\/script>" +
+        "<p>outer</p>" +
+        "</body></html>"
+    );
+    d.close();
+
+    log("outer document.close returned");
+}
+
+/* B4: Remove a pending parser-created element. */
+function test9() {
+    var f = freshFrame();
+    var d = f.contentDocument;
+
+    d.open();
+    d.write(
+        "<html><body>" +
+        "<div id='parent'>" +
+        "<script>" +
+        "Promise.resolve().then(function() {" +
+        " var p = document.getElementById('parent');" +
+        " if (p) p.remove();" +
+        " parent.postMessage('pending element removed', '*');" +
+        "});" +
+        "<\/script>" +
+        "<span id='pending'>pending</span>" +
+        "</div></body></html>"
+    );
+    d.close();
+
+    log("document.close returned");
+}
+
+/* C1: Dynamic import of the same module during document.close(). */
+function test10() {
+    var f = freshFrame();
+    var d = f.contentDocument;
+
+    var source =
+        "export let count = 0;" +
+        "document.open();" +
+        "Promise.resolve().then(() => {" +
+        " window.__microtaskDuringClose = true;" +
+        " import(import.meta.url).then(() => {" +
+        " window.__reimportDuringClose = true;" +
+        " });" +
+        "});" +
+        "document.close();" +
+        "window.__moduleAfterClose = true;";
+
+    var blob = new Blob([source], {type: "text/javascript"});
+    var url = URL.createObjectURL(blob);
+
+    var script = document.createElement("script");
     script.type = "module";
-    script.async = true;
-    script.src = rootURL;
+    script.textContent =
+        "import(" + JSON.stringify(url) + ").then(() => {" +
+        " document.getElementById('moduleResult').textContent = " +
+        " 'module resolved';" +
+        "}).catch(e => {" +
+        " document.getElementById('moduleResult').textContent = String(e);" +
+        "});";
+
+    var result = document.createElement("div");
+    result.id = "moduleResult";
+    document.body.appendChild(result);
     document.body.appendChild(script);
+
+    setTimeout(function() {
+        log("module resolved: " + result.textContent);
+        log("microtask during close: " + !!f.contentWindow.__microtaskDuringClose);
+        log("re-import during close: " + !!f.contentWindow.__reimportDuringClose);
+        URL.revokeObjectURL(url);
+    }, 1500);
+}
+
+/* C2: Module dependency import while closing a document. */
+function test11() {
+    var f = freshFrame();
+    var d = f.contentDocument;
+
+    var dep = new Blob([
+        "export const value = 42;"
+    ], {type: "text/javascript"});
+
+    var main = new Blob([
+        "import { value } from " + JSON.stringify(URL.createObjectURL(dep)) + ";" +
+        "document.open();" +
+        "Promise.resolve().then(() => {" +
+        " window.__depMicrotask = value;" +
+        "});" +
+        "document.close();" +
+        "window.__depAfterClose = value;"
+    ], {type: "text/javascript"});
+
+    var url = URL.createObjectURL(main);
+    var script = document.createElement("script");
+    script.type = "module";
+    script.textContent =
+        "import(" + JSON.stringify(url) + ").then(() => {" +
+        " logModule11();" +
+        "}).catch(e => logModule11(String(e)));";
+
+    window.logModule11 = function(error) {
+        log("module 11 completed: " + (error || "yes"));
+    };
+
+    document.body.appendChild(script);
+
+    setTimeout(function() {
+        log("dependency microtask value: " +
+            (f.contentWindow.__depMicrotask || "not observed"));
+        log("dependency after close: " +
+            (f.contentWindow.__depAfterClose || "not observed"));
+        URL.revokeObjectURL(url);
+        URL.revokeObjectURL(dep);
+    }, 1500);
+}
+
+/* C3: Multiple microtasks and repeated imports during close. */
+function test12() {
+    var source =
+        "export const token = {};" +
+        "document.open();" +
+        "for (let i = 0; i < 8; ++i) {" +
+        " Promise.resolve().then(() => {" +
+        "  window.__microtaskCount = (window.__microtaskCount || 0) + 1;" +
+        "  import(import.meta.url).then(() => {" +
+        "   window.__importCount = (window.__importCount || 0) + 1;" +
+        "  });" +
+        " });" +
+        "}" +
+        "document.close();" +
+        "window.__afterClose = true;";
+
+    var blob = new Blob([source], {type: "text/javascript"});
+    var url = URL.createObjectURL(blob);
+
+    var script = document.createElement("script");
+    script.type = "module";
+    script.textContent =
+        "import(" + JSON.stringify(url) + ").then(() => {" +
+        " logModule12();" +
+        "}).catch(e => logModule12(String(e)));";
+
+    window.logModule12 = function(error) {
+        log("module 12: " + (error || "resolved"));
+    };
+
+    document.body.appendChild(script);
+
+    setTimeout(function() {
+        log("microtasks: " + (window.__microtaskCount || 0));
+        log("imports resolved: " + (window.__importCount || 0));
+        log("after close: " + !!window.__afterClose);
+        URL.revokeObjectURL(url);
+    }, 2000);
+}
+
+window.addEventListener("message", function(e) {
+    log("message: " + e.data);
 });
 </script>
+</body>
+</html>
