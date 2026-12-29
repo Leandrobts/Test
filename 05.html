@@ -1,63 +1,86 @@
 <!DOCTYPE html>
 <html>
-<head><meta charset="utf-8"><title>UAF Test A - ValidationMessage</title></head>
+<head>
+<meta charset="utf-8">
+<title>Parser work reached synchronously from script must not perform a microtask checkpoint</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/webappapis.html#clean-up-after-running-script">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token">
+<script src="resources/testharness.js"></script>
+<script src="resources/testharnessreport.js"></script>
+</head>
 <body>
-<button id="btn">Test A: ValidationMessage UAF (crash-only)</button>
-<div id="log" style="margin-top:10px; border:1px solid #ccc; padding:5px; height:200px; overflow:auto;"></div>
 <script>
-function log(msg) {
-    var el = document.getElementById('log');
-    el.innerHTML += msg + '<br>';
-    el.scrollTop = el.scrollHeight;
+// Each test runs synchronously from this inline script, so the JavaScript execution context stack is
+// never empty while the parser of the iframe document runs. This must not be moved into a promise
+// callback: a nested checkpoint inside a microtask is already a no-op, so the tests would pass trivially.
+
+const microtaskStates = [];
+
+function queueFlagMicrotask()
+{
+    const state = { ran: false };
+    microtaskStates.push(state);
+    Promise.resolve().then(() => { state.ran = true; });
+    return state;
 }
 
-document.getElementById('btn').onclick = function() {
-    var form = document.createElement('form');
-    form.setAttribute('novalidate', '');
-    var input = document.createElement('input');
-    input.type = 'text';
-    input.required = true;
-    input.value = '';
-    form.appendChild(input);
-    document.body.appendChild(form);
+function createFrame(test)
+{
+    const iframe = document.createElement("iframe");
+    document.body.appendChild(iframe);
+    test.add_cleanup(() => iframe.remove());
+    return iframe;
+}
 
-    // Configura o MutationObserver para remover o form assim que o atributo for alterado
-    // durante o processo de layout disparado por buildBubbleTree.
-    var observer = new MutationObserver(function(mutations) {
-        mutations.forEach(function(mutation) {
-            if (mutation.type === 'attributes' && mutation.attributeName === 'style') {
-                log('Observer: mudança de estilo detectada. Removendo form.');
-                if (form.parentNode) {
-                    form.parentNode.removeChild(form);
-                }
-                observer.disconnect();
-            }
-        });
+test(t => {
+    const doc = createFrame(t).contentDocument;
+    doc.open();
+    const microtask = queueFlagMicrotask();
+    let ranBeforeInlineScript;
+    window.inlineScriptRan = () => { ranBeforeInlineScript = microtask.ran; };
+    doc.write("<script>parent.inlineScriptRan()<\/script>");
+    assert_equals(ranBeforeInlineScript, false, "microtask must not run before the written script");
+    assert_false(microtask.ran, "microtask must not run inside document.write()");
+    doc.close();
+    assert_false(microtask.ran, "microtask must not run inside document.close()");
+}, "document.write() of a script element from script must not drain microtasks");
+
+test(t => {
+    const iframe = createFrame(t);
+    const doc = iframe.contentDocument;
+    doc.open();
+    let microtask;
+    let ranBeforeConstruction;
+    iframe.contentWindow.customElements.define("test-element", class extends iframe.contentWindow.HTMLElement {
+        constructor()
+        {
+            super();
+            ranBeforeConstruction = microtask.ran;
+        }
     });
+    microtask = queueFlagMicrotask();
+    doc.write("<test-element></test-element>");
+    assert_equals(ranBeforeConstruction, false, "microtask must not run before the custom element is constructed");
+    assert_false(microtask.ran, "microtask must not run inside document.write()");
+    doc.close();
+    assert_false(microtask.ran, "microtask must not run inside document.close()");
+}, "document.write() of a custom element from script must not drain microtasks");
 
-    observer.observe(form, { attributes: true, attributeFilter: ['style'] });
-
-    // Força uma mudança de estilo no form para ser detectada pelo observer.
-    // O objetivo é que isso aconteça durante ou logo após buildBubbleTree.
-    log('Disparando reportValidity()...');
-    try {
-        form.reportValidity();
-    } catch(e) {
-        log('reportValidity() erro: ' + e);
-    }
-
-    // Força um recálculo de layout, o que pode acionar o observer.
-    log('Forçando layout...');
-    form.offsetHeight;
-    document.body.offsetHeight;
-
-    // Limpeza tardia
-    setTimeout(function() {
-        observer.disconnect();
-        if (form.parentNode) form.parentNode.removeChild(form);
-        log('Limpeza concluída.');
-    }, 100);
-};
+test(t => {
+    const doc = createFrame(t).contentDocument;
+    doc.open();
+    doc.write("<p>text</p>");
+    const microtask = queueFlagMicrotask();
+    doc.close();
+    assert_false(microtask.ran, "microtask must not run inside document.close()");
+}, "document.close() from script must not drain microtasks when parsing finishes");
+</script>
+<script>
+test(() => {
+    assert_equals(microtaskStates.length, 3);
+    for (const state of microtaskStates)
+        assert_true(state.ran);
+}, "Microtasks skipped while script was running are performed once it exits");
 </script>
 </body>
 </html>
