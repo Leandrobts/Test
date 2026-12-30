@@ -1,217 +1,142 @@
+
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>PoC 34f6384 v4 — teste com gc() do usuario</title>
+<title>PS4 WebKit AX Table Test</title>
+<style>
+body { background: white; color: black; font: 16px sans-serif; }
+#stage { position: absolute; left: -10000px; }
+button { margin: 8px; padding: 12px; }
+</style>
 </head>
 <body>
-<pre id="log"></pre>
+
+<h3>Accessibility Table Test</h3>
+<p id="status">Ready</p>
+<button onclick="start()">Start test</button>
+<button onclick="stop()">Stop</button>
+
+<div id="stage">
+  <table id="grid" role="grid">
+    <thead>
+      <tr role="row">
+        <th role="columnheader">A</th>
+        <th role="columnheader">B</th>
+      </tr>
+    </thead>
+    <tbody id="body">
+      <tr role="row" id="r1">
+        <td role="gridcell" id="c1">One</td>
+        <td role="gridcell" id="c2">Two</td>
+      </tr>
+      <tr role="row" id="r2">
+        <td role="gridcell" id="c3">Three</td>
+        <td role="gridcell" id="c4">Four</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div id="owner1" role="group"></div>
+  <div id="owner2" role="group"></div>
+  <button id="focusTarget">Focus target</button>
+</div>
+
 <script>
-(function () {
-'use strict';
+let running = false;
+let count = 0;
+let timer = 0;
 
-/* ════════════════ CONFIG ════════════════ */
-var CFG = {
-    runsPerExp:  5,     /* repeticoes por experimento */
-    maxGcCalls:  30,   /* numero maximo de chamadas de gc() por run */
-    settleCalls: 5      /* chamadas extras de gc() apos a coleta (E4) */
-};
+const $ = id => document.getElementById(id);
 
-/* ════════════════ SAIDA ════════════════ */
-var L = document.getElementById('log');
-function w(s)   { L.textContent += s + '\n'; }
-function sec(t) { w('\n=== ' + t + ' ==='); }
+function changeOwnership() {
+    const owners = [
+        $("owner1"),
+        $("owner2"),
+        $("grid"),
+        $("r1"),
+        $("r2")
+    ];
 
-/* ════════════════ gc() — funcao original do usuario ════════════════ */
-function gc() {
-    function gcRec(n) {
-        if (n < 1)
-            return {};
-        var temp = { i: "ab" + i + (i / 100000) };
-        temp += "foo";
-        gcRec(n - 1);
+    const targets = ["c1", "c2", "c3", "c4"];
+
+    for (let i = 0; i < targets.length; i++) {
+        const target = $(targets[i]);
+        const owner = owners[(count + i) % owners.length];
+
+        if (target.parentNode !== owner)
+            owner.appendChild(target);
     }
-    for (var i = 0; i < 10000; i++)
-        gcRec(10);
+
+    $("owner1").setAttribute(
+        "aria-owns",
+        count % 2 ? "c1 c3" : "c2 c4"
+    );
+
+    $("owner2").setAttribute(
+        "aria-owns",
+        count % 2 ? "c2 c4" : "c1 c3"
+    );
+
+    $("grid").setAttribute(
+        "aria-label",
+        "Accessibility table " + count
+    );
+
+    count++;
 }
 
-/* Cede o event loop. Necessario: WeakRef mantem o alvo vivo
-   ate o fim do job atual, entao deref so pode voltar undefined
-   em um job posterior. */
-function tick() {
-    return new Promise(function (resolve) { setTimeout(resolve, 0); });
+function rebuildRows() {
+    const body = $("body");
+
+    if (count % 2) {
+        const row = document.createElement("tr");
+        row.setAttribute("role", "row");
+
+        const cell = document.createElement("td");
+        cell.setAttribute("role", "gridcell");
+        cell.textContent = "Dynamic " + count;
+
+        row.appendChild(cell);
+        body.appendChild(row);
+    } else if (body.lastElementChild &&
+               body.children.length > 2) {
+        body.removeChild(body.lastElementChild);
+    }
 }
 
-/* ════════════════ EXPERIMENTOS ════════════════
-   E0  controle: regra simples sem nesting.
-   E1  base: criacao escopada, sem leituras previas, nested guardado.
-   E3  nested via sheet.cssRules[0].cssRules[0], sem variavel da externa.
-   E4  igual E1, com chamadas extras de gc() depois da coleta.
-*/
-var EXPERIMENTS = [
-    { id: 'E0', name: 'CONTROLE: regra simples sem nesting', nested: false, settle: false },
-    { id: 'E1', name: 'BASE: escopo + sem leituras previas',  nested: true,  settle: false },
-    { id: 'E3', name: 'nested via cssRules[0].cssRules[0]',   nested: true,  settle: false, chain: true },
-    { id: 'E4', name: 'BASE + settle com gc() apos coleta',   nested: true,  settle: true }
-];
+function step() {
+    if (!running)
+        return;
 
-/* ════════════════ SETUP ════════════════
-   Nada aqui retorna a regra externa. Unicos refs a ela:
-   o WeakRef e temporarios que saem de escopo ao retornar. */
-function buildCase(exp) {
-    var el = document.createElement('style');
-    document.head.appendChild(el);
-    var sheet = el.sheet;
+    changeOwnership();
+    rebuildRows();
 
-    if (!exp.nested) {
-        sheet.insertRule('.plain { color: red; }', 0);
-        var p = sheet.cssRules[0];
-        var wrP = new WeakRef(p);
-        p = null;
-        sheet.deleteRule(0);
-        return { el: el, wrOuter: wrP, nested: null };
-    }
+    $("focusTarget").focus();
+    $("grid").setAttribute("aria-rowcount",
+        String(2 + (count % 10)));
 
-    sheet.insertRule('.outer { color: red; & .nested { color: blue; } }', 0);
-    var wrOuter, nestedRef;
+    if (count % 20 === 0)
+        $("status").textContent = "Iterations: " + count;
 
-    if (exp.chain) {
-        wrOuter   = new WeakRef(sheet.cssRules[0]);
-        nestedRef = sheet.cssRules[0].cssRules[0];
-    } else {
-        var outer = sheet.cssRules[0];
-        wrOuter   = new WeakRef(outer);
-        nestedRef = outer.cssRules[0];
-        outer = null;
-    }
-
-    sheet.deleteRule(0);
-    return { el: el, wrOuter: wrOuter, nested: nestedRef };
+    timer = setTimeout(step, 20);
 }
 
-/* ════════════════ CLASSIFICACAO ════════════════ */
-function classify(nested) {
-    var p;
-    try { p = nested.parentRule; }
-    catch (e) { return { cls: 'CRASH-1', detail: String(e) }; }
+function start() {
+    if (running)
+        return;
 
-    if (p === null)      return { cls: 'null', detail: 'back-pointer limpo (fix presente)' };
-    if (p === undefined) return { cls: 'undefined', detail: '' };
-
-    var ct;
-    try { ct = p.cssText; }
-    catch (e2) { return { cls: 'CRASH-2', detail: String(e2) }; }
-
-    if (typeof ct === 'string' && ct.indexOf('.outer') !== -1)
-        return { cls: 'alive', detail: 'externa C++ ainda viva' };
-
-    return { cls: 'GARBAGE', detail: JSON.stringify(String(ct).slice(0, 60)) };
+    running = true;
+    count = 0;
+    $("status").textContent = "Running...";
+    step();
 }
 
-/* ════════════════ RUN ════════════════ */
-async function runOne(exp) {
-    var c = buildCase(exp);
-    var collected = false, calls = 0;
-
-    /* gc() ate o wrapper ser coletado ou estourar o limite */
-    while (calls < CFG.maxGcCalls) {
-        if (c.wrOuter.deref() === undefined) { collected = true; break; }
-        gc(); calls++;
-        await tick();
-    }
-    if (c.wrOuter.deref() === undefined) collected = true;
-
-    if (exp.settle && collected) {
-        for (var s = 0; s < CFG.settleCalls; s++) { gc(); await tick(); }
-    }
-
-    var res;
-    if (!exp.nested) {
-        res = { cls: collected ? 'CONTROL-coletado' : 'CONTROL-NAO-coletado', detail: '' };
-    } else {
-        res = classify(c.nested);
-    }
-    res.collected = collected;
-    res.calls = calls;
-
-    c.nested = null;
-    try { c.el.parentNode.removeChild(c.el); } catch (_) {}
-    return res;
+function stop() {
+    running = false;
+    clearTimeout(timer);
+    $("status").textContent = "Stopped at " + count;
 }
-
-/* ════════════════ MAIN ════════════════ */
-async function main() {
-    w('=== PoC 34f6384 v4 — gc() do usuario ===');
-    w('UA: ' + navigator.userAgent);
-    w('Config: runs=' + CFG.runsPerExp + ' maxGcCalls=' + CFG.maxGcCalls + ' settleCalls=' + CFG.settleCalls);
-
-    sec('PRE-FLIGHT: canario WeakRef com gc()');
-    var canary = { c: 1 };
-    var wrC = new WeakRef(canary);
-    canary = null;
-    var cc = 0;
-    while (cc < CFG.maxGcCalls && wrC.deref() !== undefined) { gc(); cc++; await tick(); }
-    wrC.deref() === undefined
-        ? w('[OK]   canario coletado apos ' + cc + ' chamadas de gc()')
-        : w('[FAIL] canario NAO coletado apos ' + cc + ' chamadas de gc()');
-
-    var summary = [];
-
-    for (var e = 0; e < EXPERIMENTS.length; e++) {
-        var exp = EXPERIMENTS[e];
-        sec(exp.id + ': ' + exp.name);
-
-        var counts = {}, collectedN = 0;
-
-        for (var r = 0; r < CFG.runsPerExp; r++) {
-            var res;
-            try { res = await runOne(exp); }
-            catch (err) { res = { cls: 'EXCEPTION', detail: String(err), collected: false, calls: 0 }; }
-
-            w('[' + exp.id + '#' + r + '] coletado=' + res.collected + ' (gc calls=' + res.calls + ') -> ' +
-              res.cls + (res.detail ? '  |  ' + res.detail : ''));
-            counts[res.cls] = (counts[res.cls] || 0) + 1;
-            if (res.collected) collectedN++;
-
-            await tick();
-        }
-        summary.push({ id: exp.id, collected: collectedN, counts: counts });
-    }
-
-    sec('RESUMO');
-    summary.forEach(function (s) {
-        w(s.id + '  coletados=' + s.collected + '/' + CFG.runsPerExp + '  ' + JSON.stringify(s.counts));
-    });
-
-    sec('VEREDITO');
-    var ctrl = summary[0];
-    var nestedColl = summary.slice(1).reduce(function (a, s) { return a + s.collected; }, 0);
-    var crash = false, nul = false, garbage = false;
-    summary.slice(1).forEach(function (s) {
-        if (s.counts['CRASH-1'] || s.counts['CRASH-2']) crash = true;
-        if (s.counts['null'])    nul = true;
-        if (s.counts['GARBAGE']) garbage = true;
-    });
-
-    if (ctrl.collected === 0)
-        w('>>> CONTROLE nao coletou com gc(): wrapper DOM nao morre; problema de GC, nao do bug.');
-    else if (nestedColl === 0)
-        w('>>> Controle coletou, regra externa com nesting NUNCA liberada: algo ainda a retem.');
-    if (crash)   w('>>> CRASH observado: evidencia forte de UAF em m_parentRule.');
-    if (garbage) w('>>> GARBAGE observado: possivel UAF silencioso.');
-    if (nul && !crash && !garbage) w('>>> null com regra coletada: fix 34f6384 presente.');
-    if (nestedColl > 0 && !crash && !garbage && !nul)
-        w('>>> Regra coletada sem efeito visivel no parentRule.');
-
-    sec('FIM');
-    w('Data: ' + new Date().toISOString());
-}
-
-main().catch(function (e) {
-    w('[ERRO FATAL] ' + e + (e.stack ? '\n' + e.stack : ''));
-});
-
-}());
 </script>
 </body>
 </html>
