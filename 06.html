@@ -1,223 +1,368 @@
+
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>PoC 34f6384 v5 — ordem do teste oficial</title>
+<title>PS4 AXObjectCache Diagnostic v3</title>
+<style>
+body {
+    background: white;
+    color: black;
+    font: 15px Arial, sans-serif;
+    margin: 16px;
+}
+button {
+    padding: 10px;
+    margin: 4px;
+}
+section {
+    border: 1px solid #888;
+    padding: 10px;
+    margin: 12px 0;
+}
+#log {
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    font: 12px monospace;
+    border: 1px solid #777;
+    padding: 10px;
+    min-height: 150px;
+}
+canvas, embed {
+    border: 1px solid #aaa;
+    margin: 5px;
+}
+.target {
+    padding: 8px;
+    border: 1px solid #777;
+}
+</style>
 </head>
 <body>
-<pre id="log"></pre>
+
+<h2>PS4 AXObjectCache Diagnostic v3</h2>
+<p>Target: PS4 retail WebKit 14.05</p>
+
+<button onclick="environment()">1. Environment</button>
+<button onclick="runExact()">2. Exact commit sequence</button>
+<button onclick="runAttributeRoute()">3. ARIA attribute route</button>
+<button onclick="runAlternative()">4. Alternative ARIA routes</button>
+<button onclick="stopTest()">Stop</button>
+<button onclick="clearLog()">Clear log</button>
+
+<section>
+<h3>A. Canvas fallback target</h3>
+
+<canvas id="canvasA" width="240" height="65">
+  <div id="targetA" class="target" role="group"
+       aria-label="Canvas fallback accessibility target">
+    Canvas fallback target A
+  </div>
+</canvas>
+
+<p id="canvasStatus">Canvas test not executed.</p>
+</section>
+
+<section>
+<h3>B. Embed owner</h3>
+
+<embed id="pluginA"
+       type="application/x-unknown"
+       width="180"
+       height="40">
+
+<p id="embedStatus">Embed test not executed.</p>
+</section>
+
+<section>
+<h3>C. Alternative relation targets</h3>
+
+<div id="labelTarget" class="target">
+  Accessible label target
+</div>
+
+<div id="descriptionTarget" class="target">
+  Accessible description target
+</div>
+
+<div id="controlTarget" class="target">
+  Controlled element
+</div>
+
+<div id="relationOwner" role="group"
+     aria-label="Alternative relation owner">
+  Alternative relation owner
+</div>
+
+<button id="focusTarget">Focus diagnostic target</button>
+
+<div id="liveRegion" role="status" aria-live="polite">
+  Initial live region
+</div>
+</section>
+
+<section>
+<h3>Diagnostic output</h3>
+<div id="log">Initialized.</div>
+</section>
+
 <script>
-(function () {
-'use strict';
+var logCount = 0;
+var stopped = false;
+var testTimer = null;
+var logBox = document.getElementById("log");
 
-/* ════════════════ CONFIG ════════════════ */
-var CFG = {
-    runsPerExp: 3,     /* repeticoes por experimento */
-    maxGcCalls: 30,   /* limite de gc() por fase */
-    postGcCalls: 3     /* gc() extras com nested vivo apos a regra externa morrer */
-};
-
-/* ════════════════ SAIDA ════════════════ */
-var L = document.getElementById('log');
-function w(s)   { L.textContent += s + '\n'; }
-function sec(t) { w('\n=== ' + t + ' ==='); }
-
-/* ════════════════ gc() — funcao original do usuario ════════════════ */
-function gc() {
-    function gcRec(n) {
-        if (n < 1)
-            return {};
-        var temp = { i: "ab" + i + (i / 100000) };
-        temp += "foo";
-        gcRec(n - 1);
-    }
-    for (var i = 0; i < 10000; i++)
-        gcRec(10);
+function log(message) {
+    logCount++;
+    logBox.innerHTML += "\n[" + logCount + "] " + message;
 }
 
-/* Cede o event loop: WeakRef mantem o alvo vivo ate o fim do job. */
-function tick() {
-    return new Promise(function (resolve) { setTimeout(resolve, 0); });
+function clearLog() {
+    logCount = 0;
+    logBox.innerHTML = "Log cleared.";
 }
 
-/* Roda gc() ate o WeakRef ficar vazio ou estourar o limite. */
-async function gcUntilDead(wr, limit) {
-    var calls = 0;
-    while (calls < limit && wr.deref() !== undefined) {
-        gc(); calls++;
-        await tick();
-    }
-    return { dead: wr.deref() === undefined, calls: calls };
-}
-
-/* ════════════════ EXPERIMENTOS ════════════════
-   E0  controle: regra sem nesting, wrapper deve morrer.
-   E2  retencao: nested criado ANTES do deleteRule, com o wrapper
-       externo ainda vivo. Hipotese: o wrapper externo nao morre
-       enquanto o nested existir.
-   E1  upstream: lista = sheet.cssRules[0].cssRules, deleteRule,
-       nested = lista[0], solta lista, gc() ate a lista morrer,
-       e so depois gc() extras com nested ainda vivo.
-       ATENCAO: E1 e a fase de risco (pode crashar o navegador).
-       Roda por ultimo de proposito.
-*/
-var EXPERIMENTS = [
-    { id: 'E0', name: 'CONTROLE: regra sem nesting',                        mode: 'plain'    },
-    { id: 'E2', name: 'RETENCAO: nested criado antes do deleteRule',        mode: 'retain'   },
-    { id: 'E1', name: 'UPSTREAM: lista -> delete -> nested -> solta lista', mode: 'upstream' }
-];
-
-/* ════════════════ SETUP ════════════════ */
-function newSheet() {
-    var el = document.createElement('style');
-    document.head.appendChild(el);
-    return { el: el, sheet: el.sheet };
-}
-
-/* ════════════════ CLASSIFICACAO ════════════════ */
-function classify(nested) {
-    var p;
-    try { p = nested.parentRule; }
-    catch (e) { return { cls: 'CRASH-1', detail: String(e) }; }
-
-    if (p === null)      return { cls: 'null', detail: 'back-pointer limpo (fix presente)' };
-    if (p === undefined) return { cls: 'undefined', detail: '' };
-
-    var ct;
-    try { ct = p.cssText; }
-    catch (e2) { return { cls: 'CRASH-2', detail: String(e2) }; }
-
-    if (typeof ct === 'string' && ct.indexOf('.outer') !== -1)
-        return { cls: 'alive', detail: 'externa C++ ainda viva' };
-
-    return { cls: 'GARBAGE', detail: JSON.stringify(String(ct).slice(0, 60)) };
-}
-
-/* ════════════════ RUN ════════════════ */
-async function runOne(exp) {
-    var s = newSheet();
-    var out = { collected: false, cls: '', detail: '', calls: 0 };
-
+function safeRead(name, fn) {
     try {
-        if (exp.mode === 'plain') {
-            s.sheet.insertRule('.plain { color: red; }', 0);
-            var wrP = new WeakRef(s.sheet.cssRules[0]);
-            s.sheet.deleteRule(0);
-            var rP = await gcUntilDead(wrP, CFG.maxGcCalls);
-            out.collected = rP.dead; out.calls = rP.calls;
-            out.cls = rP.dead ? 'CONTROL-coletado' : 'CONTROL-NAO-coletado';
-        }
-
-        else if (exp.mode === 'retain') {
-            s.sheet.insertRule('.outer { color: red; & .nested { color: blue; } }', 0);
-            var outer = s.sheet.cssRules[0];
-            var wrO = new WeakRef(outer);
-            var nestedR = outer.cssRules[0];
-            outer = null;
-            s.sheet.deleteRule(0);
-            var rR = await gcUntilDead(wrO, CFG.maxGcCalls);
-            out.collected = rR.dead; out.calls = rR.calls;
-            out.cls = rR.dead ? 'OUTER-morreu' : 'OUTER-retido-pelo-nested';
-            nestedR = null;
-        }
-
-        else if (exp.mode === 'upstream') {
-            s.sheet.insertRule('.outer { color: red; & .nested { color: blue; } }', 0);
-            var list = s.sheet.cssRules[0].cssRules;
-            var wrL = new WeakRef(list);
-            s.sheet.deleteRule(0);
-
-            /* 1 gc() com a lista viva: como no teste oficial */
-            gc(); await tick();
-
-            var nested = list[0];
-            list = null;
-
-            w('   [RISCO] gc() com nested vivo: lista deve morrer e liberar a externa');
-            var rU = await gcUntilDead(wrL, CFG.maxGcCalls);
-            out.calls = rU.calls;
-            out.collected = rU.dead;
-
-            /* gc() extras com nested vivo: cada um visita nested, que
-               chama root(nested) e percorre m_parentRule */
-            w('   [RISCO] ' + CFG.postGcCalls + ' gc() extras com nested vivo');
-            for (var k = 0; k < CFG.postGcCalls; k++) { gc(); await tick(); }
-
-            var c = classify(nested);
-            out.cls = c.cls; out.detail = c.detail;
-            nested = null;
-        }
-    } catch (err) {
-        out.cls = 'EXCEPTION'; out.detail = String(err);
+        log(name + ": " + fn());
+    } catch (e) {
+        log(name + " ERROR: " + e);
     }
-
-    try { s.el.parentNode.removeChild(s.el); } catch (_) {}
-    return out;
 }
 
-/* ════════════════ MAIN ════════════════ */
-async function main() {
-    w('=== PoC 34f6384 v5 — ordem do teste oficial ===');
-    w('UA: ' + navigator.userAgent);
-    w('Config: runs=' + CFG.runsPerExp + ' maxGcCalls=' + CFG.maxGcCalls + ' postGcCalls=' + CFG.postGcCalls);
+function environment() {
+    log("===== ENVIRONMENT =====");
 
-    sec('PRE-FLIGHT: canario WeakRef com gc()');
-    var canary = { c: 1 };
-    var wrC = new WeakRef(canary);
-    canary = null;
-    await tick();
-    var rc = await gcUntilDead(wrC, CFG.maxGcCalls);
-    rc.dead ? w('[OK]   canario coletado apos ' + rc.calls + ' gc()')
-            : w('[FAIL] canario NAO coletado apos ' + rc.calls + ' gc()');
+    log("UserAgent: " + navigator.userAgent);
+    log("Document mode: " + document.compatMode);
 
-    var summary = [];
+    log("accessibilityController: " +
+        typeof window.accessibilityController);
 
-    for (var e = 0; e < EXPERIMENTS.length; e++) {
-        var exp = EXPERIMENTS[e];
-        sec(exp.id + ': ' + exp.name);
+    log("internals: " + typeof window.internals);
+    log("testRunner: " + typeof window.testRunner);
 
-        var counts = {}, okN = 0;
-        for (var r = 0; r < CFG.runsPerExp; r++) {
-            var res = await runOne(exp);
-            w('[' + exp.id + '#' + r + '] coletado=' + res.collected + ' (gc=' + res.calls + ') -> ' +
-              res.cls + (res.detail ? '  |  ' + res.detail : ''));
-            counts[res.cls] = (counts[res.cls] || 0) + 1;
-            if (res.collected) okN++;
-            await new Promise(function (ok) { setTimeout(ok, 300); });
-        }
-        summary.push({ id: exp.id, collected: okN, counts: counts });
-    }
+    log("MutationObserver: " +
+        typeof window.MutationObserver);
 
-    sec('RESUMO');
-    summary.forEach(function (s) {
-        w(s.id + '  coletados=' + s.collected + '/' + CFG.runsPerExp + '  ' + JSON.stringify(s.counts));
+    log("requestAnimationFrame: " +
+        typeof window.requestAnimationFrame);
+
+    safeRead("Canvas element", function() {
+        return document.createElement("canvas").tagName;
     });
 
-    sec('VEREDITO');
-    var E0 = summary[0], E2 = summary[1], E1 = summary[2];
+    safeRead("Canvas context", function() {
+        var c = document.createElement("canvas");
+        return typeof c.getContext;
+    });
 
-    if (E0.collected === 0)
-        w('>>> CONTROLE nao coletou: gc() nao mata wrapper de regra. Problema de GC.');
-    if (E2.collected > 0)
-        w('>>> E2: externa morreu com nested vivo. Hipotese de retencao NAO confirmada.');
-    else
-        w('>>> E2: externa retida enquanto o nested existe (retencao confirmada).');
+    safeRead("Embed element", function() {
+        return document.createElement("embed").tagName;
+    });
 
-    var crash = (E1.counts['CRASH-1'] || 0) + (E1.counts['CRASH-2'] || 0);
-    if (crash)                          w('>>> E1: CRASH. Evidencia forte de UAF em m_parentRule.');
-    else if (E1.counts['GARBAGE'])      w('>>> E1: GARBAGE. Possivel UAF silencioso.');
-    else if (E1.counts['null'])         w('>>> E1: null. Fix 34f6384 presente.');
-    else if (E1.counts['alive'])        w('>>> E1: externa viva apos a lista morrer. Investigar.');
+    safeRead("Embed src property", function() {
+        return typeof document.getElementById("pluginA").src;
+    });
 
-    sec('FIM');
-    w('Data: ' + new Date().toISOString());
+    safeRead("Embed ariaOwnsElements", function() {
+        return typeof document.getElementById("pluginA").ariaOwnsElements;
+    });
+
+    safeRead("Canvas fallback DOM", function() {
+        return document.getElementById("targetA").parentNode.tagName;
+    });
+
+    safeRead("Fallback target connected", function() {
+        return document.documentElement.contains(
+            document.getElementById("targetA"));
+    });
+
+    safeRead("HTMLPlugInElement", function() {
+        return typeof window.HTMLPlugInElement;
+    });
+
+    safeRead("aria-owns attribute support", function() {
+        var e = document.createElement("div");
+        e.setAttribute("aria-owns", "x");
+        return e.getAttribute("aria-owns");
+    });
+
+    log("===== END ENVIRONMENT =====");
 }
 
-main().catch(function (e) {
-    w('[ERRO FATAL] ' + e + (e.stack ? '\n' + e.stack : ''));
-});
+function runExact() {
+    stopped = false;
 
-}());
+    log("===== EXACT COMMIT SEQUENCE =====");
+
+    var plugin = document.getElementById("pluginA");
+    var target = document.getElementById("targetA");
+
+    log("Step 1: plugin connected = " +
+        document.documentElement.contains(plugin));
+
+    log("Step 2: target connected = " +
+        document.documentElement.contains(target));
+
+    log("Step 3: target parent = " +
+        target.parentNode.tagName);
+
+    try {
+        plugin.src = "resources/does-not-exist.mp4";
+        log("Step 4: embed src assigned");
+        log("Embed src: " + plugin.src);
+    } catch (e) {
+        log("Embed src assignment ERROR: " + e);
+    }
+
+    try {
+        if ("ariaOwnsElements" in plugin) {
+            plugin.ariaOwnsElements = [target];
+            log("Step 5: ariaOwnsElements assigned");
+        } else {
+            plugin.setAttribute("aria-owns", "targetA");
+            log("Step 5: aria-owns attribute assigned");
+        }
+    } catch (e) {
+        log("ARIA ownership ERROR: " + e);
+    }
+
+    log("ARIA owns value: " +
+        plugin.getAttribute("aria-owns"));
+
+    log("Target still connected: " +
+        document.documentElement.contains(target));
+
+    log("===== EXACT SEQUENCE COMPLETE =====");
+}
+
+function runAttributeRoute() {
+    log("===== ATTRIBUTE ROUTE =====");
+
+    var plugin = document.getElementById("pluginA");
+    var target = document.getElementById("targetA");
+
+    try {
+        plugin.setAttribute("src",
+            "resources/does-not-exist.mp4");
+
+        log("Embed src attribute changed");
+    } catch (e) {
+        log("SRC attribute ERROR: " + e);
+    }
+
+    try {
+        plugin.setAttribute("aria-owns", "targetA");
+        log("aria-owns set through setAttribute");
+    } catch (e) {
+        log("aria-owns ERROR: " + e);
+    }
+
+    log("Target parent unchanged: " +
+        (target.parentNode.id === "canvasA"));
+
+    log("Target connected: " +
+        document.documentElement.contains(target));
+
+    log("===== ATTRIBUTE ROUTE COMPLETE =====");
+}
+
+function runAlternative() {
+    log("===== ALTERNATIVE ARIA ROUTES =====");
+
+    var owner = document.getElementById("relationOwner");
+
+    try {
+        owner.setAttribute("aria-labelledby", "labelTarget");
+        log("aria-labelledby assigned");
+    } catch (e) {
+        log("aria-labelledby ERROR: " + e);
+    }
+
+    try {
+        owner.setAttribute("aria-describedby",
+            "descriptionTarget");
+        log("aria-describedby assigned");
+    } catch (e) {
+        log("aria-describedby ERROR: " + e);
+    }
+
+    try {
+        owner.setAttribute("aria-controls", "controlTarget");
+        log("aria-controls assigned");
+    } catch (e) {
+        log("aria-controls ERROR: " + e);
+    }
+
+    try {
+        owner.setAttribute("aria-owns", "controlTarget");
+        log("Alternative aria-owns assigned");
+    } catch (e) {
+        log("Alternative aria-owns ERROR: " + e);
+    }
+
+    try {
+        document.getElementById("liveRegion").innerHTML =
+            "Updated " + new Date().getTime();
+
+        log("Live region changed");
+    } catch (e) {
+        log("Live region ERROR: " + e);
+    }
+
+    try {
+        document.getElementById("focusTarget").focus();
+        log("Focus requested");
+    } catch (e) {
+        log("Focus ERROR: " + e);
+    }
+
+    log("===== ALTERNATIVE ROUTES COMPLETE =====");
+}
+
+function stopTest() {
+    stopped = true;
+
+    if (testTimer !== null) {
+        clearInterval(testTimer);
+        testTimer = null;
+    }
+
+    log("Test stopped");
+}
+
+document.addEventListener("focus", function(e) {
+    log("FOCUS: " + (e.target.id || e.target.tagName));
+}, true);
+
+document.addEventListener("blur", function(e) {
+    log("BLUR: " + (e.target.id || e.target.tagName));
+}, true);
+
+document.addEventListener("DOMAttrModified", function(e) {
+    log("ATTRIBUTE EVENT: " + e.attrName);
+}, false);
+
+document.addEventListener("error", function(e) {
+    log("RESOURCE ERROR EVENT");
+}, true);
+
+document.getElementById("pluginA").onload = function() {
+    log("EMBED LOAD EVENT");
+};
+
+document.getElementById("pluginA").onerror = function() {
+    log("EMBED ERROR EVENT");
+};
+
+document.getElementById("focusTarget").onclick = function() {
+    log("Focus target clicked");
+};
+
+log("AXObjectCache Diagnostic v3 initialized.");
+log("No internal accessibility activation is assumed.");
 </script>
+
 </body>
 </html>
