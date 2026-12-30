@@ -1,45 +1,238 @@
-
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>Slider Drag Input Reentrancy</title>
+<title>PoC 34f6384 v3 — experimentos de retencao</title>
 </head>
 <body>
-
-<input id="target" type="range"
-       min="0" max="100" value="25"
-       style="width:600px">
-
 <pre id="log"></pre>
-
 <script>
-const input = document.getElementById("target");
-const log = document.getElementById("log");
-let changed = false;
+(function () {
+'use strict';
 
-function report(s) {
-    log.textContent += s + "\n";
+/* ════════════════ CONFIG ════════════════ */
+var CFG = {
+    runsPerExp:     5,      /* repeticoes por experimento */
+    timeoutMs:      15000,  /* tempo maximo de pressao por run */
+    pumpIntervalMs: 25,     /* intervalo entre ciclos de pressao */
+    settleMs:       2000,   /* pressao extra apos o wrapper ser coletado (E4) */
+    arrayCap:       800     /* limite de Float64Arrays vivos (~51 MB) */
+};
+
+/* ════════════════ SAIDA ════════════════ */
+var L = document.getElementById('log');
+function w(s) { L.textContent += s + '\n'; }
+function sec(t) { w('\n=== ' + t + ' ==='); }
+
+/* ════════════════ EXPERIMENTOS ════════════════
+   E0  controle: regra SEM nesting. Se o wrapper nao morre
+       aqui, o problema e a pressao de GC, nao o bug.
+   E1  base: criacao escopada, nenhuma leitura previa de
+       parentRule, pressao Float64Array.
+   E2  igual E1, mas pressao por recursao gc.js.
+   E3  nested obtido via sheet.cssRules[0].cssRules[0],
+       sem nenhuma variavel segurando a regra externa.
+   E4  igual E1, mas com pressao extra apos a coleta
+       do wrapper (da tempo para ~CSSStyleRule rodar).
+*/
+var EXPERIMENTS = [
+    { id: 'E0', name: 'CONTROLE: regra simples sem nesting', nested: false, pressure: 'f64', settle: 0 },
+    { id: 'E1', name: 'BASE: escopo + sem leituras previas + Float64',  nested: true,  pressure: 'f64', settle: 0 },
+    { id: 'E2', name: 'escopo + pressao por recursao gc.js',           nested: true,  pressure: 'rec', settle: 0 },
+    { id: 'E3', name: 'nested via cssRules[0].cssRules[0] (sem var)',   nested: true,  pressure: 'f64', settle: 0, chain: true },
+    { id: 'E4', name: 'escopo + Float64 + settle apos coleta',         nested: true,  pressure: 'f64', settle: CFG.settleMs }
+];
+
+/* ════════════════ PRESSAO ════════════════ */
+var pressureArrays = [];
+var gcI = 0;
+function gcRec(n) {
+    if (n < 1) return {};
+    var temp = { i: 'ab' + gcI + (gcI / 100000) };
+    temp += 'foo';
+    gcRec(n - 1);
 }
 
-report("Initial type: " + input.type);
-
-input.addEventListener("input", function(event) {
-    report("INPUT trusted=" + event.isTrusted);
-    report("Value: " + input.value);
-
-    if (!changed) {
-        changed = true;
-        report("Changing range to text");
-        input.type = "text";
-        report("New type: " + input.type);
+function pumpOnce(mode) {
+    if (mode === 'rec') {
+        for (gcI = 0; gcI < 300; gcI++) gcRec(10);
+    } else {
+        for (var k = 0; k < 10; k++) pressureArrays.push(new Float64Array(8192));
+        if (pressureArrays.length > CFG.arrayCap) pressureArrays = [];
     }
+}
+
+/* Pressiona ate predicate() ser verdadeiro ou o timeout estourar. */
+function pressureUntil(predicate, timeoutMs, mode) {
+    return new Promise(function (resolve) {
+        var t0 = Date.now();
+        (function tick() {
+            if (predicate()) { resolve({ hit: true,  ms: Date.now() - t0 }); return; }
+            if (Date.now() - t0 > timeoutMs) { resolve({ hit: false, ms: Date.now() - t0 }); return; }
+            pumpOnce(mode);
+            setTimeout(tick, CFG.pumpIntervalMs);
+        }());
+    });
+}
+
+/* ════════════════ SETUP ════════════════
+   Nada aqui retorna a regra externa. Os unicos refs a ela
+   sao o WeakRef (fraco) e os temporarios que morrem ao sair
+   da funcao. A regra aninhada e a unica coisa mantida.      */
+function buildCase(exp) {
+    var el = document.createElement('style');
+    document.head.appendChild(el);
+    var sheet = el.sheet;
+
+    if (!exp.nested) {
+        sheet.insertRule('.plain { color: red; }', 0);
+        var p = sheet.cssRules[0];
+        var wrP = new WeakRef(p);
+        p = null;
+        sheet.deleteRule(0);
+        return { el: el, wrOuter: wrP, nested: null };
+    }
+
+    sheet.insertRule('.outer { color: red; & .nested { color: blue; } }', 0);
+    var wrOuter, nestedRef;
+
+    if (exp.chain) {
+        wrOuter   = new WeakRef(sheet.cssRules[0]);
+        nestedRef = sheet.cssRules[0].cssRules[0];
+    } else {
+        var outer = sheet.cssRules[0];
+        wrOuter   = new WeakRef(outer);
+        nestedRef = outer.cssRules[0];
+        outer = null;
+    }
+
+    sheet.deleteRule(0);
+    return { el: el, wrOuter: wrOuter, nested: nestedRef };
+}
+
+/* ════════════════ CLASSIFICACAO ════════════════ */
+function classify(nested) {
+    var p;
+    try { p = nested.parentRule; }
+    catch (e) { return { cls: 'CRASH-1', detail: String(e) }; }
+
+    if (p === null)      return { cls: 'null', detail: 'back-pointer limpo (fix presente)' };
+    if (p === undefined) return { cls: 'undefined', detail: '' };
+
+    var ct;
+    try { ct = p.cssText; }
+    catch (e2) { return { cls: 'CRASH-2', detail: String(e2) }; }
+
+    if (typeof ct === 'string' && ct.indexOf('.outer') !== -1)
+        return { cls: 'alive', detail: 'externa C++ ainda viva' };
+
+    return { cls: 'GARBAGE', detail: JSON.stringify(String(ct).slice(0, 60)) };
+}
+
+/* ════════════════ RUN ════════════════ */
+async function runOne(exp) {
+    var c = buildCase(exp);
+
+    var pr = await pressureUntil(function () {
+        return c.wrOuter.deref() === undefined;
+    }, CFG.timeoutMs, exp.pressure);
+
+    if (exp.settle > 0 && pr.hit)
+        await pressureUntil(function () { return false; }, exp.settle, exp.pressure);
+
+    var res;
+    if (!exp.nested) {
+        res = { cls: pr.hit ? 'CONTROL-coletado' : 'CONTROL-NAO-coletado', detail: '' };
+    } else {
+        res = classify(c.nested);
+    }
+    res.collected = pr.hit;
+    res.ms = pr.ms;
+
+    c.nested = null;
+    try { c.el.parentNode.removeChild(c.el); } catch (_) {}
+    return res;
+}
+
+/* ════════════════ MAIN ════════════════ */
+async function main() {
+    w('=== PoC 34f6384 v3 — experimentos de retencao da regra externa ===');
+    w('UA: ' + navigator.userAgent);
+    w('Config: runs=' + CFG.runsPerExp + ' timeout=' + CFG.timeoutMs + 'ms');
+
+    sec('PRE-FLIGHT: WeakRef canario (objeto JS comum)');
+    var canary = { c: 1 };
+    var wrC = new WeakRef(canary);
+    canary = null;
+    var pc = await pressureUntil(function () { return wrC.deref() === undefined; }, CFG.timeoutMs, 'f64');
+    pc.hit ? w('[OK]   canario coletado em ' + pc.ms + 'ms')
+           : w('[FAIL] canario NAO coletado — pressao insuficiente no ambiente');
+
+    var summary = [];
+
+    for (var e = 0; e < EXPERIMENTS.length; e++) {
+        var exp = EXPERIMENTS[e];
+        sec(exp.id + ': ' + exp.name);
+
+        var counts = {};
+        var collected = 0;
+
+        for (var r = 0; r < CFG.runsPerExp; r++) {
+            var res;
+            try {
+                res = await runOne(exp);
+            } catch (err) {
+                res = { cls: 'EXCEPTION', detail: String(err), collected: false, ms: 0 };
+            }
+            w('[' + exp.id + '#' + r + '] coletado=' + res.collected + ' (' + res.ms + 'ms) -> ' +
+              res.cls + (res.detail ? '  |  ' + res.detail : ''));
+            counts[res.cls] = (counts[res.cls] || 0) + 1;
+            if (res.collected) collected++;
+
+            /* deixa o GC fechar o ciclo antes do proximo run */
+            await new Promise(function (ok) { setTimeout(ok, 300); });
+        }
+
+        summary.push({ id: exp.id, name: exp.name, collected: collected, counts: counts });
+    }
+
+    sec('RESUMO');
+    summary.forEach(function (s) {
+        w(s.id + '  coletados=' + s.collected + '/' + CFG.runsPerExp + '  ' + JSON.stringify(s.counts));
+    });
+
+    sec('VEREDITO');
+    var ctrl = summary[0];
+    var nestedCollected = summary.slice(1).reduce(function (a, s) { return a + s.collected; }, 0);
+    var anyCrash = false, anyNull = false, anyGarbage = false;
+    summary.slice(1).forEach(function (s) {
+        if (s.counts['CRASH-1'] || s.counts['CRASH-2']) anyCrash = true;
+        if (s.counts['null'])    anyNull = true;
+        if (s.counts['GARBAGE']) anyGarbage = true;
+    });
+
+    if (ctrl.collected === 0) {
+        w('>>> CONTROLE nao coletou: o wrapper DOM nao morre com esta pressao. Problema de GC, nao do bug.');
+    } else if (nestedCollected === 0) {
+        w('>>> Controle coletou, mas a regra externa com nesting NUNCA foi liberada.');
+        w('>>> Algo ainda a mantem viva (LiveCSSRuleList / referencia JS / pilha). Investigar retencao.');
+    }
+    if (anyCrash)   w('>>> CRASH observado: evidencia forte de UAF em m_parentRule.');
+    if (anyGarbage) w('>>> GARBAGE observado: possivel UAF silencioso. Repetir com mais runs.');
+    if (anyNull && !anyCrash && !anyGarbage)
+        w('>>> null observado com regra coletada: fix 34f6384 presente nesta FW.');
+    if (nestedCollected > 0 && !anyCrash && !anyGarbage && !anyNull)
+        w('>>> Regra coletada sem efeito visivel: ~CSSStyleRule e o back-pointer nao foram exercitados.');
+
+    sec('FIM');
+    w('Data: ' + new Date().toISOString());
+}
+
+main().catch(function (e) {
+    w('[ERRO FATAL] ' + e + (e.stack ? '\n' + e.stack : ''));
 });
 
-input.addEventListener("change", function(event) {
-    report("CHANGE trusted=" + event.isTrusted);
-});
+}());
 </script>
-
 </body>
 </html>
