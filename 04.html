@@ -1,265 +1,217 @@
-
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>CSSSelectorList Lifetime Test</title>
-<style>
-#root { position: relative; }
-.scope { position: relative; }
-.target { display: block; width: 20px; height: 20px; }
-</style>
+<title>PoC 34f6384 v4 — teste com gc() do usuario</title>
 </head>
 <body>
-<div id="output">Starting tests...</div>
-<div id="root"></div>
-
+<pre id="log"></pre>
 <script>
 (function () {
-    const output = document.getElementById("output");
-    const root = document.getElementById("root");
+'use strict';
 
-    let operations = 0;
-    let errors = 0;
-    let checksum = 0;
+/* ════════════════ CONFIG ════════════════ */
+var CFG = {
+    runsPerExp:  5,     /* repeticoes por experimento */
+    maxGcCalls:  30,   /* numero maximo de chamadas de gc() por run */
+    settleCalls: 5      /* chamadas extras de gc() apos a coleta (E4) */
+};
 
-    function log(s) {
-        output.textContent += "\n" + s;
+/* ════════════════ SAIDA ════════════════ */
+var L = document.getElementById('log');
+function w(s)   { L.textContent += s + '\n'; }
+function sec(t) { w('\n=== ' + t + ' ==='); }
+
+/* ════════════════ gc() — funcao original do usuario ════════════════ */
+function gc() {
+    function gcRec(n) {
+        if (n < 1)
+            return {};
+        var temp = { i: "ab" + i + (i / 100000) };
+        temp += "foo";
+        gcRec(n - 1);
+    }
+    for (var i = 0; i < 10000; i++)
+        gcRec(10);
+}
+
+/* Cede o event loop. Necessario: WeakRef mantem o alvo vivo
+   ate o fim do job atual, entao deref so pode voltar undefined
+   em um job posterior. */
+function tick() {
+    return new Promise(function (resolve) { setTimeout(resolve, 0); });
+}
+
+/* ════════════════ EXPERIMENTOS ════════════════
+   E0  controle: regra simples sem nesting.
+   E1  base: criacao escopada, sem leituras previas, nested guardado.
+   E3  nested via sheet.cssRules[0].cssRules[0], sem variavel da externa.
+   E4  igual E1, com chamadas extras de gc() depois da coleta.
+*/
+var EXPERIMENTS = [
+    { id: 'E0', name: 'CONTROLE: regra simples sem nesting', nested: false, settle: false },
+    { id: 'E1', name: 'BASE: escopo + sem leituras previas',  nested: true,  settle: false },
+    { id: 'E3', name: 'nested via cssRules[0].cssRules[0]',   nested: true,  settle: false, chain: true },
+    { id: 'E4', name: 'BASE + settle com gc() apos coleta',   nested: true,  settle: true }
+];
+
+/* ════════════════ SETUP ════════════════
+   Nada aqui retorna a regra externa. Unicos refs a ela:
+   o WeakRef e temporarios que saem de escopo ao retornar. */
+function buildCase(exp) {
+    var el = document.createElement('style');
+    document.head.appendChild(el);
+    var sheet = el.sheet;
+
+    if (!exp.nested) {
+        sheet.insertRule('.plain { color: red; }', 0);
+        var p = sheet.cssRules[0];
+        var wrP = new WeakRef(p);
+        p = null;
+        sheet.deleteRule(0);
+        return { el: el, wrOuter: wrP, nested: null };
     }
 
-    function force(el) {
-        checksum += el.offsetWidth;
-        checksum += el.offsetHeight;
-        checksum += getComputedStyle(el).marginLeft.length;
-        operations++;
+    sheet.insertRule('.outer { color: red; & .nested { color: blue; } }', 0);
+    var wrOuter, nestedRef;
+
+    if (exp.chain) {
+        wrOuter   = new WeakRef(sheet.cssRules[0]);
+        nestedRef = sheet.cssRules[0].cssRules[0];
+    } else {
+        var outer = sheet.cssRules[0];
+        wrOuter   = new WeakRef(outer);
+        nestedRef = outer.cssRules[0];
+        outer = null;
     }
 
-    function makeTree(i) {
-        const scope = document.createElement("div");
-        scope.className = "scope";
+    sheet.deleteRule(0);
+    return { el: el, wrOuter: wrOuter, nested: nestedRef };
+}
 
-        const a = document.createElement("div");
-        a.className = "probe";
+/* ════════════════ CLASSIFICACAO ════════════════ */
+function classify(nested) {
+    var p;
+    try { p = nested.parentRule; }
+    catch (e) { return { cls: 'CRASH-1', detail: String(e) }; }
 
-        const b = document.createElement("div");
-        b.className = "target";
+    if (p === null)      return { cls: 'null', detail: 'back-pointer limpo (fix presente)' };
+    if (p === undefined) return { cls: 'undefined', detail: '' };
 
-        const c = document.createElement("div");
-        c.className = "peer";
+    var ct;
+    try { ct = p.cssText; }
+    catch (e2) { return { cls: 'CRASH-2', detail: String(e2) }; }
 
-        const d = document.createElement("div");
-        d.className = "probe";
+    if (typeof ct === 'string' && ct.indexOf('.outer') !== -1)
+        return { cls: 'alive', detail: 'externa C++ ainda viva' };
 
-        c.appendChild(d);
-        scope.appendChild(a);
-        scope.appendChild(b);
-        scope.appendChild(c);
+    return { cls: 'GARBAGE', detail: JSON.stringify(String(ct).slice(0, 60)) };
+}
 
-        return { scope, a, b, c, d };
+/* ════════════════ RUN ════════════════ */
+async function runOne(exp) {
+    var c = buildCase(exp);
+    var collected = false, calls = 0;
+
+    /* gc() ate o wrapper ser coletado ou estourar o limite */
+    while (calls < CFG.maxGcCalls) {
+        if (c.wrOuter.deref() === undefined) { collected = true; break; }
+        gc(); calls++;
+        await tick();
+    }
+    if (c.wrOuter.deref() === undefined) collected = true;
+
+    if (exp.settle && collected) {
+        for (var s = 0; s < CFG.settleCalls; s++) { gc(); await tick(); }
     }
 
-    function rules(i) {
-        const n = 10 + (i % 40);
-
-        return [
-            ".scope:has(> .probe) .target { width:" + n + "px; }",
-            ".scope:has(.peer .probe) .target { height:" + (n + 1) + "px; }",
-            ".scope:has(.probe + .target) .target { margin-left:" + (n + 2) + "px; }",
-            ".scope:has(.probe ~ .peer) .target { margin-top:" + (n + 3) + "px; }",
-            ".scope:has(> .probe:not(.disabled)) .target { padding-left:" + (n + 4) + "px; }"
-        ];
+    var res;
+    if (!exp.nested) {
+        res = { cls: collected ? 'CONTROL-coletado' : 'CONTROL-NAO-coletado', detail: '' };
+    } else {
+        res = classify(c.nested);
     }
+    res.collected = collected;
+    res.calls = calls;
 
-    function createSheet(i) {
-        const style = document.createElement("style");
-        style.textContent = rules(i).join("\n");
-        document.head.appendChild(style);
-        return style;
-    }
+    c.nested = null;
+    try { c.el.parentNode.removeChild(c.el); } catch (_) {}
+    return res;
+}
 
-    function case1() {
-        log("Case 1: CSSOM insertRule/deleteRule");
+/* ════════════════ MAIN ════════════════ */
+async function main() {
+    w('=== PoC 34f6384 v4 — gc() do usuario ===');
+    w('UA: ' + navigator.userAgent);
+    w('Config: runs=' + CFG.runsPerExp + ' maxGcCalls=' + CFG.maxGcCalls + ' settleCalls=' + CFG.settleCalls);
 
-        const t = makeTree(1);
-        root.appendChild(t.scope);
+    sec('PRE-FLIGHT: canario WeakRef com gc()');
+    var canary = { c: 1 };
+    var wrC = new WeakRef(canary);
+    canary = null;
+    var cc = 0;
+    while (cc < CFG.maxGcCalls && wrC.deref() !== undefined) { gc(); cc++; await tick(); }
+    wrC.deref() === undefined
+        ? w('[OK]   canario coletado apos ' + cc + ' chamadas de gc()')
+        : w('[FAIL] canario NAO coletado apos ' + cc + ' chamadas de gc()');
 
-        const style = document.createElement("style");
-        document.head.appendChild(style);
+    var summary = [];
 
-        const sheet = style.sheet;
+    for (var e = 0; e < EXPERIMENTS.length; e++) {
+        var exp = EXPERIMENTS[e];
+        sec(exp.id + ': ' + exp.name);
 
-        for (let i = 0; i < 250; i++) {
-            const list = rules(i);
+        var counts = {}, collectedN = 0;
 
-            for (let j = 0; j < list.length; j++)
-                sheet.insertRule(list[j], sheet.cssRules.length);
+        for (var r = 0; r < CFG.runsPerExp; r++) {
+            var res;
+            try { res = await runOne(exp); }
+            catch (err) { res = { cls: 'EXCEPTION', detail: String(err), collected: false, calls: 0 }; }
 
-            force(t.b);
+            w('[' + exp.id + '#' + r + '] coletado=' + res.collected + ' (gc calls=' + res.calls + ') -> ' +
+              res.cls + (res.detail ? '  |  ' + res.detail : ''));
+            counts[res.cls] = (counts[res.cls] || 0) + 1;
+            if (res.collected) collectedN++;
 
-            while (sheet.cssRules.length)
-                sheet.deleteRule(sheet.cssRules.length - 1);
-
-            force(t.b);
-
-            t.a.className = i % 2 ? "probe" : "probe disabled";
-            force(t.b);
+            await tick();
         }
-
-        style.remove();
-        t.scope.remove();
+        summary.push({ id: exp.id, collected: collectedN, counts: counts });
     }
 
-    function case2() {
-        log("Case 2: stylesheet destruction and DOM reconstruction");
+    sec('RESUMO');
+    summary.forEach(function (s) {
+        w(s.id + '  coletados=' + s.collected + '/' + CFG.runsPerExp + '  ' + JSON.stringify(s.counts));
+    });
 
-        for (let i = 0; i < 150; i++) {
-            const t = makeTree(i);
-            root.appendChild(t.scope);
+    sec('VEREDITO');
+    var ctrl = summary[0];
+    var nestedColl = summary.slice(1).reduce(function (a, s) { return a + s.collected; }, 0);
+    var crash = false, nul = false, garbage = false;
+    summary.slice(1).forEach(function (s) {
+        if (s.counts['CRASH-1'] || s.counts['CRASH-2']) crash = true;
+        if (s.counts['null'])    nul = true;
+        if (s.counts['GARBAGE']) garbage = true;
+    });
 
-            let style = createSheet(i);
-            force(t.b);
+    if (ctrl.collected === 0)
+        w('>>> CONTROLE nao coletou com gc(): wrapper DOM nao morre; problema de GC, nao do bug.');
+    else if (nestedColl === 0)
+        w('>>> Controle coletou, regra externa com nesting NUNCA liberada: algo ainda a retem.');
+    if (crash)   w('>>> CRASH observado: evidencia forte de UAF em m_parentRule.');
+    if (garbage) w('>>> GARBAGE observado: possivel UAF silencioso.');
+    if (nul && !crash && !garbage) w('>>> null com regra coletada: fix 34f6384 presente.');
+    if (nestedColl > 0 && !crash && !garbage && !nul)
+        w('>>> Regra coletada sem efeito visivel no parentRule.');
 
-            t.a.remove();
-            force(t.b);
+    sec('FIM');
+    w('Data: ' + new Date().toISOString());
+}
 
-            style.remove();
-            force(t.b);
+main().catch(function (e) {
+    w('[ERRO FATAL] ' + e + (e.stack ? '\n' + e.stack : ''));
+});
 
-            style = createSheet(i + 100);
-            t.scope.appendChild(t.a);
-            force(t.b);
-
-            style.remove();
-            t.scope.remove();
-        }
-    }
-
-    function case3() {
-        log("Case 3: selector list replacement");
-
-        const t = makeTree(3);
-        root.appendChild(t.scope);
-
-        const style = document.createElement("style");
-        document.head.appendChild(style);
-
-        const sheet = style.sheet;
-
-        const variants = [
-            ".scope:has(> .probe) .target",
-            ".scope:has(.peer .probe) .target",
-            ".scope:has(.probe + .target) .target",
-            ".scope:has(.probe ~ .peer) .target",
-            ".scope:has(> .probe:not(.disabled)) .target",
-            ".scope:has(.probe:is(.active, .probe)) .target"
-        ];
-
-        for (let i = 0; i < 300; i++) {
-            while (sheet.cssRules.length)
-                sheet.deleteRule(0);
-
-            const selector = variants[i % variants.length];
-
-            sheet.insertRule(
-                selector + " { width:" + (20 + i % 50) + "px; }",
-                0
-            );
-
-            force(t.b);
-
-            t.a.className = i % 2 ? "probe active" : "probe disabled";
-            force(t.b);
-
-            t.d.className = i % 3 ? "probe" : "other";
-            force(t.b);
-        }
-
-        style.remove();
-        t.scope.remove();
-    }
-
-    function case4() {
-        log("Case 4: remove stylesheet during subtree churn");
-
-        for (let i = 0; i < 200; i++) {
-            const t = makeTree(i);
-            root.appendChild(t.scope);
-
-            const style = createSheet(i);
-            force(t.b);
-
-            t.scope.replaceChildren(t.c, t.b);
-            force(t.b);
-
-            style.remove();
-            force(t.b);
-
-            t.scope.replaceChildren(t.a, t.b, t.c);
-            force(t.b);
-
-            t.scope.remove();
-        }
-    }
-
-    function case5() {
-        log("Case 5: multiple scopes sharing selector rules");
-
-        const style = document.createElement("style");
-        style.textContent = [
-            ".scope:has(> .probe) .target { width:31px; }",
-            ".scope:has(.peer .probe) .target { height:32px; }",
-            ".scope:has(.probe + .target) .target { margin-left:33px; }"
-        ].join("\n");
-        document.head.appendChild(style);
-
-        const trees = [];
-
-        for (let i = 0; i < 100; i++) {
-            const t = makeTree(i);
-            trees.push(t);
-            root.appendChild(t.scope);
-            force(t.b);
-        }
-
-        for (let i = 0; i < trees.length; i++) {
-            const t = trees[i];
-
-            t.a.remove();
-            force(t.b);
-
-            t.scope.remove();
-            force(t.b);
-        }
-
-        style.remove();
-    }
-
-    function runCase(name, fn) {
-        try {
-            fn();
-        } catch (e) {
-            errors++;
-            log(name + " error: " + e);
-        }
-    }
-
-    function run() {
-        log("Running CSSSelectorList lifetime cases...");
-
-        runCase("Case 1", case1);
-        runCase("Case 2", case2);
-        runCase("Case 3", case3);
-        runCase("Case 4", case4);
-        runCase("Case 5", case5);
-
-        log("TEST FINISHED");
-        log("Operations: " + operations);
-        log("Caught errors: " + errors);
-        log("Checksum: " + checksum);
-    }
-
-    setTimeout(run, 100);
-})();
+}());
 </script>
 </body>
 </html>
