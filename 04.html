@@ -2,7 +2,7 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>DIAG v7 — quais objetos o gc() coleta</title>
+<title>DIAG v8 — deleteRule e retencao de regra</title>
 </head>
 <body>
 <pre id="log"></pre>
@@ -10,7 +10,7 @@
 (function () {
 'use strict';
 
-var CFG = { runsPerProbe: 3, maxGcCalls: 30, idleMs: 100 };
+var CFG = { runsPerProbe: 10, maxGcCalls: 30, idleMs: 100, afterMutateMs: 1000 };
 
 var L = document.getElementById('log');
 function w(s)   { L.textContent += s + '\n'; }
@@ -29,53 +29,33 @@ function gc() {
         gcRec(10);
 }
 
-function idle() {
-    return new Promise(function (resolve) { setTimeout(resolve, CFG.idleMs); });
+function wait(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
 }
 
 async function gcUntilDead(wr) {
     var calls = 0;
     while (calls < CFG.maxGcCalls && wr.deref() !== undefined) {
         gc(); calls++;
-        await idle();
+        await wait(CFG.idleMs);
     }
     return { dead: wr.deref() === undefined, calls: calls };
 }
 
 /* ════════ PROBES ════════
-   Cada build() cria o objeto, guarda so um WeakRef e
-   retorna o WeakRef. Nada mais escapa da funcao.          */
+   Cada build() cria tudo dentro da funcao e retorna so o WeakRef. */
 var PROBES = [
-    { id: 'P0', name: 'objeto JS comum',
-      build: function () { var o = { x: 1 }; var r = new WeakRef(o); return r; } },
-
-    { id: 'P1', name: 'elemento DIV solto (fora do DOM)',
-      build: function () { var d = document.createElement('div'); return new WeakRef(d); } },
-
-    { id: 'P2', name: 'elemento STYLE solto (fora do DOM)',
-      build: function () { var s = document.createElement('style'); return new WeakRef(s); } },
-
-    { id: 'P3', name: 'CSSStyleSheet de STYLE removido do DOM',
-      build: function () {
-          var s = document.createElement('style');
-          document.head.appendChild(s);
-          var sh = s.sheet;
-          var r = new WeakRef(sh);
-          document.head.removeChild(s);
-          return r;
-      } },
-
-    { id: 'P4', name: 'CSSStyleRule (sem deleteRule), STYLE removido',
+    { id: 'P4', name: 'insere, NAO deleta, remove STYLE',
       build: function () {
           var s = document.createElement('style');
           document.head.appendChild(s);
           s.sheet.insertRule('.a { color: red; }', 0);
           var r = new WeakRef(s.sheet.cssRules[0]);
           document.head.removeChild(s);
-          return r;
+          return { wr: r, wait: 0 };
       } },
 
-    { id: 'P5', name: 'CSSStyleRule (com deleteRule), STYLE removido',
+    { id: 'P5', name: 'insere, deleteRule(0), remove STYLE',
       build: function () {
           var s = document.createElement('style');
           document.head.appendChild(s);
@@ -83,38 +63,45 @@ var PROBES = [
           var r = new WeakRef(s.sheet.cssRules[0]);
           s.sheet.deleteRule(0);
           document.head.removeChild(s);
-          return r;
+          return { wr: r, wait: 0 };
       } },
 
-    { id: 'P6', name: 'CSSRuleList da folha (sheet.cssRules), STYLE removido',
+    { id: 'P5b', name: 'insere, deleteRule(0), ESPERA, remove STYLE',
       build: function () {
           var s = document.createElement('style');
           document.head.appendChild(s);
           s.sheet.insertRule('.a { color: red; }', 0);
-          var r = new WeakRef(s.sheet.cssRules);
-          document.head.removeChild(s);
-          return r;
+          var r = new WeakRef(s.sheet.cssRules[0]);
+          s.sheet.deleteRule(0);
+          /* o STYLE sai do DOM depois do wait (feito fora, ver main) */
+          return { wr: r, wait: CFG.afterMutateMs, style: s };
       } }
 ];
 
 async function main() {
-    w('=== DIAG v7 — quais objetos o gc() coleta ===');
+    w('=== DIAG v8 — deleteRule e retencao de regra ===');
     w('UA: ' + navigator.userAgent);
-    w('Config: runs=' + CFG.runsPerProbe + ' maxGcCalls=' + CFG.maxGcCalls + ' idleMs=' + CFG.idleMs);
+    w('Config: runs=' + CFG.runsPerProbe + ' maxGcCalls=' + CFG.maxGcCalls +
+      ' idleMs=' + CFG.idleMs + ' afterMutateMs=' + CFG.afterMutateMs);
 
     var summary = [];
     for (var p = 0; p < PROBES.length; p++) {
         var pr = PROBES[p];
         sec(pr.id + ': ' + pr.name);
         var okN = 0;
+
         for (var r = 0; r < CFG.runsPerProbe; r++) {
-            var wr = pr.build();
-            await idle();
-            var res = await gcUntilDead(wr);
-            wr = null;
+            var b = pr.build();
+            if (b.wait > 0) {
+                await wait(b.wait);
+                b.style.parentNode && b.style.parentNode.removeChild(b.style);
+            }
+            await wait(CFG.idleMs);
+            var res = await gcUntilDead(b.wr);
             w('[' + pr.id + '#' + r + '] coletado=' + res.dead + ' (gc=' + res.calls + ')');
             if (res.dead) okN++;
-            await idle();
+            b = null;
+            await wait(CFG.idleMs);
         }
         summary.push({ id: pr.id, name: pr.name, ok: okN });
     }
@@ -123,6 +110,15 @@ async function main() {
     summary.forEach(function (s) {
         w(s.id + '  coletados=' + s.ok + '/' + CFG.runsPerProbe + '  ' + s.name);
     });
+
+    sec('VEREDITO');
+    var p4 = summary[0], p5 = summary[1], p5b = summary[2];
+    if (p4.ok > p5.ok + 3)
+        w('>>> P4 coleta muito mais que P5: deleteRule retem a regra.');
+    else
+        w('>>> P4 e P5 coletam de forma parecida: deleteRule nao e o fator.');
+    if (p5b.ok > p5.ok + 3)
+        w('>>> P5b coleta: retencao depende de a remocao do STYLE ser imediata.');
 
     sec('FIM');
     w('Data: ' + new Date().toISOString());
