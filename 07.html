@@ -1,190 +1,386 @@
+
 <!DOCTYPE html>
-<html lang="pt-BR">
+<html>
 <head>
 <meta charset="utf-8">
-<title>WebLocks query() - race cross-thread (PS4)</title>
+<title>PS4 AXObjectCache Commit 93e5bca8 v4</title>
 <style>
-  body { font-family: monospace; font-size: 14px; margin: 8px; }
-  #status { white-space: pre-wrap; }
-  label { display: block; margin: 4px 0; }
-  input { width: 120px; }
+body {
+    background: white;
+    color: black;
+    font: 15px Arial, sans-serif;
+    margin: 14px;
+}
+button {
+    padding: 9px;
+    margin: 4px;
+}
+section {
+    border: 1px solid #888;
+    padding: 10px;
+    margin: 10px 0;
+}
+canvas {
+    border: 1px solid #888;
+    display: block;
+    margin: 8px 0;
+}
+embed {
+    display: block;
+    width: 180px;
+    height: 35px;
+    margin: 5px 0;
+}
+#log {
+    border: 1px solid #888;
+    padding: 9px;
+    min-height: 180px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font: 12px monospace;
+}
+.target {
+    border: 1px solid #777;
+    padding: 8px;
+    margin: 5px;
+}
 </style>
 </head>
 <body>
-<p id="status">Carregando...</p>
 
-<label>Queries por worker (N): <input id="inN" type="number" value="1000"></label>
-<label>Iterações: <input id="inIter" type="number" value="300"></label>
-<label>Busy-wait em ms (lista separada por vírgula; cicla por iteração):
-  <input id="inD" type="text" value="2,5,10,20,40" style="width:260px"></label>
+<h2>AXObjectCache Diagnostic v4</h2>
+<p>WebKit PS4 retail — firmware 14.05</p>
+
+<button onclick="diagnostics()">Environment</button>
+<button onclick="prepareAttempt()">Prepare exact scenario</button>
+<button onclick="runAttempt()">Run one attempt</button>
+<button onclick="runBatch()">Run 5 attempts</button>
+<button onclick="runNativeRoute()">Focus and interaction route</button>
+<button onclick="stopTest()">Stop</button>
+<button onclick="clearLog()">Clear log</button>
+
+<section>
+<h3>Scenario</h3>
+
+<div id="scenario">
+    <canvas id="canvasRoot" width="280" height="90">
+        <div id="canvasTarget"
+             class="target"
+             role="group"
+             aria-label="Canvas fallback target">
+            Canvas fallback accessibility target
+        </div>
+    </canvas>
+
+    <div id="embedContainer"></div>
+</div>
+
+<p id="status">Waiting.</p>
+</section>
+
+<section>
+<h3>Interaction targets</h3>
+
+<button id="focusButton">Focus target</button>
+
+<div id="live" role="status" aria-live="polite">
+    Initial live region
+</div>
+
+<div id="relationOwner" role="group"
+     aria-label="ARIA relation owner">
+    Relation owner
+</div>
+</section>
+
+<section>
+<h3>Log</h3>
+<div id="log">Initialized.</div>
+</section>
 
 <script>
-// ---------------------------------------------------------------------
-// gc(): função fornecida pelo pesquisador (gcRec), sem alterações.
-// ---------------------------------------------------------------------
-function gc() {
-    function gcRec(n) {
-        if (n < 1)
-            return {};
-        var temp = { i: "ab" + i + (i / 100000) };
-        temp += "foo";
-        gcRec(n - 1);
-    }
-    for (var i = 0; i < 10000; i++)
-        gcRec(10);
+var count = 0;
+var attempt = 0;
+var batchTimer = null;
+var batchRemaining = 0;
+var currentEmbed = null;
+var currentTarget = null;
+var currentOwner = null;
+
+var logBox = document.getElementById("log");
+
+function log(s) {
+    count++;
+    logBox.innerHTML += "\n[" + count + "] " + s;
 }
 
-// ---------------------------------------------------------------------
-// Utilitários
-// ---------------------------------------------------------------------
-var statusEl = document.getElementById('status');
-var inN = document.getElementById('inN');
-var inIter = document.getElementById('inIter');
-var inD = document.getElementById('inD');
-
-function setStatus(msg) {
-    statusEl.textContent = msg;
+function clearLog() {
+    count = 0;
+    logBox.innerHTML = "Log cleared.";
 }
 
-// Busy-wait na thread principal: enquanto isso a thread principal não
-// consome a fila de lambdas callOnMainThread, e o worker tem CPU para
-// destruir o WorkerGlobalScope / JSC::VM.
-function busyWait(ms) {
-    var end = Date.now() + ms;
-    while (Date.now() < end) { }
+function diagnostics() {
+    log("===== ENVIRONMENT =====");
+    log("UA: " + navigator.userAgent);
+    log("accessibilityController: " +
+        typeof window.accessibilityController);
+    log("internals: " + typeof window.internals);
+    log("testRunner: " + typeof window.testRunner);
+    log("MutationObserver: " + typeof MutationObserver);
+    log("requestAnimationFrame: " +
+        typeof requestAnimationFrame);
+
+    var e = document.createElement("embed");
+    var c = document.createElement("canvas");
+
+    log("HTMLCanvasElement: " +
+        typeof window.HTMLCanvasElement);
+    log("HTMLPlugInElement: " +
+        typeof window.HTMLPlugInElement);
+    log("Canvas getContext: " + typeof c.getContext);
+    log("Embed src property: " + typeof e.src);
+    log("Embed ariaOwnsElements: " +
+        typeof e.ariaOwnsElements);
+
+    log("===== END ENVIRONMENT =====");
 }
 
-function parseDelays(text) {
-    var out = [];
-    var parts = text.split(',');
-    for (var k = 0; k < parts.length; k++) {
-        var v = parseInt(parts[k], 10);
-        if (!isNaN(v) && v >= 0)
-            out.push(v);
-    }
-    if (out.length === 0)
-        out.push(10);
-    return out;
+function createScenario(number) {
+    var container = document.getElementById("embedContainer");
+    container.innerHTML = "";
+
+    var embed = document.createElement("embed");
+    embed.id = "plugin_" + number;
+    embed.type = "application/x-unknown";
+    embed.width = 180;
+    embed.height = 35;
+
+    var target = document.createElement("div");
+    target.id = "target_" + number;
+    target.className = "target";
+    target.setAttribute("role", "group");
+    target.setAttribute("aria-label",
+        "Fallback target " + number);
+
+    // Keep the target inside the actual canvas fallback subtree.
+    var canvas = document.getElementById("canvasRoot");
+    canvas.appendChild(target);
+
+    container.appendChild(embed);
+
+    var owner = document.createElement("div");
+    owner.id = "owner_" + number;
+    owner.setAttribute("role", "group");
+    owner.setAttribute("aria-label", "Owner " + number);
+    container.appendChild(owner);
+
+    return {
+        embed: embed,
+        target: target,
+        owner: owner
+    };
 }
 
-// ---------------------------------------------------------------------
-// Verificação inicial
-// ---------------------------------------------------------------------
-if (typeof navigator.locks === 'undefined' || typeof navigator.locks.query !== 'function') {
-    setStatus('navigator.locks.query() NÃO disponível neste navegador. Teste abortado.');
-    throw new Error('WebLocks ausente');
+function prepareAttempt() {
+    attempt++;
+
+    var s = createScenario(attempt);
+
+    currentEmbed = s.embed;
+    currentTarget = s.target;
+    currentOwner = s.owner;
+
+    log("===== PREPARE ATTEMPT " + attempt + " =====");
+    log("Embed connected: " +
+        document.documentElement.contains(currentEmbed));
+    log("Target connected: " +
+        document.documentElement.contains(currentTarget));
+    log("Target parent: " + currentTarget.parentNode.tagName);
+
+    log("Target inside canvas: " +
+        (currentTarget.parentNode ===
+         document.getElementById("canvasRoot")));
+
+    document.getElementById("status").innerHTML =
+        "Prepared attempt " + attempt;
+
+    log("Preparation complete.");
 }
 
-// ---------------------------------------------------------------------
-// Worker: 'ready' primeiro, depois N queries, depois close().
-// close() faz o worker entrar no teardown logo após postar as queries.
-// Sem close() o worker NÃO encerra (o run loop só sai quando a fila é
-// terminada), então o script não pode simplesmente acabar.
-// ---------------------------------------------------------------------
-function buildWorkerSource(n) {
-    return [
-        "self.postMessage('ready');",
-        "for (var i = 0; i < " + n + "; i++) {",
-        "    self.navigator.locks.query();",
-        "}",
-        "self.close();"
-    ].join('\n');
-}
-
-function makeWorker(n) {
-    var src = buildWorkerSource(n);
-    var blob = new Blob([src], { type: 'application/javascript' });
-    var url = URL.createObjectURL(blob);
-    // Não revogar aqui: o fetch do script do worker é assíncrono.
-    return new Worker(url);
-}
-
-// ---------------------------------------------------------------------
-// Loop principal
-// ---------------------------------------------------------------------
-var iteration = 0;
-var delays = [];
-var running = false;
-var READY_TIMEOUT_MS = 5000;
-
-function spawn() {
-    var maxIter = Math.max(1, parseInt(inIter.value, 10) || 300);
-    if (iteration >= maxIter) {
-        setStatus('Concluído sem crash. Iterações: ' + iteration);
-        running = false;
-        return;
-    }
-
-    if (delays.length === 0)
-        delays = parseDelays(inD.value);
-
-    var n = Math.max(1, parseInt(inN.value, 10) || 1000);
-    var d = delays[iteration % delays.length];
-    iteration++;
-    running = true;
-
-    // Registrar antes de cada iteração: se a página cair, o último texto
-    // visível indica qual iteração (e qual D) causou o crash.
-    setStatus(
-        'iter ' + iteration + '/' + maxIter +
-        '  N=' + n + '  busy=' + d + 'ms\n' +
-        'aguardando ready...'
-    );
-
-    var w;
+function readOwnership(embed, target) {
     try {
-        w = makeWorker(n);
+        var collection = embed.ariaOwnsElements;
+
+        log("ariaOwnsElements type: " + typeof collection);
+
+        if (!collection) {
+            log("Ownership readback: null");
+            return;
+        }
+
+        log("Ownership collection length: " +
+            collection.length);
+
+        log("Ownership first item matches target: " +
+            (collection[0] === target));
+
+        log("Ownership first item ID: " +
+            (collection[0] ? collection[0].id : "none"));
+
     } catch (e) {
-        setStatus('Falha ao criar worker (iter ' + iteration + '): ' + e);
-        running = false;
+        log("Ownership readback ERROR: " + e);
+    }
+}
+
+function runAttempt() {
+    if (!currentEmbed || !currentTarget) {
+        log("Prepare scenario first.");
         return;
     }
 
-    var gotReady = false;
-    var timer = setTimeout(function () {
-        if (!gotReady) {
-            // Worker não respondeu. Seguir em frente sem travar o loop.
-            try { w.terminate(); } catch (e) { }
-            setTimeout(spawn, 0);
+    log("===== RUN ATTEMPT " + attempt + " =====");
+
+    var embed = currentEmbed;
+    var target = currentTarget;
+
+    try {
+        // Change the embed resource before assigning ownership.
+        embed.src = "resources/does-not-exist-" +
+            attempt + ".mp4";
+
+        log("Embed src assigned.");
+        log("Embed src value: " + embed.src);
+    } catch (e) {
+        log("Embed src ERROR: " + e);
+    }
+
+    try {
+        if ("ariaOwnsElements" in embed) {
+            embed.ariaOwnsElements = [target];
+            log("ariaOwnsElements assignment completed.");
+        } else {
+            embed.setAttribute("aria-owns", target.id);
+            log("Fallback aria-owns attribute assigned.");
         }
-    }, READY_TIMEOUT_MS);
+    } catch (e) {
+        log("Ownership assignment ERROR: " + e);
+    }
 
-    w.onerror = function (e) {
-        clearTimeout(timer);
-        setStatus('Erro no worker (iter ' + iteration + '): ' + (e && e.message ? e.message : e));
-        setTimeout(spawn, 0);
-    };
+    readOwnership(embed, target);
 
-    w.onmessage = function (e) {
-        if (e.data !== 'ready')
-            return;
-        gotReady = true;
-        clearTimeout(timer);
+    log("Target connected after assignment: " +
+        document.documentElement.contains(target));
 
-        // Thread principal: esperar o worker destruir o escopo/VM.
-        busyWait(d);
+    log("Target parent after assignment: " +
+        target.parentNode.tagName);
 
-        // Mesma função gc() enviada pelo pesquisador.
-        gc();
+    log("Embed connected after assignment: " +
+        document.documentElement.contains(embed));
 
-        w = null;
-        setTimeout(spawn, 0);
-    };
+    document.getElementById("status").innerHTML =
+        "Attempt " + attempt + " completed.";
+
+    log("===== ATTEMPT COMPLETE =====");
 }
 
-window.onload = function () {
-    setStatus('Pronto. Ajuste N/iterações/busy e clique em Iniciar.');
-    var btn = document.createElement('button');
-    btn.textContent = 'Iniciar';
-    btn.onclick = function () {
-        if (running)
+function runBatch() {
+    stopTest();
+
+    batchRemaining = 5;
+
+    log("===== STARTING 5 ATTEMPTS =====");
+
+    function next() {
+        if (batchRemaining <= 0) {
+            stopTest();
+            log("===== BATCH COMPLETE =====");
             return;
-        iteration = 0;
-        delays = [];
-        spawn();
-    };
-    document.body.appendChild(btn);
+        }
+
+        prepareAttempt();
+        runAttempt();
+
+        batchRemaining--;
+
+        if (batchRemaining > 0) {
+            batchTimer = setTimeout(next, 1200);
+        } else {
+            log("All five attempts completed.");
+        }
+    }
+
+    next();
+}
+
+function runNativeRoute() {
+    log("===== NORMAL INTERACTION ROUTE =====");
+
+    if (!currentEmbed || !currentTarget) {
+        log("Prepare scenario first.");
+        return;
+    }
+
+    try {
+        currentTarget.setAttribute(
+            "aria-labelledby", "relationOwner");
+
+        currentOwner.setAttribute(
+            "aria-owns", currentTarget.id);
+
+        log("Additional ARIA relation assigned.");
+    } catch (e) {
+        log("ARIA relation ERROR: " + e);
+    }
+
+    try {
+        document.getElementById("focusButton").focus();
+        log("Focus requested on visible button.");
+    } catch (e) {
+        log("Focus ERROR: " + e);
+    }
+
+    try {
+        document.getElementById("live").innerHTML =
+            "Accessibility diagnostic update " +
+            new Date().getTime();
+
+        log("Live region updated.");
+    } catch (e) {
+        log("Live region ERROR: " + e);
+    }
+
+    log("Normal interaction route completed.");
+}
+
+function stopTest() {
+    if (batchTimer !== null) {
+        clearTimeout(batchTimer);
+        batchTimer = null;
+    }
+
+    batchRemaining = 0;
+    log("Batch stopped.");
+}
+
+document.addEventListener("focus", function(e) {
+    log("FOCUS: " + (e.target.id || e.target.tagName));
+}, true);
+
+document.addEventListener("blur", function(e) {
+    log("BLUR: " + (e.target.id || e.target.tagName));
+}, true);
+
+document.addEventListener("error", function(e) {
+    log("RESOURCE ERROR EVENT");
+}, true);
+
+document.getElementById("focusButton").onclick = function() {
+    log("Focus button clicked.");
 };
+
+log("AXObjectCache Diagnostic v4 initialized.");
+log("No internal AX query is available from page JavaScript.");
 </script>
+
 </body>
 </html>
