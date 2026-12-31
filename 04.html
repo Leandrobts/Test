@@ -1,39 +1,7 @@
 <!DOCTYPE html>
 <html>
-<head>
-<meta charset="utf-8">
-<title>PoC 34f6384 v9 — sequencia exata do teste oficial</title>
-</head>
 <body>
-<pre id="log"></pre>
 <script>
-(function () {
-'use strict';
-
-/* Sequencia do teste oficial (nested-style-rule-parent-rule-after-parent-gc.html):
-     1. nestedRules = sheet.cssRules[0].cssRules
-     2. sheet.deleteRule(0)
-     3. COLETA A  (GCController.collect() no original)
-     4. nested = nestedRules[0]; nestedRules = null
-     5. COLETA B  (GCController.collect() no original)
-     6. nested.parentRule — esperado null com o fix; com o bug, leitura de memoria liberada
-
-   Aqui cada COLETA e substituida por uma destas formas:
-     'wait': espera ociosa de 1500 ms (o coletor da browser roda sozinho)
-     'gc'  : gc() do usuario x3 seguido de 300 ms de espera
-*/
-var CFG = {
-    runsPerMode: 5,
-    waitMs:      1500,
-    gcTimes:     3,
-    gcIdleMs:    300
-};
-
-var L = document.getElementById('log');
-function w(s)   { L.textContent += s + '\n'; }
-function sec(t) { w('\n=== ' + t + ' ==='); }
-
-/* gc() — funcao original do usuario */
 function gc() {
     function gcRec(n) {
         if (n < 1)
@@ -43,126 +11,23 @@ function gc() {
         gcRec(n - 1);
     }
     for (var i = 0; i < 10000; i++)
-        gcRec(10);
+        gcRec(10);  
 }
 
-function wait(ms) {
-    return new Promise(function (resolve) { setTimeout(resolve, ms); });
-}
+const style = document.createElement("style");
+document.head.appendChild(style);
+const sheet = style.sheet;
+sheet.insertRule(".outer { color: red; & .nested { color: blue; } }", 0);
 
-/* Uma coleta equivalente, conforme o modo */
-async function collect(mode) {
-    if (mode === 'wait') {
-        await wait(CFG.waitMs);
-    } else {
-        for (var i = 0; i < CFG.gcTimes; i++) gc();
-        await wait(CFG.gcIdleMs);
-    }
-}
+let nestedRules = sheet.cssRules[0].cssRules;
+sheet.deleteRule(0);
+gc();
 
-function classify(nested) {
-    var p;
-    try { p = nested.parentRule; }
-    catch (e) { return { cls: 'CRASH-1', detail: String(e) }; }
+const nested = nestedRules[0];
+nestedRules = null;
+gc();
 
-    if (p === null)      return { cls: 'null', detail: 'back-pointer limpo (fix presente)' };
-    if (p === undefined) return { cls: 'undefined', detail: '' };
-
-    var ct;
-    try { ct = p.cssText; }
-    catch (e2) { return { cls: 'CRASH-2', detail: String(e2) }; }
-
-    if (typeof ct === 'string' && ct.indexOf('.outer') !== -1)
-        return { cls: 'alive', detail: 'externa C++ ainda viva' };
-
-    return { cls: 'GARBAGE', detail: JSON.stringify(String(ct).slice(0, 60)) };
-}
-
-/* Uma execucao da sequencia oficial */
-async function runOne(mode, idx) {
-    var el = document.createElement('style');
-    document.head.appendChild(el);
-    var sheet = el.sheet;
-
-    sheet.insertRule('.outer { color: red; & .nested { color: blue; } }', 0);
-
-    /* 1 */
-    var nestedRules = sheet.cssRules[0].cssRules;
-    var wrList = new WeakRef(nestedRules);
-
-    /* 2 */
-    sheet.deleteRule(0);
-
-    /* 3 — coleta A */
-    await collect(mode);
-    var listAfterA = wrList.deref() === undefined ? 'morreu' : 'viva';
-
-    /* 4 */
-    var nested = nestedRules[0];
-    nestedRules = null;
-
-    /* 5 — coleta B */
-    await collect(mode);
-    var listAfterB = wrList.deref() === undefined ? 'morreu' : 'viva';
-
-    /* 6 — ponto de leitura */
-    w('[' + mode + '#' + idx + '] lista apos coleta A: ' + listAfterA +
-      ' | apos coleta B: ' + listAfterB + ' | lendo parentRule...');
-    var c = classify(nested);
-    w('[' + mode + '#' + idx + '] -> ' + c.cls + (c.detail ? '  |  ' + c.detail : ''));
-
-    nested = null;
-    try { el.parentNode.removeChild(el); } catch (_) {}
-    return c;
-}
-
-async function main() {
-    w('=== PoC 34f6384 v9 — sequencia exata do teste oficial ===');
-    w('UA: ' + navigator.userAgent);
-    w('Config: runs=' + CFG.runsPerMode + ' waitMs=' + CFG.waitMs +
-      ' gcTimes=' + CFG.gcTimes + ' gcIdleMs=' + CFG.gcIdleMs);
-
-    /* 'wait' primeiro (nao chama gc() diretamente);
-       'gc' por ultimo, porque e a fase de risco. */
-    var modes = ['wait', 'gc'];
-    var summary = {};
-
-    for (var m = 0; m < modes.length; m++) {
-        var mode = modes[m];
-        sec('MODO ' + mode);
-        summary[mode] = {};
-        for (var r = 0; r < CFG.runsPerMode; r++) {
-            w('[INICIO ' + mode + '#' + r + ']');
-            var res = await runOne(mode, r);
-            summary[mode][res.cls] = (summary[mode][res.cls] || 0) + 1;
-            await wait(200);
-        }
-    }
-
-    sec('RESUMO');
-    Object.keys(summary).forEach(function (m) {
-        w(m + '  ' + JSON.stringify(summary[m]));
-    });
-
-    sec('VEREDITO');
-    var all = {};
-    Object.keys(summary).forEach(function (m) {
-        Object.keys(summary[m]).forEach(function (c) { all[c] = (all[c] || 0) + summary[m][c]; });
-    });
-    if (all['CRASH-1'] || all['CRASH-2']) w('>>> CRASH ao ler parentRule apos a coleta: UAF confirmado.');
-    if (all['GARBAGE'])                   w('>>> GARBAGE: possivel UAF silencioso.');
-    if (all['null'] && !all['GARBAGE'] && !all['CRASH-1'] && !all['CRASH-2'])
-        w('>>> null: fix 34f6384 presente.');
-    if (all['alive'] && !all['null'] && !all['CRASH-1'] && !all['CRASH-2'] && !all['GARBAGE'])
-        w('>>> alive: a externa nunca foi liberada; a sequencia nao disparou o caminho.');
-
-    sec('FIM');
-    w('Data: ' + new Date().toISOString());
-}
-
-main().catch(function (e) { w('[ERRO FATAL] ' + e + (e.stack ? '\n' + e.stack : '')); });
-
-}());
+document.write(nested.parentRule === null ? "PASS" : "FAIL: parentRule is " + nested.parentRule);
 </script>
 </body>
 </html>
