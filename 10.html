@@ -1,19 +1,245 @@
+
 <!DOCTYPE html>
 <html>
-<body>
-<pre id="out"></pre>
-<script>
-function checkCase(testCase, index) {
-    const { host, targetSlot } = testCase;
+<head>
+<meta charset="utf-8">
+<title>PS4 ManualSlotAssignment UAF Diagnostic</title>
+<style>
+    body {
+        font: 16px sans-serif;
+        background: #fff;
+        color: #111;
+    }
 
-    return {
-        index: index,
-        hostConnected: host.isConnected,
-        hostHasRenderer: host.getClientRects().length > 0,
-        slotConnected: targetSlot.isConnected,
-        assignedCount: targetSlot.assignedNodes().length
-    };
-}
+    #stage {
+        position: absolute;
+        left: 10px;
+        top: 10px;
+        width: 700px;
+        min-height: 500px;
+    }
+
+    .host {
+        display: block;
+        position: relative;
+        width: 600px;
+        min-height: 400px;
+        border: 1px solid black;
+    }
+
+    .host slot {
+        display: block;
+        min-height: 1px;
+    }
+
+    .light {
+        display: block;
+        width: 20px;
+        height: 20px;
+    }
+
+    #log {
+        white-space: pre-wrap;
+        font: 12px monospace;
+    }
+</style>
+</head>
+<body>
+
+<button id="run">Run test</button>
+<pre id="log"></pre>
+<div id="stage"></div>
+
+<script>
+(function () {
+    var output = document.getElementById("log");
+    var stage = document.getElementById("stage");
+
+    function log(message) {
+        output.textContent += message + "\n";
+    }
+
+    function sleep(ms) {
+        return new Promise(function (resolve) {
+            setTimeout(resolve, ms);
+        });
+    }
+
+    function gc() {
+        function gcRec(n) {
+            if (n < 1)
+                return {};
+
+            var temp = {
+                i: "ab" + i + (i / 100000)
+            };
+
+            temp += "foo";
+            gcRec(n - 1);
+        }
+
+        for (var i = 0; i < 10000; i++)
+            gcRec(10);
+    }
+
+    function pressure() {
+        var a = [];
+
+        for (var i = 0; i < 10000; i++)
+            a.push({ n: i });
+
+        for (var j = 0; j < 100; j++)
+            a.push(new Float64Array(1024));
+    }
+
+    function checkCase(testCase, index) {
+        const { host, targetSlot } = testCase;
+
+        return {
+            index: index,
+            hostConnected: host.isConnected,
+            hostHasRenderer: host.getClientRects().length > 0,
+            slotConnected: targetSlot.isConnected,
+            assignedCount: targetSlot.assignedNodes().length
+        };
+    }
+
+    function setup(ghostCount, activeSlotCount) {
+        var host = document.createElement("div");
+        host.className = "host";
+
+        stage.appendChild(host);
+
+        var shadowRoot = host.attachShadow({
+            mode: "open",
+            slotAssignment: "manual"
+        });
+
+        var targetSlot = document.createElement("slot");
+        shadowRoot.appendChild(targetSlot);
+
+        var targetChild = document.createElement("span");
+        targetChild.className = "light";
+        host.appendChild(targetChild);
+
+        targetSlot.assign(targetChild);
+
+        /*
+         * Create active slots and populate m_slots by calling
+         * assignedNodes() while their elements are alive.
+         */
+        var activeSlots = [];
+
+        for (var i = 0; i < activeSlotCount; i++) {
+            var active = document.createElement("slot");
+            shadowRoot.appendChild(active);
+
+            active.assignedNodes();
+            activeSlots.push(active);
+        }
+
+        /*
+         * Create weak-map entries for ghost slots, then remove
+         * the elements. Do not retain references to these slots.
+         */
+        for (var j = 0; j < ghostCount; j++) {
+            var ghost = document.createElement("slot");
+
+            shadowRoot.appendChild(ghost);
+            ghost.assignedNodes();
+            ghost.remove();
+
+            ghost = null;
+        }
+
+        return {
+            host: host,
+            targetSlot: targetSlot,
+            shadowRoot: shadowRoot,
+            activeSlots: activeSlots
+        };
+    }
+
+    async function runTest() {
+        output.textContent = "";
+        stage.textContent = "";
+
+        log("ManualSlotAssignment diagnostic");
+        log("User-Agent: " + navigator.userAgent);
+
+        if (!Element.prototype.attachShadow) {
+            log("ERROR: attachShadow unavailable");
+            return;
+        }
+
+        if (!HTMLSlotElement.prototype.assign) {
+            log("ERROR: HTMLSlotElement.assign unavailable");
+            return;
+        }
+
+        var ghostCount = 40;
+        var activeSlotCount = 520;
+
+        log("Ghost slots: " + ghostCount);
+        log("Active slots: " + activeSlotCount);
+
+        var testCase = setup(ghostCount, activeSlotCount);
+
+        /*
+         * Ensure the host has a renderer before the trigger.
+         */
+        void testCase.host.offsetHeight;
+        void document.body.offsetHeight;
+
+        log("Host renderer before GC: " +
+            (testCase.host.getClientRects().length > 0));
+
+        /*
+         * Encourage collection of removed ghost slots.
+         */
+        gc();
+        pressure();
+
+        await sleep(150);
+
+        log("GC pressure completed");
+        log("Starting slot reassignment...");
+
+        /*
+         * This enters slotManualAssignmentDidChange().
+         * The teardown traverses the composed tree and accesses
+         * assignedNodes() on the active slots.
+         */
+        var replacement = document.createElement("span");
+        replacement.className = "light";
+        testCase.host.appendChild(replacement);
+
+        testCase.targetSlot.assign(replacement);
+
+        log("Assignment returned");
+
+        /*
+         * Diagnostic query. Note that assignedNodes() itself
+         * performs another WeakHashMap lookup and can affect
+         * the operation counter.
+         */
+        var result = checkCase(testCase, 0);
+
+        log("Post-trigger state:");
+        log("hostConnected: " + result.hostConnected);
+        log("hostHasRenderer: " + result.hostHasRenderer);
+        log("slotConnected: " + result.slotConnected);
+        log("assignedCount: " + result.assignedCount);
+
+        log("Test completed without an observed crash.");
+    }
+
+    document.getElementById("run").addEventListener("click", function () {
+        runTest().catch(function (error) {
+            log("JS exception: " + error);
+        });
+    });
+})();
 </script>
 </body>
 </html>
