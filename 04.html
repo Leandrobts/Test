@@ -1,8 +1,12 @@
 <!DOCTYPE html>
 <html>
 <body>
-<pre id="out"></pre>
+<pre id="log"></pre>
 <script>
+function log(s) {
+  document.getElementById("log").textContent += s + "\n";
+}
+
 function gc() {
   function gcRec(n) {
     if (n < 1) return {};
@@ -13,53 +17,84 @@ function gc() {
   for (var i = 0; i < 10000; i++) gcRec(10);
 }
 
-function log(s) {
-  document.getElementById("out").textContent += s + "\n";
+function sleep(ms) {
+  return new Promise(function (r) { setTimeout(r, ms); });
 }
 
-function run() {
-  const style = document.createElement("style");
-  document.head.appendChild(style);
-  const sheet = style.sheet;
+function allocPressure() {
+  var a = [];
+  for (var i = 0; i < 40000; i++) a.push({ n: i, s: "x" + i });
+  for (var j = 0; j < 150; j++) a.push(new Float64Array(1024));
+}
 
-  sheet.insertRule(".outer { color: red; & .nested { color: blue; } }", 0);
+async function run() {
+  log("=== so nested, sem outer em JS ===");
 
-  // 1. Só a lista (não o nested ainda)
-  let nestedRules = sheet.cssRules[0].cssRules;
-  const listWR = new WeakRef(nestedRules);
+  var iframe = document.createElement("iframe");
+  iframe.style.display = "none";
+  document.body.appendChild(iframe);
 
-  // 2. Remove o outer da sheet
-  sheet.deleteRule(0);
+  var idoc = iframe.contentDocument;
+  var style = idoc.createElement("style");
+  idoc.head.appendChild(style);
 
-  // 3. Primeira pressão
-  gc();
+  // UMA expressao: nested sobe para a pagina principal
+  // Nao guardamos sheet, outer, nem lista em variavel
+  var nested = (function (sheet) {
+    sheet.insertRule(".outer { color: red; & .nested { color: blue; } }", 0);
+    var n = sheet.cssRules[0].cssRules[0];
+    sheet.deleteRule(0);
+    return n;
+  })(style.sheet);
 
-  // 4. Agora pega o nested e solta a lista
-  const nested = nestedRules[0];
-  nestedRules = null;
+  log("nested: " + (nested && nested.cssText));
 
-  // 5. Segunda pressão + alocações para forçar lazy sweep
-  gc();
-  // alocação pura (o comentário do commit fala em "during an allocation")
-  for (let i = 0; i < 200000; i++) {
-    const x = { n: i };
+  // destroi tudo do iframe; nested fica so na pagina principal
+  style = null;
+  idoc = null;
+  iframe.remove();
+  iframe = null;
+
+  // pressão + ociosidade
+  for (var r = 0; r < 40; r++) {
+    gc();
+    allocPressure();
+    await sleep(80);
   }
-  gc();
 
-  const listDead = listWR.deref() === undefined;
-  log("lista morreu? " + listDead);
-
+  log("\n=== parentRule apos teardown ===");
   try {
-    const pr = nested.parentRule;
+    var pr = nested.parentRule;
     if (pr === null) {
-      log("PASS (parentRule === null) — outer morreu e back-pointer foi limpo (fix presente?)");
+      log("parentRule === null");
     } else {
-      log("FAIL: parentRule ainda vivo → " + (pr.cssText || pr));
-      log("(outer NÃO morreu — lista/outer ainda retidos)");
+      log("tipo: " + (pr.constructor && pr.constructor.name));
+      // cssText pode crashar se outer ja foi liberado (UAF)
+      log("cssText: " + pr.cssText);
     }
   } catch (e) {
-    log("CRASH/exception ao ler parentRule: " + e);
+    log("EXCEPTION: " + e);
   }
+
+  log("\n=== stress (so alocacao) ===");
+  for (var k = 0; k < 20; k++) {
+    allocPressure();
+    await sleep(150);
+    try {
+      var pr2 = nested.parentRule;
+      if (pr2 === null) {
+        log("r" + k + ": null");
+      } else {
+        var t = pr2.cssText;
+        log("r" + k + ": vivo len=" + (t ? t.length : -1));
+      }
+    } catch (e) {
+      log("r" + k + ": EXCEPTION " + e);
+      break;
+    }
+  }
+
+  log("\nFIM");
 }
 
 run();
