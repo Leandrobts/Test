@@ -1,14 +1,7 @@
 <!DOCTYPE html>
-<html>
 <body>
-<pre id="out"></pre>
 <script>
-
-var out = document.getElementById("out");
-function log(s) { out.textContent += s + "\n"; }
-var CONTROL = location.hash === "#control";
-
-function gc() {
+  function gc() {
   function gcRec(n) {
     if (n < 1) return {};
     var temp = { i: "ab" + i + (i / 100000) };
@@ -26,54 +19,57 @@ function pressure() {
   for (var j = 0; j < 100; j++) a.push(new Float64Array(1024));
 }
 
-/* A externa e seu wrapper so existem dentro desta funcao. */
-function build(sheet) {
-  var outer = sheet.cssRules[0];
-  var wrOuter = new WeakRef(outer);
-  var list = outer.cssRules;
-  var wrList = new WeakRef(list);
-  return { list: list, wrOuter: wrOuter, wrList: wrList };
+function setup(ghosts, pumps) {
+    const host = document.body.appendChild(document.createElement('div'));
+    const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
+
+    const targetSlot = shadowRoot.appendChild(document.createElement('slot'));
+    const otherSlot = shadowRoot.appendChild(document.createElement('slot'));
+    const childA = host.appendChild(document.createElement('span'));
+    const childB = host.appendChild(document.createElement('span'));
+    targetSlot.assign(childA);
+    otherSlot.assign(childB);
+
+    // Insert and remove ghost slots so m_slots accumulates entries whose WeakPtr keys go null after GC.
+    for (let i = 0; i < ghosts; ++i)
+        shadowRoot.appendChild(document.createElement('slot')).remove();
+
+    return { host, targetSlot, pumps };
 }
 
-async function main() {
-  var style = document.createElement("style");
-  document.head.appendChild(style);
-  var sheet = style.sheet;
-  sheet.insertRule(".outer { color: red; & .nested { color: blue; } }", 0);
+function trigger({ host, targetSlot, pumps }) {
+    // Advance the WeakHashMap operation counter toward its amortized-cleanup threshold.
+    for (let i = 0; i < pumps; ++i)
+        targetSlot.assignedNodes();
 
-  var h = build(sheet);
-  sheet.deleteRule(0);
-
-  /* 1. Espera o wrapper da externa morrer */
-  for (var r = 0; r < 15 && h.wrOuter.deref() !== undefined; r++) {
-   gc(); 
-    pressure(); 
-    await sleep(150);
-  }
-  log("wrapper da externa morto: " + (h.wrOuter.deref() === undefined));
-
-  /* 2. So agora obtem a aninhada */
-  var nested = h.list[0];
-  if (!CONTROL) h.list = null;   /* no controle a lista fica viva */
-
-  /* 3. Espera a lista morrer */
-  for (var r2 = 0; r2 < 15 && h.wrList.deref() !== undefined; r2++) {
-    gc(); 
-    pressure(); 
-    await sleep(150);
-  }
-  log("lista morta: " + (h.wrList.deref() === undefined));
-
-  /* 4. Leituras. cssText nao passa pelo pai; parentRule passa. */
-  log("cssText: " + JSON.stringify(nested.cssText));
-  log("lendo parentRule" + (CONTROL ? " (controle)" : " (pai liberado: pode cair aqui)") + "...");
-  var p = nested.parentRule;
-  log("parentRule: " + (p === null ? "null" : (p && p.constructor ? p.constructor.name : "?") +
-      " cssText=" + JSON.stringify(p.cssText)));
-  log("FIM");
+    // Reassigning targetSlot tears down renderers; the composed-tree iterator visits otherSlot,
+    // re-enters assignedNodesForSlot, and may trigger a rehash that frees the bucket array.
+    targetSlot.assign(host.appendChild(document.createElement('span')));
+    host.remove();
 }
 
-main();
+// Each case uses its own shadow root (its own m_slots), and GC only nulls the ghost WeakPtr keys
+// without touching the operation counter, so building every case before a single GCController.collect()
+// is equivalent to collecting per case but avoids ~1000 separate full GCs.
+//
+// The reentrant rehash fires when the WeakHashMap operation counter crosses its amortized-cleanup
+// threshold, which is reset to 2 * table size after each cleanup. With ~ghosts entries in the table
+// that threshold sits near 2 * ghosts, so sweep a band of pump counts bracketing it.
+const cases = [];
+for (let ghosts = 20; ghosts <= 100; ghosts += 10)
+    for (let pumps = ghosts; pumps <= ghosts * 3; ++pumps)
+        cases.push(setup(ghosts, pumps));
+
+gc(); pressure(); await sleep(150);
+
+// One layout pass gives every host a renderer so tearDownRenderersAfterSlotChange traverses the
+// composed tree. Doing it once up front (rather than per case) avoids O(n^2) relayout, since each
+// host.remove() below would otherwise re-dirty the document for the next case's forced layout.
+document.body.offsetHeight;
+
+for (const testCase of cases)
+    trigger(testCase);
+
+document.body.textContent = 'This test passes if it does not crash.';
 </script>
 </body>
-</html>
