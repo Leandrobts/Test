@@ -1,35 +1,75 @@
 <!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>slotassign instrumentado</title>
+</head>
 <body>
+<pre id="log"></pre>
+<pre id="json"></pre>
 <script>
-async function fullgc(delayMs = 150) { 
-  function gc() {
-    function gcRec(n) {
-      if (n < 1) return {};
-      var temp = { i: "ab" + i + (i / 100000) };
-      temp += "foo";
-      gcRec(n - 1);
+(async function main () {
+  'use strict';
+
+  const logEl = document.getElementById('log');
+  const jsonEl = document.getElementById('json');
+  const out = [];
+  const T0 = performance.now();
+  function log (msg) {
+    out.push('[' + ((performance.now() - T0) / 1000).toFixed(2) + 's] ' + msg);
+    logEl.textContent = out.slice(-300).join('\n');
+  }
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const flush = () => sleep(0);
+  const HAS_WEAKREF = typeof WeakRef === 'function';
+  const median = arr => {
+    if (!arr.length) return 0;
+    const s = arr.slice().sort((a, b) => a - b);
+    return s[s.length >> 1];
+  };
+
+  // Checkpoint: se a página cair, a próxima abertura mostra o último caso iniciado.
+  const CKPT = 'slotassign_instr_ckpt';
+  try {
+    const prev = localStorage.getItem(CKPT);
+    if (prev) log('AVISO: execução anterior não terminou. Último caso iniciado: ' + prev);
+    localStorage.removeItem(CKPT);
+  } catch (e) { log('localStorage indisponível: ' + e); }
+  function ckpt (obj) {
+    try { localStorage.setItem(CKPT, JSON.stringify(obj)); } catch (e) {}
+  }
+
+  log('WeakRef disponível: ' + HAS_WEAKREF);
+
+  // Pressão de alocação para incentivar coleta de lixo (não força GC).
+  function pressure () {
+    const a = [];
+    for (let i = 0; i < 20000; i++) a.push({ n: i, s: 'x' + i });
+    for (let j = 0; j < 50; j++) a.push(new Float64Array(8192));
+    return a.length;
+  }
+
+  // Confirma coleta dos fantasmas via WeakRef, com polling.
+  async function collectGhosts (refs) {
+    if (!HAS_WEAKREF) {
+      for (let r = 0; r < 10; r++) { pressure(); await sleep(80); }
+      return { alive: -1, rounds: 10 };
     }
-    for (var i = 0; i < 10000; i++) gcRec(10);
+    let alive = refs.length, rounds = 0;
+    while (rounds < 25) {
+      pressure();
+      await sleep(80);
+      rounds++;
+      alive = 0;
+      for (let i = 0; i < refs.length; i++) if (refs[i].deref() !== undefined) alive++;
+      if (alive === 0) break;
+    }
+    return { alive, rounds };
   }
 
-  function sleep(ms) {
-    return new Promise(function (r) {
-      setTimeout(r, ms);
-    });
-  }
-
-  function pressure() {
-    var a = [];
-    for (var i = 0; i < 10000; i++) a.push({ n: i });
-    for (var j = 0; j < 100; j++) a.push(new Float64Array(1024));
-  }
-
-  gc();
-  pressure();
-  await sleep(delayMs);
-}
-
-function setup(ghosts, pumps) {
+  function setup (g, p, refs) {
     const host = document.body.appendChild(document.createElement('div'));
     const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
 
@@ -40,46 +80,132 @@ function setup(ghosts, pumps) {
     targetSlot.assign(childA);
     otherSlot.assign(childB);
 
-    // Insert and remove ghost slots so m_slots accumulates entries whose WeakPtr keys go null after GC.
-    for (let i = 0; i < ghosts; ++i)
-        shadowRoot.appendChild(document.createElement('slot')).remove();
+    for (let i = 0; i < g; i++) {
+      const ghost = shadowRoot.appendChild(document.createElement('slot'));
+      ghost.remove();
+      if (HAS_WEAKREF) refs.push(new WeakRef(ghost));
+    }
 
-    return { host, targetSlot, pumps };
-}
+    return { g, p, host, targetSlot, otherSlot, childA, childB, newSpan: null, tCount: 0, oCount: 0 };
+  }
 
-function trigger({ host, targetSlot, pumps }) {
-    // Advance the WeakHashMap operation counter toward its amortized-cleanup threshold.
-    for (let i = 0; i < pumps; ++i)
-        targetSlot.assignedNodes();
+  function attachCounters (c) {
+    c.targetSlot.addEventListener('slotchange', () => { c.tCount++; });
+    c.otherSlot.addEventListener('slotchange', () => { c.oCount++; });
+  }
 
-    // Reassigning targetSlot tears down renderers; the composed-tree iterator visits otherSlot,
-    // re-enters assignedNodesForSlot, and may trigger a rehash that frees the bucket array.
-    targetSlot.assign(host.appendChild(document.createElement('span')));
-    host.remove();
-}
+  // Checagem de consistência após o trigger (fora da janela).
+  function check (c) {
+    const problems = [];
+    const tn = c.targetSlot.assignedNodes() || [];
+    if (tn.length !== 1 || tn[0] !== c.newSpan) problems.push('targetNodes=' + tn.length);
+    const on = c.otherSlot.assignedNodes() || [];
+    if (on.length !== 1 || on[0] !== c.childB) problems.push('otherNodes=' + on.length);
+    if (c.childA.assignedSlot !== null) problems.push('childA_ainda_atribuido');
+    if (c.newSpan.assignedSlot !== c.targetSlot) problems.push('newSpan_slot_errado');
+    return problems;
+  }
 
-// Each case uses its own shadow root (its own m_slots), and GC only nulls the ghost WeakPtr keys
-// without touching the operation counter, so building every case before a single GCController.collect()
-// is equivalent to collecting per case but avoids ~1000 separate full GCs.
-//
-// The reentrant rehash fires when the WeakHashMap operation counter crosses its amortized-cleanup
-// threshold, which is reset to 2 * table size after each cleanup. With ~ghosts entries in the table
-// that threshold sits near 2 * ghosts, so sweep a band of pump counts bracketing it.
-const cases = [];
-for (let ghosts = 40; ghosts <= 140; ghosts += 10)
-    for (let pumps = ghosts; pumps <= ghosts * 3; ++pumps)
-        cases.push(setup(ghosts, pumps));
+  async function runCase (c) {
+    const rec = { g: c.g, p: c.p, err: null, problems: [], dtPump: 0, dtAssign: 0, tSc: -1, oSc: -1, outlier: false };
+    ckpt({ g: c.g, p: c.p });
+    try {
+      let t = performance.now();
+      for (let i = 0; i < c.p; i++) c.targetSlot.assignedNodes();
+      rec.dtPump = performance.now() - t;
 
-await fullgc();
+      c.newSpan = c.host.appendChild(document.createElement('span'));
+      t = performance.now();
+      c.targetSlot.assign(c.newSpan);
+      rec.dtAssign = performance.now() - t;
 
-// One layout pass gives every host a renderer so tearDownRenderersAfterSlotChange traverses the
-// composed tree. Doing it once up front (rather than per case) avoids O(n^2) relayout, since each
-// host.remove() below would otherwise re-dirty the document for the next case's forced layout.
-document.body.offsetHeight;
+      rec.problems = check(c);
+    } catch (e) {
+      rec.err = ((e && e.name) || 'Error') + ': ' + ((e && e.message) || String(e));
+    }
+    await flush();
+    rec.tSc = c.tCount;
+    rec.oSc = c.oCount;
+    try { c.host.remove(); } catch (e) { rec.err = rec.err || 'remove: ' + e; }
+    return rec;
+  }
 
-for (const testCase of cases)
-    trigger(testCase);
+  function isAnom (r) {
+    return !!(r.err || r.problems.length || r.tSc !== 1 || r.oSc !== 0 || r.outlier);
+  }
 
-document.body.textContent = 'This test passes if it does not crash.';
+  // ---- Execução em lotes por g ----
+  const GS = [];
+  for (let g = 40; g <= 140; g += 10) GS.push(g);
+  const results = [];
+
+  for (const g of GS) {
+    const refs = [];
+    const cases = [];
+
+    let t = performance.now();
+    for (let p = g; p <= 3 * g; p++) cases.push(setup(g, p, refs));
+    await flush();
+    for (const c of cases) attachCounters(c);
+    const tSetup = performance.now() - t;
+
+    t = performance.now();
+    const gcInfo = await collectGhosts(refs);
+    await flush();
+    const tGc = performance.now() - t;
+
+    t = performance.now();
+    document.body.offsetHeight;
+    const tLayout = performance.now() - t;
+
+    t = performance.now();
+    for (const c of cases) results.push(await runCase(c));
+    const tTrig = performance.now() - t;
+
+    const nErrLote = results.filter(r => r.g === g && r.err).length;
+    const nSc = results.filter(r => r.g === g && (r.tSc !== 1 || r.oSc !== 0)).length;
+    log(`g=${g} casos=${cases.length} setup=${tSetup.toFixed(0)}ms gc=${tGc.toFixed(0)}ms ` +
+        `fantasmas_vivos=${gcInfo.alive}/${refs.length} rodadas_gc=${gcInfo.rounds} ` +
+        `layout=${tLayout.toFixed(1)}ms trigger=${tTrig.toFixed(0)}ms ` +
+        `erros=${nErrLote} slotchange_anomalo=${nSc}`);
+  }
+
+  // ---- Outliers de dtAssign ----
+  const dts = results.map(r => r.dtAssign);
+  const med = median(dts);
+  const mad = median(dts.map(d => Math.abs(d - med)));
+  const thr = Math.max(med * 5, med + 3 * mad, 1);
+  for (const r of results) r.outlier = r.dtAssign > thr;
+
+  const anomalies = results.filter(isAnom);
+  const nErr = results.filter(r => r.err).length;
+  const nCons = results.filter(r => r.problems.length).length;
+  const nSc = results.filter(r => r.tSc !== 1 || r.oSc !== 0).length;
+  const nOut = results.filter(r => r.outlier).length;
+  log(`TOTAL casos=${results.length} erros=${nErr} inconsistentes=${nCons} ` +
+      `slotchange_anomalo=${nSc} outliers=${nOut} ` +
+      `dtAssign: mediana=${med.toFixed(3)}ms mad=${mad.toFixed(3)}ms limiar=${thr.toFixed(3)}ms`);
+
+  // ---- Anomalias por g, com correlação g/p ----
+  for (const g of GS) {
+    const list = results.filter(r => r.g === g && isAnom(r));
+    if (!list.length) { log(`g=${g}: sem anomalias`); continue; }
+    const desc = list.slice(0, 40).map(r =>
+      `p=${r.p}(p-g=${r.p - g})` +
+      (r.err ? ' ERR[' + r.err + ']' : '') +
+      (r.problems.length ? ' CONS[' + r.problems.join('|') + ']' : '') +
+      ((r.tSc !== 1) ? ' tSC=' + r.tSc : '') +
+      ((r.oSc !== 0) ? ' oSC=' + r.oSc : '') +
+      (r.outlier ? ' DT=' + r.dtAssign.toFixed(3) : '')
+    ).join('; ');
+    log(`g=${g}: ${list.length} anomalias -> ${desc}`);
+  }
+
+  jsonEl.textContent = JSON.stringify(anomalies.slice(0, 2000), null, 1);
+
+  try { localStorage.removeItem(CKPT); } catch (e) {}
+  log('FIM');
+})();
 </script>
 </body>
+</html>
