@@ -2,112 +2,102 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>Teste commit 34f6384 — coleta completa</title>
+<title>Teste commit 34f6384 — coleta completa escalada</title>
 </head>
 <body>
 <div>
-  <button onclick="run('orig')">0. ORIGINAL (2x gc, como antes)</button>
-  <button onclick="run('fullB')">B. 2x gc + pressao retida antes da coleta 2</button>
-  <button onclick="run('fullAB')">C. 2x gc + pressao retida antes das duas coletas</button>
+  <button onclick="run()">Rodar (ordem oficial, pressao retida crescente)</button>
 </div>
-<p>A pressao retida aloca objetos que ficam vivos ate o fim do teste. Isso cresce a geracao antiga e, na teoria, dispara uma coleta completa. Recarregue entre os botoes.</p>
+<p>Hipotese: a coleta completa limpa o conjunto de raizes opacas. A pressao retida cresce a cada rodada para forcar uma coleta completa. Recarregue antes de rodar.</p>
 <pre id="out"></pre>
-
-<iframe id="fr"></iframe>
 
 <script>
 var out = document.getElementById("out");
 function log(s) { out.textContent += s + "\n"; }
 
 function gc() {
-    function gcRec(n) {
-        if (n < 1)
-            return {};
-        var temp = { i: "ab" + i + (i / 100000) };
-        temp += "foo";
-        gcRec(n - 1);
-    }
-    for (var i = 0; i < 10000; i++)
-        gcRec(10);
+  function gcRec(n) {
+    if (n < 1) return {};
+    var temp = { i: "ab" + i + (i / 100000) };
+    temp += "foo";
+    gcRec(n - 1);
+  }
+  for (var i = 0; i < 10000; i++) gcRec(10);
 }
 
-/* Pressao retida: objetos que sobrevivem, empurrando a geracao antiga */
+function sleep(ms) {
+  return new Promise(function (r) { setTimeout(r, ms); });
+}
+
+/* Pressao retida: objetos que nunca sao soltos, para crescer o heap */
 var ballast = [];
 function retainedPressure(count) {
-    for (var i = 0; i < count; i++)
-        ballast.push({ a: i, b: "x" + i, c: [i, i + 1, i + 2] });
+  for (var i = 0; i < count; i++)
+    ballast.push({ a: i, b: "x" + i, c: [i, i + 1] });
 }
 
-function tick() {
-    return new Promise(function (resolve) { setTimeout(resolve, 0); });
+function classify(nested) {
+  var p;
+  try { p = nested.parentRule; }
+  catch (e) { return "CRASH ao ler parentRule: " + e; }
+  if (p === null) return "PASS: parentRule === null";
+  if (p === undefined) return "undefined";
+  var ct;
+  try { ct = p.cssText; }
+  catch (e2) { return "CRASH ao ler cssText: " + e2; }
+  return "FAIL: parentRule vivo (" + (p.constructor ? p.constructor.name : "?") +
+         "), cssText = " + JSON.stringify(String(ct).slice(0, 60));
 }
 
-function settle() {
-    return new Promise(function (resolve) { setTimeout(resolve, 300); });
-}
+async function run() {
+  out.textContent = "";
+  ballast = [];
+  log("=== ordem oficial, pressao retida crescente ===");
 
-var CFG = {
-    orig:  { pressBeforeGc1: false, pressBeforeGc2: false },
-    fullB: { pressBeforeGc1: false, pressBeforeGc2: true  },
-    fullAB:{ pressBeforeGc1: true,  pressBeforeGc2: true  }
-};
+  var style = document.createElement("style");
+  document.head.appendChild(style);
+  var sheet = style.sheet;
+  sheet.insertRule(".outer { color: red; & .nested { color: blue; } }", 0);
+  log("[1] regra inserida");
 
-async function run(name) {
-    out.textContent = "";
-    ballast = [];
-    log("=== variacao: " + name + " ===");
-    var cfg = CFG[name];
+  var list = sheet.cssRules[0].cssRules;
+  var listWR = new WeakRef(list);
+  log("[2] lista obtida, length = " + list.length);
 
-    try {
-        var frame = document.getElementById("fr");
-        var doc = frame.contentDocument;
+  sheet.deleteRule(0);
+  log("[3] deleteRule(0)");
+  await sleep(50);
 
-        const style = doc.createElement("style");
-        doc.head.appendChild(style);
-        const sheet = style.sheet;
+  gc(); await sleep(150);
+  log("[4] gc() 1. lista viva? " + (listWR.deref() !== undefined));
 
-        sheet.insertRule(".outer { color: red; & .nested { color: blue; } }", 0);
-        log("[1] regra inserida. cssRules.length = " + sheet.cssRules.length);
+  var nested = list[0];
+  list = null;
+  log("[5] nested obtido depois do gc1; lista solta");
 
-        let nestedRules = sheet.cssRules[0].cssRules;
-        const wrList = new WeakRef(nestedRules);
-        log("[2] lista obtida. length = " + nestedRules.length);
-
-        sheet.deleteRule(0);
-        log("[3] deleteRule(0). cssRules.length = " + sheet.cssRules.length);
-
-        await tick();
-        if (cfg.pressBeforeGc1) { retainedPressure(300000); log("[3b] pressao retida: " + ballast.length); }
-
-        gc();
-        await settle();
-        log("[4] gc() 1. lista viva? " + (wrList.deref() !== undefined));
-
-        const nested = nestedRules[0];
-        nestedRules = null;
-        await tick();
-        log("[5] nested obtido e lista solta");
-
-        if (cfg.pressBeforeGc2) { retainedPressure(300000); log("[5b] pressao retida: " + ballast.length); }
-
-        gc();
-        await settle();
-        log("[6] gc() 2. lista morreu? " + (wrList.deref() === undefined));
-
-        await tick();
-        log("[7] lendo parentRule...");
-        const p = nested.parentRule;
-        if (p === null) {
-            log("PASS");
-        } else {
-            let ct;
-            try { ct = p.cssText; } catch (e) { ct = "EXCECAO em cssText: " + e; }
-            log("FAIL: parentRule is " + (p && p.constructor ? p.constructor.name : p) +
-                " | cssText = " + JSON.stringify(String(ct).slice(0, 80)));
-        }
-    } catch (err) {
-        log("EXCECAO: " + err);
+  /* Rodadas com pressao retida crescente, ate a lista morrer */
+  var morreu = -1;
+  for (var r = 0; r < 40; r++) {
+    retainedPressure(100000);
+    log("[round " + r + "] ballast = " + ballast.length + ". gc() iniciando");
+    gc();
+    await sleep(200);
+    var viva = listWR.deref() !== undefined;
+    log("[round " + r + "] lista viva? " + viva);
+    if (!viva) {
+      morreu = r;
+      log("lista MORREU na rodada " + r);
+      break;
     }
+  }
+
+  if (morreu < 0) {
+    log("lista ainda viva apos 40 rodadas de pressao retida");
+  }
+
+  log("[7] lendo parentRule...");
+  log("RESULTADO: " + classify(nested));
+  log("FIM");
 }
 </script>
 </body>
