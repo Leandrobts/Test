@@ -1,8 +1,21 @@
 <!DOCTYPE html>
 <html>
+<head>
+<meta charset="utf-8">
+<title>Teste commit 34f6384 — ordem oficial com rodadas</title>
+</head>
 <body>
-<pre id="log"></pre>
+<div>
+  <button onclick="run('A')">A. CONTROLE: nested criado antes do gc (outer wrapper vivo)</button>
+  <button onclick="run('B')">B. ORDEM OFICIAL: nested depois do gc1, rodadas ate a lista morrer</button>
+</div>
+<p>Recarregue entre os botoes. Os dois usam a pagina principal.</p>
+<pre id="out"></pre>
+
 <script>
+var out = document.getElementById("out");
+function log(s) { out.textContent += s + "\n"; }
+
 function gc() {
   function gcRec(n) {
     if (n < 1) return {};
@@ -13,145 +26,101 @@ function gc() {
   for (var i = 0; i < 10000; i++) gcRec(10);
 }
 
-function log(s) {
-  document.getElementById("log").textContent += s + "\n";
-}
-
 function sleep(ms) {
   return new Promise(function (r) { setTimeout(r, ms); });
 }
 
-// Pressão de alocação para disparar lazy sweeper (como o comentário do commit descreve)
+/* Pressao de alocacao: dispara coletas e sweeps pendentes */
 function allocPressure() {
   var a = [];
-  for (var i = 0; i < 50000; i++) a.push({ n: i, s: "x" + i });
-  for (var j = 0; j < 200; j++) a.push(new Float64Array(1024));
-  return a.length;
+  for (var i = 0; i < 30000; i++) a.push({ n: i });
+  for (var j = 0; j < 100; j++) a.push(new Float64Array(1024));
 }
 
-async function waitUntilDead(wr, label, maxRounds) {
+/* Roda gc + alocacao ate o WeakRef ficar vazio ou estourar o limite */
+async function roundsUntilDead(wr, label, maxRounds) {
   for (var r = 0; r < maxRounds; r++) {
     gc();
     allocPressure();
-    await sleep(100);
+    await sleep(150);
     if (wr.deref() === undefined) {
-      log(label + " MORREU na rodada " + r);
+      log(label + " morreu na rodada " + r);
       return true;
     }
   }
-  log(label + " AINDA VIVA apos " + maxRounds + " rodadas");
+  log(label + " ainda viva apos " + maxRounds + " rodadas");
   return false;
 }
 
-async function run() {
-  log("=== FASE 0: canario JS puro ===");
-  var canary = { x: 1 };
-  var wr0 = new WeakRef(canary);
-  canary = null;
-  await waitUntilDead(wr0, "canario", 20);
-
-  log("\n=== FASE 1: CSSRuleList SEM nesting ===");
-  (function () {
-    var style = document.createElement("style");
-    document.head.appendChild(style);
-    var sheet = style.sheet;
-    sheet.insertRule(".a { color: red; }", 0);
-    var list = sheet.cssRules;          // StyleSheetCSSRuleList
-    var wrList = new WeakRef(list);
-    sheet.deleteRule(0);
-    list = null;
-    sheet = null;
-    style.remove();
-    style = null;
-    return wrList;
-  })();
-  // wrList so existe no retorno — recriamos o fluxo de forma isolada:
-  var style1 = document.createElement("style");
-  document.head.appendChild(style1);
-  var sheet1 = style1.sheet;
-  sheet1.insertRule(".a { color: red; }", 0);
-  var list1 = sheet1.cssRules;
-  var wrList1 = new WeakRef(list1);
-  sheet1.deleteRule(0);
-  list1 = null;
-  sheet1 = null;
-  style1.remove();
-  style1 = null;
-  await waitUntilDead(wrList1, "lista-sem-nesting", 25);
-
-  log("\n=== FASE 2: sequencia oficial + nesting ===");
-  var style2 = document.createElement("style");
-  document.head.appendChild(style2);
-  var sheet2 = style2.sheet;
-  sheet2.insertRule(".outer { color: red; & .nested { color: blue; } }", 0);
-
-  var nestedRules = sheet2.cssRules[0].cssRules; // LiveCSSRuleList
-  var wrList2 = new WeakRef(nestedRules);
-  var wrOuter = null;
-
-  // opcional: WeakRef no outer antes do delete
-  var outerRule = sheet2.cssRules[0];
-  wrOuter = new WeakRef(outerRule);
-  outerRule = null;
-
-  sheet2.deleteRule(0);
-
-  // primeira coleta (lista ainda segura o outer)
-  gc();
-  allocPressure();
-  await sleep(200);
-
-  // pega nested e SOLTA a lista
-  var nested = nestedRules[0];
-  nestedRules = null;
-
-  // remove tudo que possa reter sheet/style
-  sheet2 = null;
-  style2.remove();
-  style2 = null;
-
-  log("lista viva logo apos null? " + (wrList2.deref() !== undefined));
-  log("outer vivo logo apos null? " + (wrOuter && wrOuter.deref() !== undefined));
-
-  var listDied = await waitUntilDead(wrList2, "lista-nesting", 40);
-
-  if (wrOuter) {
-    log("outer vivo apos tentativa? " + (wrOuter.deref() !== undefined));
-  }
-
-  log("\n=== leitura parentRule ===");
-  try {
-    var pr = nested.parentRule;
-    if (pr === null) {
-      log("parentRule === null (outer morreu e pointer limpo)");
-    } else {
-      log("parentRule AINDA VIVO: " + (pr.cssText || pr));
-    }
-  } catch (e) {
-    log("EXCEPTION ao ler parentRule: " + e);
-  }
-
-  // ultima chance: so alocacao, sem gc(), como o comentario do commit
-  log("\n=== so alocacao (lazy sweep) ===");
-  for (var k = 0; k < 10; k++) {
-    allocPressure();
-    await sleep(300);
-    log("round " + k +
-        " lista=" + (wrList2.deref() !== undefined) +
-        " outer=" + (wrOuter && wrOuter.deref() !== undefined));
-  }
-
-  try {
-    var pr2 = nested.parentRule;
-    log("parentRule final: " + (pr2 === null ? "null" : (pr2.cssText || "objeto")));
-  } catch (e) {
-    log("EXCEPTION final: " + e);
-  }
-
-  log("\nFIM");
+function classify(nested) {
+  var p;
+  try { p = nested.parentRule; }
+  catch (e) { return "CRASH ao ler parentRule: " + e; }
+  if (p === null) return "PASS: parentRule === null";
+  if (p === undefined) return "undefined";
+  var ct;
+  try { ct = p.cssText; }
+  catch (e2) { return "CRASH ao ler cssText: " + e2; }
+  return "FAIL: parentRule vivo (" + (p.constructor ? p.constructor.name : "?") +
+         "), cssText = " + JSON.stringify(String(ct).slice(0, 60));
 }
 
-run();
+async function run(name) {
+  out.textContent = "";
+  log("=== variacao " + name + " ===");
+
+  var style = document.createElement("style");
+  document.head.appendChild(style);
+  var sheet = style.sheet;
+  sheet.insertRule(".outer { color: red; & .nested { color: blue; } }", 0);
+  log("[1] regra inserida. cssRules.length = " + sheet.cssRules.length);
+
+  var nested = null;
+  var listWR;
+
+  if (name === "A") {
+    /* CONTROLE: mesmo codigo do teste paralelo */
+    nested = sheet.cssRules[0].cssRules[0];
+    listWR = new WeakRef(sheet.cssRules[0].cssRules);
+    log("[2] nested criado com o outer vivo");
+    sheet.deleteRule(0);
+    await sleep(50);
+    gc(); allocPressure(); await sleep(150);
+    gc(); allocPressure(); await sleep(150);
+    log("[3] 2 rodadas feitas. lista viva? " + (listWR.deref() !== undefined));
+  } else {
+    /* ORDEM OFICIAL: a lista fica so na variavel ate o nested ser obtido */
+    var list = sheet.cssRules[0].cssRules;
+    listWR = new WeakRef(list);
+    log("[2] lista obtida, length = " + list.length);
+    sheet.deleteRule(0);
+    log("[3] deleteRule(0). cssRules.length = " + sheet.cssRules.length);
+    await sleep(50);
+
+    gc(); allocPressure(); await sleep(150);
+    log("[4] gc() 1. lista viva? " + (listWR.deref() !== undefined));
+
+    nested = list[0];
+    list = null;
+    log("[5] nested obtido depois do gc1; lista solta");
+  }
+
+  /* Rodadas ate a lista morrer */
+  await roundsUntilDead(listWR, "lista", 60);
+
+  /* Leitura do parentRule: com o fix, null; sem o fix, leitura pendurada */
+  log("[7] lendo parentRule...");
+  log("RESULTADO: " + classify(nested));
+
+  /* Stress: mais leituras com alocacao entre elas */
+  for (var k = 0; k < 10; k++) {
+    allocPressure();
+    await sleep(200);
+    log("round " + k + ": " + classify(nested));
+  }
+
+  log("FIM");
+}
 </script>
 </body>
 </html>
