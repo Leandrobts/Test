@@ -2,7 +2,7 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<title>0bab5af - teste principal com gating de coleta (v8)</title>
+<title>0bab5af - teste combinado (v9)</title>
 <style>
   body { font-family: sans-serif; margin: 12px; }
   button { font-size: 15px; margin: 3px 0; padding: 7px 9px; display: block; width: 100%; text-align: left; }
@@ -12,7 +12,7 @@
 </style>
 </head>
 <body>
-<h3>0bab5af - teste principal com gating de coleta (v8)</h3>
+<h3>0bab5af - teste combinado (v9)</h3>
 <p>Um teste por carregamento da página. Depois de cada teste, recarregue a página antes de rodar outro.</p>
 <div id="status"></div>
 <div id="buttons"></div>
@@ -57,11 +57,20 @@ function gc() {
         gcRec(10);
 }
 
+// Pressão de alocação: a mesma usada no teste que coletou os fantasmas.
+function pressure() {
+    const a = [];
+    for (let i = 0; i < 10000; i++)
+        a.push({ n: i });
+    for (let j = 0; j < 100; j++)
+        a.push(new Float64Array(1024));
+}
+
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-const MAX_ROUNDS = 25;     // rodadas máximas de coleta
-const ROUND_MS = 150;      // espaçamento entre rodadas de coleta
+const MAX_ROUNDS = 40;     // rodadas máximas de coleta
+const ROUND_MS = 500;      // espaçamento entre rodadas (150 ms era curto demais)
 
 // Intervalo inclusivo [a, b].
 function range(a, b) {
@@ -86,7 +95,9 @@ function isDead(ref) {
 }
 
 // ------------------------------------------------------------------
-// Construção de um caso. Guarda os canários (primeiro e último fantasma).
+// Construção de um caso.
+// Fantasmas SEM assignedNodes(): uma operação no WeakHashMap por fantasma,
+// igual ao setup usado na calibração da janela.
 // ------------------------------------------------------------------
 function setup(ghosts, pumps, kind) {
     const host = document.body.appendChild(document.createElement('div'));
@@ -145,22 +156,22 @@ async function runVariant(v) {
         cases.push(setup(0, 0, 'positive'));
 
     const ghostCases = cases.filter(c => c.counter.kind === 'ghost');
+    const allDead = () => ghostCases.every(c => isDead(c.first) && isDead(c.last));
 
-    // Rodadas de coleta: para quando todos os canários dos casos com fantasmas morrerem.
+    // Rodadas de coleta: gc() + pressão + espera de 500 ms, até todos os canários morrerem.
     let rounds = 0;
-    for (; rounds < MAX_ROUNDS; ++rounds) {
+    while (rounds < MAX_ROUNDS && !allDead()) {
+        rounds++;
         gc();
+        pressure();
         await sleep(ROUND_MS);
-        if (ghostCases.every(c => isDead(c.first) && isDead(c.last)))
-            break;
     }
-    rounds = Math.min(rounds + 1, MAX_ROUNDS);
 
     // Gating: só dispara casos cujos dois canários morreram.
     const ready = cases.filter(c => c.counter.kind === 'positive' ||
                                     (isDead(c.first) && isDead(c.last)));
-    const skipped = cases.filter(c => !ready.includes(c));
-    const readyGhost = ready.filter(c => c.counter.kind === 'ghost');
+    const readySet = new Set(ready);
+    const skippedCount = ghostCases.filter(c => !readySet.has(c)).length;
 
     const firstDead = ghostCases.filter(c => isDead(c.first)).length;
     const lastDead = ghostCases.filter(c => isDead(c.last)).length;
@@ -178,27 +189,27 @@ async function runVariant(v) {
 
     const positiveReady = ready.filter(c => c.counter.kind === 'positive');
     const positiveOk = positiveReady.filter(c => c.counter.events === 1).length;
+    const readyGhost = ready.filter(c => c.counter.kind === 'ghost');
     const readyFired = readyGhost.filter(c => c.counter.events > 0);
 
-    // Agrupa por g; cada p mostra + (evento), - (sem evento), x (pulado).
+    // Agrupa por g. + = evento, - = sem evento, x = pulado (canário vivo).
     const groups = new Map();
     for (const c of ghostCases) {
-        const key = c.counter.ghosts;
-        if (!groups.has(key))
-            groups.set(key, []);
-        groups.get(key).push(c);
+        const k = c.counter.ghosts;
+        if (!groups.has(k))
+            groups.set(k, []);
+        groups.get(k).push(c);
     }
 
     const lines = [];
     const candidates = [];
     for (const [g, arr] of groups) {
         arr.sort((a, b) => a.counter.pumps - b.counter.pumps);
+        const s = windowStart(g);
         const parts = arr.map(c => {
-            const isReady = ready.includes(c);
-            if (!isReady)
+            if (!readySet.has(c))
                 return `p${c.counter.pumps}x`;
             const fired = c.counter.events > 0;
-            const s = windowStart(g);
             const inW = c.counter.pumps >= s && c.counter.pumps <= s + 3;
             if (inW && !fired)
                 candidates.push(`g=${g} p=${c.counter.pumps}: janela sem evento`);
@@ -215,12 +226,12 @@ async function runVariant(v) {
     return [
         `Teste: ${v.label}`,
         `Casos: ${cases.length}; tempo: ${Math.round(performance.now() - t0)} ms`,
-        `Rodadas de coleta usadas: ${rounds}/${MAX_ROUNDS} (espaçamento ${ROUND_MS} ms)`,
+        `Rodadas de coleta: ${rounds}/${MAX_ROUNDS} (espaçamento ${ROUND_MS} ms)`,
         `Canários DOM mortos: primeiro ${firstDead}/${ghostCases.length}; último ${lastDead}/${ghostCases.length}`,
-        `Casos disparados (canários mortos): ${readyGhost.length}; pulados: ${skipped.length - positiveReady.length + (positiveReady.length ? 0 : 0)}`,
+        `Casos disparados (canários mortos): ${readyGhost.length}; pulados: ${skippedCount}`,
         `Controle positivo (nó novo, esperado 1 cada): ${positiveOk}/${positiveReady.length}`,
         `Casos disparados com slotchange espúrio: ${readyFired.length}`,
-        'Resultado por g; + = evento, - = sem evento, x = pulado (canário vivo):',
+        'Resultado por g; + = evento, - = sem evento, x = pulado:',
         ...lines,
         `Candidatas: ${candidates.length ? candidates.length : 'nenhuma'}`,
         ...candidates.map(s => `  ${s}`),
@@ -231,48 +242,48 @@ async function runVariant(v) {
 }
 
 // ------------------------------------------------------------------
-// Variantes. Todas usam o gating.
+// Variantes. Todas usam o gating e o setup calibrado.
 // ------------------------------------------------------------------
 const VARIANTS = [
     {
         id: 'main',
-        label: '1. Teste principal: g=20..100, banda g-18..g-11, com gating',
+        label: '1. Teste principal: g=20..100, banda g-18..g-11',
         gs: GHOSTS_STD,
         pumpsFor: g => range(g - 18, g - 11),
     },
     {
         id: 'g300',
-        label: '2. g=300, janela prevista, com gating',
+        label: '2. g=300, janela prevista',
         gs: [300],
         pumpsFor: g => range(windowStart(g), windowStart(g) + 3),
     },
     {
         id: 'g400',
-        label: '3. g=400, janela prevista, com gating',
+        label: '3. g=400, janela prevista',
         gs: [400],
         pumpsFor: g => range(windowStart(g), windowStart(g) + 3),
     },
     {
         id: 'g600',
-        label: '4. g=600, janela prevista, com gating',
+        label: '4. g=600, janela prevista',
         gs: [600],
         pumpsFor: g => range(windowStart(g), windowStart(g) + 3),
     },
     {
         id: 'g800',
-        label: '5. g=800, janela prevista, com gating',
+        label: '5. g=800, janela prevista',
         gs: [800],
         pumpsFor: g => range(windowStart(g), windowStart(g) + 3),
     },
     {
         id: 'g1000',
-        label: '6. g=1000, janela prevista, com gating',
+        label: '6. g=1000, janela prevista',
         gs: [1000],
         pumpsFor: g => range(windowStart(g), windowStart(g) + 3),
     },
     {
         id: 'neg300',
-        label: '7. Controle negativo: g=300, p=270..300, com gating',
+        label: '7. Controle negativo: g=300, p=270..300',
         gs: [300],
         pumpsFor: () => range(270, 300),
     },
