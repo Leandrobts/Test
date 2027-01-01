@@ -1,19 +1,12 @@
 <!DOCTYPE html>
 <html>
-<head>
-<meta charset="utf-8">
-<title>Teste — localizar o crash</title>
-</head>
 <body>
-<div>
-  <button onclick="run()">Rodar</button>
-</div>
-<p>Registra cada passo antes de executa-lo. A ultima linha do log mostra onde parou.</p>
 <pre id="out"></pre>
-
 <script>
+
 var out = document.getElementById("out");
 function log(s) { out.textContent += s + "\n"; }
+var CONTROL = location.hash === "#control";
 
 function gc() {
   function gcRec(n) {
@@ -25,90 +18,58 @@ function gc() {
   for (var i = 0; i < 10000; i++) gcRec(10);
 }
 
-function sleep(ms) {
-  return new Promise(function (r) { setTimeout(r, ms); });
-}
+function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
-function allocPressure() {
+function pressure() {
   var a = [];
   for (var i = 0; i < 30000; i++) a.push({ n: i });
   for (var j = 0; j < 100; j++) a.push(new Float64Array(1024));
 }
 
-function grabList(sheet) {
+/* A externa e seu wrapper so existem dentro desta funcao. */
+function build(sheet) {
   var outer = sheet.cssRules[0];
   var wrOuter = new WeakRef(outer);
-  var l = outer.cssRules;
-  var wrList = new WeakRef(l);
-  return { list: l, wrOuter: wrOuter, wrList: wrList };
+  var list = outer.cssRules;
+  var wrList = new WeakRef(list);
+  return { list: list, wrOuter: wrOuter, wrList: wrList };
 }
 
-/* Le parentRule e cssText, registrando o resultado */
-function readParent(nested, label) {
-  log("[" + label + "] lendo parentRule...");
-  var p;
-  try { p = nested.parentRule; }
-  catch (e) { log("[" + label + "] CRASH ao ler parentRule: " + e); return; }
-  if (p === null) { log("[" + label + "] parentRule === null"); return; }
-  if (p === undefined) { log("[" + label + "] undefined"); return; }
-  log("[" + label + "] parentRule tipo: " + (p.constructor ? p.constructor.name : "?"));
-  var ct;
-  try { ct = p.cssText; } catch (e2) { log("[" + label + "] CRASH ao ler cssText: " + e2); return; }
-  log("[" + label + "] cssText = " + JSON.stringify(String(ct).slice(0, 60)));
-}
-
-async function run() {
-  out.textContent = "";
-  log("=== localizar crash ===");
-
+async function main() {
   var style = document.createElement("style");
   document.head.appendChild(style);
   var sheet = style.sheet;
   sheet.insertRule(".outer { color: red; & .nested { color: blue; } }", 0);
-  log("[1] regra inserida");
 
-  var h = grabList(sheet);
+  var h = build(sheet);
   sheet.deleteRule(0);
-  log("[2] deleteRule(0)");
-  await sleep(50);
 
-  /* Fase 1: espera o wrapper da externa morrer */
-  var outerDied = -1;
-  for (var r = 0; r < 40; r++) {
-    log("[fase1 round " + r + "] antes do gc()");
-    gc(); allocPressure(); await sleep(150);
-    if (h.wrOuter.deref() === undefined) { outerDied = r; break; }
+  /* 1. Espera o wrapper da externa morrer */
+  for (var r = 0; r < 15 && h.wrOuter.deref() !== undefined; r++) {
+    gc(); pressure(); await sleep(50);
   }
-  if (outerDied < 0) { log("wrapper da externa nao morreu"); return; }
-  log("wrapper da externa MORREU na rodada " + outerDied);
+  log("wrapper da externa morto: " + (h.wrOuter.deref() === undefined));
 
-  /* Fase 2: obtem a aninhada e solta a lista.
-     Leitura A: lista ainda viva, nenhum gc() desde a morte do wrapper. */
-  log("[fase2] obtendo nested (lista ainda viva)");
+  /* 2. So agora obtem a aninhada */
   var nested = h.list[0];
-  log("[fase2] nested obtido");
-  readParent(nested, "leitura-A");
+  if (!CONTROL) h.list = null;   /* no controle a lista fica viva */
 
-  h.list = null;
-  log("[fase2] lista solta");
-
-  /* Fase 3: espera a lista morrer, registrando antes e depois de cada gc() */
-  var listDied = -1;
-  for (var r2 = 0; r2 < 60; r2++) {
-    log("[fase3 round " + r2 + "] antes do gc()");
-    gc();
-    log("[fase3 round " + r2 + "] depois do gc()");
-    await sleep(150);
-    allocPressure();
-    await sleep(100);
-    if (h.wrList.deref() === undefined) { listDied = r2; break; }
+  /* 3. Espera a lista morrer */
+  for (var r2 = 0; r2 < 80 && h.wrList.deref() !== undefined; r2++) {
+    gc(); pressure(); await sleep(150);
   }
-  if (listDied >= 0) log("lista MORREU na rodada " + listDied);
-  else log("lista ainda viva apos 60 rodadas");
+  log("lista morta: " + (h.wrList.deref() === undefined));
 
-  readParent(nested, "leitura-B");
+  /* 4. Leituras. cssText nao passa pelo pai; parentRule passa. */
+  log("cssText: " + JSON.stringify(nested.cssText));
+  log("lendo parentRule" + (CONTROL ? " (controle)" : " (pai liberado: pode cair aqui)") + "...");
+  var p = nested.parentRule;
+  log("parentRule: " + (p === null ? "null" : (p && p.constructor ? p.constructor.name : "?") +
+      " cssText=" + JSON.stringify(p.cssText)));
   log("FIM");
 }
+
+main();
 </script>
 </body>
 </html>
