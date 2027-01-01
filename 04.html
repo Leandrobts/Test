@@ -1,11 +1,19 @@
 <!DOCTYPE html>
 <html>
+<head>
+<meta charset="utf-8">
+<title>Teste — aninhada obtida so depois que o wrapper da externa morre</title>
+</head>
 <body>
-<pre id="log"></pre>
+<div>
+  <button onclick="run()">Rodar</button>
+</div>
+<p>Fase 1: espera o wrapper da externa morrer. Fase 2: so entao obtem a aninhada e solta a lista. Fase 3: espera a lista morrer e le o parentRule.</p>
+<pre id="out"></pre>
+
 <script>
-function log(s) {
-  document.getElementById("log").textContent += s + "\n";
-}
+var out = document.getElementById("out");
+function log(s) { out.textContent += s + "\n"; }
 
 function gc() {
   function gcRec(n) {
@@ -23,81 +31,78 @@ function sleep(ms) {
 
 function allocPressure() {
   var a = [];
-  for (var i = 0; i < 40000; i++) a.push({ n: i, s: "x" + i });
-  for (var j = 0; j < 150; j++) a.push(new Float64Array(1024));
+  for (var i = 0; i < 30000; i++) a.push({ n: i });
+  for (var j = 0; j < 100; j++) a.push(new Float64Array(1024));
+}
+
+/* So a lista sai daqui. O wrapper da externa nao fica em nenhuma variavel. */
+function grabList(sheet) {
+  var outer = sheet.cssRules[0];
+  var wrOuter = new WeakRef(outer);
+  var l = outer.cssRules;
+  var wrList = new WeakRef(l);
+  return { list: l, wrOuter: wrOuter, wrList: wrList };
 }
 
 async function run() {
-  log("=== so nested, sem outer em JS ===");
+  out.textContent = "";
+  log("=== ordem: externa morre antes da aninhada existir ===");
 
-  var iframe = document.createElement("iframe");
-  iframe.style.display = "none";
-  document.body.appendChild(iframe);
+  var style = document.createElement("style");
+  document.head.appendChild(style);
+  var sheet = style.sheet;
+  sheet.insertRule(".outer { color: red; & .nested { color: blue; } }", 0);
+  log("[1] regra inserida");
 
-  var idoc = iframe.contentDocument;
-  var style = idoc.createElement("style");
-  idoc.head.appendChild(style);
+  var h = grabList(sheet);
+  sheet.deleteRule(0);
+  log("[2] lista obtida (externa criada dentro de grabList). deleteRule(0)");
+  await sleep(50);
 
-  // UMA expressao: nested sobe para a pagina principal
-  // Nao guardamos sheet, outer, nem lista em variavel
-  var nested = (function (sheet) {
-    sheet.insertRule(".outer { color: red; & .nested { color: blue; } }", 0);
-    var n = sheet.cssRules[0].cssRules[0];
-    sheet.deleteRule(0);
-    return n;
-  })(style.sheet);
-
-  log("nested: " + (nested && nested.cssText));
-
-  // destroi tudo do iframe; nested fica so na pagina principal
-  style = null;
-  idoc = null;
-  iframe.remove();
-  iframe = null;
-
-  // pressão + ociosidade
-  for (var r = 0; r < 40; r++) {
-    gc();
-    allocPressure();
-    await sleep(80);
+  /* Fase 1: espera o wrapper da externa morrer */
+  var outerDied = -1;
+  for (var r = 0; r < 15; r++) {
+    gc(); allocPressure(); await sleep(150);
+    var oAlive = h.wrOuter.deref() !== undefined;
+    log("[fase1 round " + r + "] externa viva=" + oAlive);
+    if (!oAlive) { outerDied = r; break; }
   }
-
-  log("\n=== parentRule apos teardown ===");
-  try {
-    var pr = nested.parentRule;
-    if (pr === null) {
-      log("parentRule === null");
-    } else {
-      log("tipo: " + (pr.constructor && pr.constructor.name));
-      // cssText pode crashar se outer ja foi liberado (UAF)
-      log("cssText: " + pr.cssText);
-    }
-  } catch (e) {
-    log("EXCEPTION: " + e);
+  if (outerDied < 0) {
+    log("wrapper da externa NAO morreu em 40 rodadas. ordem nao atingida");
+    log("FIM");
+    return;
   }
+  log("wrapper da externa morreu na rodada " + outerDied);
 
-  log("\n=== stress (so alocacao) ===");
-  for (var k = 0; k < 20; k++) {
-    allocPressure();
-    await sleep(150);
-    try {
-      var pr2 = nested.parentRule;
-      if (pr2 === null) {
-        log("r" + k + ": null");
-      } else {
-        var t = pr2.cssText;
-        log("r" + k + ": vivo len=" + (t ? t.length : -1));
-      }
-    } catch (e) {
-      log("r" + k + ": EXCEPTION " + e);
-      break;
-    }
+  /* Fase 2: so agora obtem a aninhada, e solta a lista */
+  var nested = h.list[0];
+  h.list = null;
+  log("[fase2] aninhada obtida; lista solta");
+
+  /* Fase 3: espera a lista morrer */
+  var listDied = -1;
+  for (var r2 = 0; r2 < 60; r2++) {
+    gc(); allocPressure(); await sleep(150);
+    var lAlive = h.wrList.deref() !== undefined;
+    log("[fase3 round " + r2 + "] lista viva=" + lAlive);
+    if (!lAlive) { listDied = r2; break; }
   }
+  if (listDied >= 0) log("lista MORREU na rodada " + listDied);
+  else log("lista ainda viva apos 60 rodadas");
 
-  log("\nFIM");
+  /* Leitura: com o bug, a externa C++ foi liberada e parentRule le memoria liberada */
+  log("[7] lendo parentRule...");
+  var p;
+  try { p = nested.parentRule; }
+  catch (e) { log("CRASH ao ler parentRule: " + e); p = undefined; }
+  if (p === null) log("PASS: parentRule === null");
+  else if (p !== undefined) {
+    var ct;
+    try { ct = p.cssText; } catch (e2) { ct = "CRASH: " + e2; }
+    log("FAIL: parentRule vivo, cssText = " + JSON.stringify(String(ct).slice(0, 60)));
+  }
+  log("FIM");
 }
-
-run();
 </script>
 </body>
 </html>
