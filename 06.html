@@ -1,114 +1,118 @@
 <!DOCTYPE html>
 <html>
-<head>
-<meta charset="utf-8">
-<title>Teste commit 34f6384 — variacoes v2</title>
-</head>
 <body>
-<div>
-  <button onclick="run('orig')">1. ORIGINAL</button>
-  <button onclick="run('twoNested')">2. Dois nested irmaos, le o .b</button>
-  <button onclick="run('deepNested')">3. Nested de 2 niveis, le o .mid</button>
-  <button onclick="run('prefixRule')">4. Regra antes, outer no indice 1</button>
-  <button onclick="run('media')">5. CONTROLE: @media</button>
-  <button onclick="run('wait')">6. ORIGINAL com 1s de espera</button>
-  <button onclick="run('alloc')">7. ORIGINAL + alocacao antes da leitura (sem gc extra)</button>
-</div>
-<p>Recarregue a pagina entre os botoes para que cada variacao rode isolada.</p>
-<pre id="out"></pre>
-
+<pre id="log"></pre>
 <script>
-var out = document.getElementById("out");
-function log(s) { out.textContent += s + "\n"; }
+function log(s) {
+  document.getElementById("log").textContent += s + "\n";
+}
 
 function gc() {
-    function gcRec(n) {
-        if (n < 1)
-            return {};
-        var temp = { i: "ab" + i + (i / 100000) };
-        temp += "foo";
-        gcRec(n - 1);
+  function gcRec(n) {
+    if (n < 1) return {};
+    var temp = { i: "ab" + i + (i / 100000) };
+    temp += "foo";
+    gcRec(n - 1);
+  }
+  for (var i = 0; i < 10000; i++) gcRec(10);
+}
+
+function sleep(ms) {
+  return new Promise(function (r) { setTimeout(r, ms); });
+}
+
+function allocPressure() {
+  var a = [];
+  for (var i = 0; i < 30000; i++) a.push({ n: i });
+  for (var j = 0; j < 100; j++) a.push(new Float64Array(1024));
+}
+
+async function run() {
+  log("=== iframe teardown ===");
+
+  var iframe = document.createElement("iframe");
+  iframe.style.display = "none";
+  document.body.appendChild(iframe);
+
+  var idoc = iframe.contentDocument;
+  var style = idoc.createElement("style");
+  idoc.head.appendChild(style);
+  var sheet = style.sheet;
+
+  sheet.insertRule(".outer { color: red; & .nested { color: blue; } }", 0);
+
+  // nested fica na página PRINCIPAL; outer/lista ficam no iframe
+  var nested = sheet.cssRules[0].cssRules[0];
+  var listWR = new WeakRef(sheet.cssRules[0].cssRules);
+  var outerWR = new WeakRef(sheet.cssRules[0]);
+
+  log("nested ok: " + (nested && nested.cssText));
+  log("antes: lista=" + (listWR.deref() !== undefined) +
+      " outer=" + (outerWR.deref() !== undefined));
+
+  // remove a regra e depois DESTROI o document do iframe
+  sheet.deleteRule(0);
+  sheet = null;
+  style = null;
+  idoc = null;
+
+  iframe.remove();
+  iframe = null;
+
+  // dá tempo ao teardown + GC
+  for (var r = 0; r < 30; r++) {
+    gc();
+    allocPressure();
+    await sleep(100);
+    var listAlive = listWR.deref() !== undefined;
+    var outerAlive = outerWR.deref() !== undefined;
+    if (!listAlive || !outerAlive) {
+      log("morreu na rodada " + r +
+          " lista=" + listAlive + " outer=" + outerAlive);
+      break;
     }
-    for (var i = 0; i < 10000; i++)
-        gcRec(10);
-}
+  }
 
-function wait(ms) {
-    return new Promise(function (resolve) { setTimeout(resolve, ms); });
-}
+  log("depois: lista=" + (listWR.deref() !== undefined) +
+      " outer=" + (outerWR.deref() !== undefined));
 
-/* Alocacao pura, sem gc(): deve disparar a sweep preguicosa pendente */
-function allocate() {
-    var keep = [];
-    for (var i = 0; i < 200000; i++)
-        keep.push({ k: i });
-    return keep.length;
-}
+  log("\n=== parentRule ===");
+  try {
+    var pr = nested.parentRule;
+    if (pr === null) {
+      log("parentRule === null");
+    } else {
+      // se outer morreu, ler cssText pode crashar (UAF)
+      log("parentRule tipo: " + (pr.constructor && pr.constructor.name));
+      log("parentRule cssText: " + pr.cssText);
+    }
+  } catch (e) {
+    log("EXCEPTION (possivel UAF): " + e);
+  }
 
-var VARIANTS = {
-    orig:       { rule: ".outer { color: red; & .nested { color: blue; } }", deleteIndex: 0, target: 0, wait: false, alloc: false },
-    twoNested:  { rule: ".outer { color: red; & .a { color: blue; } & .b { color: green; } }", deleteIndex: 0, target: 1, wait: false, alloc: false },
-    deepNested: { rule: ".outer { color: red; & .mid { & .inner { color: blue; } } }", deleteIndex: 0, target: 0, wait: false, alloc: false },
-    prefixRule: { prefix: ".before { color: green; }", rule: ".outer { color: red; & .nested { color: blue; } }", deleteIndex: 1, target: 0, wait: false, alloc: false },
-    media:      { rule: "@media screen { .inner { color: blue; } }", deleteIndex: 0, target: 0, wait: false, alloc: false },
-    wait:       { rule: ".outer { color: red; & .nested { color: blue; } }", deleteIndex: 0, target: 0, wait: true, alloc: false },
-    alloc:      { rule: ".outer { color: red; & .nested { color: blue; } }", deleteIndex: 0, target: 0, wait: false, alloc: true }
-};
-
-async function run(name) {
-    var v = VARIANTS[name];
-    out.textContent = "";
-    log("=== variacao: " + name + " ===");
-
+  // stress extra so de alocacao
+  log("\n=== stress alocacao ===");
+  for (var k = 0; k < 15; k++) {
+    allocPressure();
+    await sleep(200);
     try {
-        const style = document.createElement("style");
-        document.head.appendChild(style);
-        const sheet = style.sheet;
-
-        if (v.prefix) sheet.insertRule(v.prefix, 0);
-        sheet.insertRule(v.rule, v.prefix ? 1 : 0);
-        log("[1] regra inserida. cssRules.length = " + sheet.cssRules.length);
-
-        let nestedRules = sheet.cssRules[v.prefix ? 1 : 0].cssRules;
-        const wrList = new WeakRef(nestedRules);
-        log("[2] lista obtida. length = " + nestedRules.length);
-
-        sheet.deleteRule(v.deleteIndex);
-        log("[3] deleteRule(" + v.deleteIndex + "). cssRules.length = " + sheet.cssRules.length);
-
-        if (v.wait) await wait(1000);
-        gc();
-        log("[4] gc() 1. lista viva? " + (wrList.deref() !== undefined));
-
-        if (v.wait) await wait(1000);
-        const nested = nestedRules[v.target];
-        nestedRules = null;
-        log("[5] nested obtido e lista solta");
-
-        if (v.wait) await wait(1000);
-        gc();
-        const listaMorreu = wrList.deref() === undefined;
-        log("[6] gc() 2. lista morreu? " + listaMorreu);
-
-        if (v.alloc) {
-            log("[6b] alocacao pura antes da leitura: " + allocate());
-        }
-
-        if (v.wait) await wait(1000);
-        log("[7] lendo parentRule...");
-        const p = nested.parentRule;
-        if (p === null) {
-            log("PASS");
-        } else {
-            let ct;
-            try { ct = p.cssText; } catch (e) { ct = "EXCECAO em cssText: " + e; }
-            log("FAIL: parentRule is " + (p && p.constructor ? p.constructor.name : p) +
-                " | cssText = " + JSON.stringify(String(ct).slice(0, 80)));
-        }
-    } catch (err) {
-        log("EXCECAO: " + err);
+      var pr2 = nested.parentRule;
+      if (pr2 === null) {
+        log("round " + k + ": null");
+      } else {
+        var t = pr2.cssText;
+        log("round " + k + ": vivo len=" + (t && t.length));
+      }
+    } catch (e) {
+      log("round " + k + ": EXCEPTION " + e);
+      break;
     }
+  }
+
+  log("\nFIM");
 }
+
+run();
 </script>
 </body>
 </html>
