@@ -1,171 +1,63 @@
-<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<title>Especificidade — cssText antes de parentRule</title>
-</head>
-<body>
-<div>
-  <button id="btnRun" onclick="startRun()">Rodar (1 execucao)</button>
-  <button onclick="showSaved()">Ver log salvo</button>
-  <button onclick="clearSaved()">Limpar log salvo</button>
-</div>
-<p>O log e gravado no armazenamento local a cada linha. Se a pagina cair, recarregue e clique em "Ver log salvo". Nao clique duas vezes: o botao desativa durante a execucao.</p>
-<pre id="out"></pre>
-
-<script>
-var out = document.getElementById("out");
-var btnRun = document.getElementById("btnRun");
-var running = false;
-
-/* Grava sincronamente: sobrevive a queda da pagina */
-var KEY = "crashlog";
-function save(line) {
-  try {
-    var t = localStorage.getItem(KEY) || "";
-    localStorage.setItem(KEY, t + line + "\n");
-  } catch (e) { /* sem armazenamento: so exibe */ }
-}
-function log(s) {
-  save(s);
-  out.textContent += s + "\n";
-}
-
-function showSaved() {
-  var t = null;
-  try { t = localStorage.getItem(KEY); } catch (e) {}
-  out.textContent = t ? "[log salvo]\n" + t : "(nenhum log salvo)";
-}
-
-function clearSaved() {
-  try { localStorage.removeItem(KEY); } catch (e) {}
-  out.textContent = "(log limpo)";
-}
-
-/* Marca o ultimo passo antes de cada operacao arriscada */
-function step(s) {
-  try { localStorage.setItem("ultimoPasso", s); } catch (e) {}
-  log(s);
-}
-
-function gc() {
-  function gcRec(n) {
-    if (n < 1) return {};
-    var temp = { i: "ab" + i + (i / 100000) };
-    temp += "foo";
-    gcRec(n - 1);
-  }
-  for (var i = 0; i < 10000; i++) gcRec(10);
-}
-
-function sleep(ms) {
-  return new Promise(function (r) { setTimeout(r, ms); });
-}
-
-function allocPressure() {
-  var a = [];
-  for (var i = 0; i < 30000; i++) a.push({ n: i });
-  for (var j = 0; j < 100; j++) a.push(new Float64Array(1024));
-}
-
-function grabList(sheet) {
-  var outer = sheet.cssRules[0];
-  var wrOuter = new WeakRef(outer);
-  var l = outer.cssRules;
-  var wrList = new WeakRef(l);
-  return { list: l, wrOuter: wrOuter, wrList: wrList };
-}
-
-function readParent(nested, label) {
-  log("[" + label + "] lendo parentRule...");
-  var p;
-  try { p = nested.parentRule; }
-  catch (e) { log("[" + label + "] CRASH ao ler parentRule: " + e); return; }
-  if (p === null) { log("[" + label + "] parentRule === null"); return; }
-  if (p === undefined) { log("[" + label + "] undefined"); return; }
-  log("[" + label + "] parentRule tipo: " + (p.constructor ? p.constructor.name : "?"));
-  var ct;
-  try { ct = p.cssText; } catch (e2) { log("[" + label + "] CRASH ao ler cssText: " + e2); return; }
-  log("[" + label + "] cssText = " + JSON.stringify(String(ct).slice(0, 60)));
-}
-
-function startRun() {
-  if (running) return;
-  running = true;
-  btnRun.disabled = true;
-  run().then(function () {
-    running = false;
-    btnRun.disabled = false;
-  });
-}
-
-async function run() {
-  var n = 1;
-  try {
-    n = (parseInt(localStorage.getItem("execucoes") || "0", 10) || 0) + 1;
-    localStorage.setItem("execucoes", String(n));
-  } catch (e) {}
-
-  out.textContent = "";
-  log("=== execucao " + n + " ===");
-
-  step("[1] criando regra");
-  var style = document.createElement("style");
-  document.head.appendChild(style);
-  var sheet = style.sheet;
-  sheet.insertRule(".outer { color: red; & .nested { color: blue; } }", 0);
-
-  step("[2] obtendo lista dentro de grabList e deleteRule(0)");
-  var h = grabList(sheet);
-  sheet.deleteRule(0);
-  await sleep(50);
-
-  /* Fase 1: espera o wrapper da externa morrer */
-  var outerDied = -1;
-  for (var r = 0; r < 40; r++) {
-    step("[fase1 round " + r + "] antes do gc()");
-    gc(); allocPressure(); await sleep(150);
-    if (h.wrOuter.deref() === undefined) { outerDied = r; break; }
-  }
-  if (outerDied < 0) { log("wrapper da externa nao morreu"); return; }
-  log("wrapper da externa MORREU na rodada " + outerDied);
-
-  /* Fase 2: obtem a aninhada e solta a lista (sem leitura antecipada) */
-  step("[fase2] obtendo nested");
-  var nested = h.list[0];
-  h.list = null;
-  log("[fase2] nested obtido; lista solta");
-
-  /* Fase 3: espera a lista morrer */
-  var listDied = -1;
-  for (var r2 = 0; r2 < 60; r2++) {
-    step("[fase3 round " + r2 + "] antes do gc()");
-    gc();
-    log("[fase3 round " + r2 + "] depois do gc()");
-    await sleep(150);
-    allocPressure();
-    await sleep(100);
-    if (h.wrList.deref() === undefined) { listDied = r2; break; }
-  }
-  if (listDied >= 0) log("lista MORREU na rodada " + listDied);
-  else log("lista ainda viva apos 60 rodadas");
-
-  step("[leitura-B0] lendo nested.cssText (nao passa pelo pai)");
-  try { log("[leitura-B0] cssText = " + JSON.stringify(String(nested.cssText).slice(0, 60))); } catch (e0) { log("[leitura-B0] CRASH em cssText: " + e0); }
-  step("[leitura-B] lendo parentRule");
-  readParent(nested, "leitura-B");
-  log("FIM");
-}
-
-/* Ao carregar: se sobrou log de uma queda, avisa */
-(function () {
-  var prev = null;
-  try { prev = localStorage.getItem("ultimoPasso"); } catch (e) {}
-  if (prev) {
-    out.textContent = "[sessao anterior terminou em: " + prev + "]\n" +
-                      "Clique em 'Ver log salvo' para o log completo.";
-  }
-})();
-</script>
-</body>
-</html>
+512 ordinary objects created
+512 DOM slots created and removed.
+Round 1
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 512 | dead 0 | finalized 0
+Round 2
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 512 | dead 0 | finalized 0
+Round 3
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 512 | dead 0 | finalized 0
+Round 4
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 512 | dead 0 | finalized 0
+Round 5
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 512 | dead 0 | finalized 0
+Round 6
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 512 | dead 0 | finalized 0
+Round 7
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 512 | dead 0 | finalized 0
+Round 8
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 512 | dead 0 | finalized 0
+Round 9
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 512 | dead 0 | finalized 0
+Round 10
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 512 | dead 0 | finalized 0
+Round 11
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 512 | dead 0 | finalized 0
+Round 12
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 512 | dead 0 | finalized 0
+Round 13
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 512 | dead 0 | finalized 0
+Round 14
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 512 | dead 0 | finalized 0
+Round 15
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 512 | dead 0 | finalized 0
+Round 16
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 512 | dead 0 | finalized 0
+Round 17
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 0 | dead 512 | finalized 0
+Round 18
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 0 | dead 512 | finalized 512
+Round 19
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 0 | dead 512 | finalized 512
+Round 20
+Plain: alive 512 | dead 0 | finalized 0
+DOM: alive 0 | dead 512 | finalized 512
+TEST COMPLETED
