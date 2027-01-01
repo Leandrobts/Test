@@ -1,108 +1,184 @@
+
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>Teste — aninhada obtida so depois que o wrapper da externa morre</title>
+<title>PS4 ShadowRoot GC Diagnostic v4</title>
+<style>
+body {
+    font-family: Arial;
+    margin: 12px;
+}
+button {
+    padding: 10px;
+}
+pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+</style>
 </head>
 <body>
-<div>
-  <button onclick="run()">Rodar</button>
-</div>
-<p>Fase 1: espera o wrapper da externa morrer. Fase 2: so entao obtem a aninhada e solta a lista. Fase 3: espera a lista morrer e le o parentRule.</p>
-<pre id="out"></pre>
+
+<h3>ShadowRoot GC Retention Diagnostic v4</h3>
+
+<button onclick="runTest()">Run Test</button>
+
+<pre id="out">Ready.</pre>
+<div id="stage"></div>
 
 <script>
 var out = document.getElementById("out");
-function log(s) { out.textContent += s + "\n"; }
+var stage = document.getElementById("stage");
+
+var refsA = [];
+var refsB = [];
+
+var finalizedA = 0;
+var finalizedB = 0;
+
+var registryA = new FinalizationRegistry(function(value) {
+    finalizedA++;
+});
+
+var registryB = new FinalizationRegistry(function(value) {
+    finalizedB++;
+});
+
+function log(s) {
+    out.textContent += s + "\n";
+}
 
 function gc() {
-  function gcRec(n) {
-    if (n < 1) return {};
-    var temp = { i: "ab" + i + (i / 100000) };
-    temp += "foo";
-    gcRec(n - 1);
-  }
-  for (var i = 0; i < 10000; i++) gcRec(10);
+    function gcRec(n) {
+        if (n < 1) return {};
+        var temp = { i: "ab" + i + (i / 100000) };
+        temp += "foo";
+        gcRec(n - 1);
+    }
+    for (var i = 0; i < 10000; i++) gcRec(10);
 }
 
 function sleep(ms) {
-  return new Promise(function (r) { setTimeout(r, ms); });
+    return new Promise(function(r) {
+        setTimeout(r, ms);
+    });
 }
 
-function allocPressure() {
-  var a = [];
-  for (var i = 0; i < 30000; i++) a.push({ n: i });
-  for (var j = 0; j < 100; j++) a.push(new Float64Array(1024));
+function pressure() {
+    var a = [];
+    for (var i = 0; i < 10000; i++) a.push({ n: i });
+    for (var j = 0; j < 100; j++) a.push(new Float64Array(1024));
 }
 
-/* So a lista sai daqui. O wrapper da externa nao fica em nenhuma variavel. */
-function grabList(sheet) {
-  var outer = sheet.cssRules[0];
-  var wrOuter = new WeakRef(outer);
-  var l = outer.cssRules;
-  var wrList = new WeakRef(l);
-  return { list: l, wrOuter: wrOuter, wrList: wrList };
+function createGroup(host, refs, registry, count) {
+    var root = host.attachShadow({
+        mode: "open",
+        slotAssignment: "manual"
+    });
+
+    for (var i = 0; i < count; i++) {
+        var slot = document.createElement("slot");
+
+        root.appendChild(slot);
+
+        // Populate ManualSlotAssignment cache.
+        slot.assignedNodes();
+
+        refs.push(new WeakRef(slot));
+        registry.register(slot, i);
+
+        root.removeChild(slot);
+        slot = null;
+    }
+
+    return root;
 }
 
-async function run() {
-  out.textContent = "";
-  log("=== ordem: externa morre antes da aninhada existir ===");
+function countRefs(refs) {
+    var alive = 0;
+    var dead = 0;
 
-  var style = document.createElement("style");
-  document.head.appendChild(style);
-  var sheet = style.sheet;
-  sheet.insertRule(".outer { color: red; & .nested { color: blue; } }", 0);
-  log("[1] regra inserida");
+    for (var i = 0; i < refs.length; i++) {
+        if (refs[i].deref())
+            alive++;
+        else
+            dead++;
+    }
 
-  var h = grabList(sheet);
-  sheet.deleteRule(0);
-  log("[2] lista obtida (externa criada dentro de grabList). deleteRule(0)");
-  await sleep(50);
-
-  /* Fase 1: espera o wrapper da externa morrer */
-  var outerDied = -1;
-  for (var r = 0; r < 40; r++) {
-    gc(); allocPressure(); await sleep(150);
-    var oAlive = h.wrOuter.deref() !== undefined;
-    log("[fase1 round " + r + "] externa viva=" + oAlive);
-    if (!oAlive) { outerDied = r; break; }
-  }
-  if (outerDied < 0) {
-    log("wrapper da externa NAO morreu em 40 rodadas. ordem nao atingida");
-    log("FIM");
-    return;
-  }
-  log("wrapper da externa morreu na rodada " + outerDied);
-
-  /* Fase 2: so agora obtem a aninhada, e solta a lista */
-  var nested = h.list[0];
-  h.list = null;
-  log("[fase2] aninhada obtida; lista solta");
-
-  /* Fase 3: espera a lista morrer */
-  var listDied = -1;
-  for (var r2 = 0; r2 < 60; r2++) {
-    gc(); allocPressure(); await sleep(150);
-    var lAlive = h.wrList.deref() !== undefined;
-    log("[fase3 round " + r2 + "] lista viva=" + lAlive);
-    if (!lAlive) { listDied = r2; break; }
-  }
-  if (listDied >= 0) log("lista MORREU na rodada " + listDied);
-  else log("lista ainda viva apos 60 rodadas");
-
-  /* Leitura: com o bug, a externa C++ foi liberada e parentRule le memoria liberada */
-  log("[7] lendo parentRule...");
-  var p;
-  try { p = nested.parentRule; }
-  catch (e) { log("CRASH ao ler parentRule: " + e); p = undefined; }
-  if (p === null) log("PASS: parentRule === null");
-  else if (p !== undefined) {
-    var ct;
-    try { ct = p.cssText; } catch (e2) { ct = "CRASH: " + e2; }
-    log("FAIL: parentRule vivo, cssText = " + JSON.stringify(String(ct).slice(0, 60)));
-  }
-  log("FIM");
+    return {
+        alive: alive,
+        dead: dead
+    };
 }
+
+async function runTest() {
+    out.textContent = "";
+    stage.innerHTML = "";
+
+    refsA = [];
+    refsB = [];
+
+    finalizedA = 0;
+    finalizedB = 0;
+
+    log("Creating Group A: connected host...");
+
+    var hostA = document.createElement("div");
+    stage.appendChild(hostA);
+
+    var rootA = createGroup(
+        hostA, refsA, registryA, 512
+    );
+
+    log("Group A created.");
+
+    log("Creating Group B: disconnected host...");
+
+    var hostB = document.createElement("div");
+    stage.appendChild(hostB);
+
+    var rootB = createGroup(
+        hostB, refsB, registryB, 512
+    );
+
+    stage.removeChild(hostB);
+
+    log("Group B host disconnected.");
+    log("Both groups contain 512 removed slots.");
+
+    rootB = null;
+    hostB = null;
+
+    for (var round = 1; round <= 30; round++) {
+        gc();
+        pressure();
+
+        await sleep(500);
+
+        var a = countRefs(refsA);
+        var b = countRefs(refsB);
+
+        log(
+            "Round " + round +
+            "\nA connected: alive " + a.alive +
+            " | dead " + a.dead +
+            " | finalized " + finalizedA +
+            "\nB disconnected: alive " + b.alive +
+            " | dead " + b.dead +
+            " | finalized " + finalizedB
+        );
+
+        if (a.dead === refsA.length &&
+            b.dead === refsB.length) {
+            log("Both groups collected.");
+            break;
+        }
+    }
+
+    log("TEST COMPLETED");
+}
+
 </script>
 </body>
 </html>
