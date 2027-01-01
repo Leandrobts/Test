@@ -3,29 +3,34 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>ManualSlotAssignment UAF v6</title>
+<title>PS4 ManualSlotAssignment UAF V6</title>
 <style>
-body {
-    font-family: Arial;
-    margin: 12px;
-}
-button {
-    padding: 10px;
-}
+body { font-family: Arial; margin: 12px; }
+button { padding: 10px; }
 pre {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+    font-size: 13px;
+}
+.case {
+    display: block;
+    position: relative;
+    width: 300px;
+    height: 35px;
+    margin: 2px;
 }
 </style>
 </head>
 <body>
 
-<h3>ManualSlotAssignment UAF v6</h3>
-<button id="run" onclick="runTest()">RUN FULL UAF SWEEP</button>
+<h3>ManualSlotAssignment UAF V6</h3>
+<button onclick="runTest()">RUN ALL 27 TESTS</button>
 <pre id="out">Ready.</pre>
+<div id="stage"></div>
 
 <script>
 var out = document.getElementById("out");
+var stage = document.getElementById("stage");
 var running = false;
 
 function log(s) {
@@ -39,9 +44,7 @@ function gc() {
         temp += "foo";
         gcRec(n - 1);
     }
-
-    for (var i = 0; i < 10000; i++)
-        gcRec(10);
+    for (var i = 0; i < 10000; i++) gcRec(10);
 }
 
 function sleep(ms) {
@@ -52,32 +55,28 @@ function sleep(ms) {
 
 function pressure() {
     var a = [];
-
-    for (var i = 0; i < 10000; i++)
-        a.push({ n: i });
-
-    for (var j = 0; j < 100; j++)
-        a.push(new Float64Array(1024));
+    for (var i = 0; i < 10000; i++) a.push({ n: i });
+    for (var j = 0; j < 100; j++) a.push(new Float64Array(1024));
 }
 
-var cases = [];
-var ghostRefs = [];
+function createCase(ghosts, pumps, index) {
+    var host = document.createElement("div");
+    host.className = "case";
+    host.style.cssText =
+        "display:block;position:relative;width:300px;height:35px;";
 
-function setup(ghosts, pumps) {
-    var host = document.body.appendChild(
-        document.createElement("div")
-    );
+    stage.appendChild(host);
 
-    var shadowRoot = host.attachShadow({
+    var root = host.attachShadow({
         mode: "open",
         slotAssignment: "manual"
     });
 
-    var targetSlot = shadowRoot.appendChild(
+    var targetSlot = root.appendChild(
         document.createElement("slot")
     );
 
-    var otherSlot = shadowRoot.appendChild(
+    var otherSlot = root.appendChild(
         document.createElement("slot")
     );
 
@@ -89,61 +88,68 @@ function setup(ghosts, pumps) {
         document.createElement("span")
     );
 
+    childA.textContent = "A-" + index;
+    childB.textContent = "B-" + index;
+
     targetSlot.assign(childA);
     otherSlot.assign(childB);
 
-    // Original ghost-slot insertion/removal sequence.
+    var refs = [];
+
+    // Same ghost-slot insertion/removal pattern as upstream.
     for (var i = 0; i < ghosts; i++) {
-        var ghost = shadowRoot.appendChild(
+        var ghost = root.appendChild(
             document.createElement("slot")
         );
 
-        ghostRefs.push(new WeakRef(ghost));
-
+        refs.push(new WeakRef(ghost));
         ghost.remove();
         ghost = null;
     }
 
     return {
+        index: index,
         host: host,
+        root: root,
         targetSlot: targetSlot,
-        pumps: pumps
+        otherSlot: otherSlot,
+        ghosts: ghosts,
+        pumps: pumps,
+        refs: refs
     };
 }
 
-function trigger(testCase) {
-    var host = testCase.host;
-    var targetSlot = testCase.targetSlot;
-    var pumps = testCase.pumps;
-
-    // Original WeakHashMap operation-counter pumps.
-    for (var i = 0; i < pumps; i++)
-        targetSlot.assignedNodes();
-
-    // Original reentrant teardown trigger.
-    targetSlot.assign(
-        host.appendChild(document.createElement("span"))
-    );
-
-    // Original host cleanup.
-    host.remove();
-}
-
-function countAlive() {
-    var alive = 0;
+function countDead(refs) {
     var dead = 0;
 
-    for (var i = 0; i < ghostRefs.length; i++) {
-        if (ghostRefs[i].deref())
-            alive++;
-        else
+    for (var i = 0; i < refs.length; i++) {
+        if (!refs[i].deref())
             dead++;
     }
 
-    return {
-        alive: alive,
-        dead: dead
-    };
+    return dead;
+}
+
+function triggerCase(testCase) {
+    var target = testCase.targetSlot;
+    var host = testCase.host;
+
+    // Advance WeakHashMap operation counter.
+    for (var i = 0; i < testCase.pumps; i++)
+        target.assignedNodes();
+
+    // Reassignment enters slotManualAssignmentDidChange.
+    // Teardown can revisit the sibling slot.
+    var replacement = host.appendChild(
+        document.createElement("span")
+    );
+
+    replacement.textContent = "replacement-" + testCase.index;
+
+    target.assign(replacement);
+
+    // Match upstream cleanup.
+    host.remove();
 }
 
 async function runTest() {
@@ -151,36 +157,51 @@ async function runTest() {
         return;
 
     running = true;
-    document.getElementById("run").disabled = true;
-
     out.textContent = "";
-    cases = [];
-    ghostRefs = [];
+    stage.innerHTML = "";
 
-    log("Building original test matrix...");
+    if (typeof WeakRef !== "function" ||
+        !Element.prototype.attachShadow ||
+        !HTMLSlotElement.prototype.assign) {
+        log("Required APIs unavailable.");
+        running = false;
+        return;
+    }
+
+    var cases = [];
+    var index = 0;
+    var totalGhosts = 0;
+
+    log("Building 27 independent cases...");
 
     try {
         for (var ghosts = 20; ghosts <= 100; ghosts += 10) {
-            for (var pumps = ghosts; pumps <= ghosts * 3; pumps++) {
-                cases.push(setup(ghosts, pumps));
+            for (var multiplier = 1; multiplier <= 3; multiplier++) {
+                var pumps = ghosts * multiplier;
+
+                var item = createCase(
+                    ghosts, pumps, index++
+                );
+
+                cases.push(item);
+                totalGhosts += ghosts;
             }
         }
     } catch (e) {
         log("Setup exception: " + e);
         running = false;
-        document.getElementById("run").disabled = false;
         return;
     }
 
     log("Cases: " + cases.length);
-    log("Ghost WeakRefs: " + ghostRefs.length);
-    log("All cases constructed.");
+    log("Total ghost slots: " + totalGhosts);
+    log("Forcing layout...");
 
-    // GC fallback: no direct GCController on retail PS4.
-    log("Starting GC pressure rounds...");
+    document.body.offsetHeight;
 
+    log("Waiting for collection...");
     var round = 0;
-    var state = { alive: ghostRefs.length, dead: 0 };
+    var allCollected = false;
 
     while (round < 30) {
         round++;
@@ -190,62 +211,47 @@ async function runTest() {
 
         await sleep(500);
 
-        state = countAlive();
+        var deadTotal = 0;
 
-        log("GC " + round +
-            " | alive: " + state.alive +
-            " | dead: " + state.dead);
+        for (var i = 0; i < cases.length; i++)
+            deadTotal += countDead(cases[i].refs);
 
-        if (state.dead === ghostRefs.length) {
-            log("All ghost keys observed collected.");
+        log("GC round " + round +
+            " | dead " + deadTotal +
+            "/" + totalGhosts);
+
+        if (deadTotal === totalGhosts) {
+            allCollected = true;
             break;
         }
     }
 
-    log("GC phase finished.");
-    log("Confirmed dead: " + state.dead);
-    log("Still alive: " + state.alive);
+    log("Collection confirmed: " + allCollected);
 
-    // Match the original single global layout pass.
-    log("Forcing one global layout...");
-    document.body.offsetHeight;
-
+    // Leave the observation job before starting the trigger sweep.
     await sleep(0);
 
-    log("Starting ALL UAF trigger cases...");
+    log("Starting trigger sweep...");
+    log("Every case will attempt reassignment.");
 
-    var completed = 0;
-    var exceptions = 0;
+    for (var j = 0; j < cases.length; j++) {
+        var item = cases[j];
 
-    for (var k = 0; k < cases.length; k++) {
+        log(
+            "CASE " + item.index +
+            " | ghosts=" + item.ghosts +
+            " | pumps=" + item.pumps
+        );
+
         try {
-            trigger(cases[k]);
-            completed++;
+            triggerCase(item);
+            log("Assignment returned.");
         } catch (e) {
-            exceptions++;
-
-            log("Exception at case " + k +
-                ": " + e);
-
-            // Continue attempting every remaining case.
-        }
-
-        if ((k + 1) % 100 === 0) {
-            log("Progress: " + (k + 1) +
-                "/" + cases.length);
-
-            await sleep(0);
+            log("Exception: " + e);
         }
     }
 
-    log("Trigger sweep completed.");
-    log("Cases completed: " + completed);
-    log("Exceptions: " + exceptions);
-    log("TEST COMPLETED");
-
-    document.body.textContent +=
-        "ManualSlotAssignment v6 completed.";
-
+    log("ALL 27 TRIGGERS EXECUTED.");
     running = false;
 }
 </script>
