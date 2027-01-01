@@ -1,169 +1,173 @@
+
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>Controle — lista mantida viva</title>
+<title>PS4 GC Diagnostic v2</title>
+<style>
+body { font-family: Arial; margin: 12px; }
+button { padding: 10px; }
+pre { white-space: pre-wrap; }
+</style>
 </head>
 <body>
-<div>
-  <button id="btnRun" onclick="startRun()">Rodar (1 execucao)</button>
-  <button onclick="showSaved()">Ver log salvo</button>
-  <button onclick="clearSaved()">Limpar log salvo</button>
-</div>
-<p>O log e gravado no armazenamento local a cada linha. Se a pagina cair, recarregue e clique em "Ver log salvo". Nao clique duas vezes: o botao desativa durante a execucao.</p>
-<pre id="out"></pre>
+
+<h3>PS4 GC Diagnostic v2</h3>
+<button onclick="runTest()">Run Test</button>
+<pre id="out">Ready.</pre>
+<div id="stage"></div>
 
 <script>
 var out = document.getElementById("out");
-var btnRun = document.getElementById("btnRun");
-var running = false;
+var stage = document.getElementById("stage");
 
-/* Grava sincronamente: sobrevive a queda da pagina */
-var KEY = "crashlog";
-function save(line) {
-  try {
-    var t = localStorage.getItem(KEY) || "";
-    localStorage.setItem(KEY, t + line + "\n");
-  } catch (e) { /* sem armazenamento: so exibe */ }
-}
+var plainRefs = [];
+var domRefs = [];
+
+var plainFinalized = 0;
+var domFinalized = 0;
+
+var plainRegistry = new FinalizationRegistry(function(value) {
+    plainFinalized++;
+});
+
+var domRegistry = new FinalizationRegistry(function(value) {
+    domFinalized++;
+});
+
 function log(s) {
-  save(s);
-  out.textContent += s + "\n";
-}
-
-function showSaved() {
-  var t = null;
-  try { t = localStorage.getItem(KEY); } catch (e) {}
-  out.textContent = t ? "[log salvo]\n" + t : "(nenhum log salvo)";
-}
-
-function clearSaved() {
-  try { localStorage.removeItem(KEY); } catch (e) {}
-  out.textContent = "(log limpo)";
-}
-
-/* Marca o ultimo passo antes de cada operacao arriscada */
-function step(s) {
-  try { localStorage.setItem("ultimoPasso", s); } catch (e) {}
-  log(s);
+    out.textContent += s + "\n";
 }
 
 function gc() {
-  function gcRec(n) {
-    if (n < 1) return {};
-    var temp = { i: "ab" + i + (i / 100000) };
-    temp += "foo";
-    gcRec(n - 1);
-  }
-  for (var i = 0; i < 10000; i++) gcRec(10);
+    function gcRec(n) {
+        if (n < 1)
+            return {};
+
+        var temp = { i: "ab" + i + (i / 100000) };
+        temp += "foo";
+        gcRec(n - 1);
+    }
+
+    for (var i = 0; i < 10000; i++)
+        gcRec(10);
 }
 
-function sleep(ms) {
-  return new Promise(function (r) { setTimeout(r, ms); });
+function pressure() {
+    var blocks = [];
+
+    for (var i = 0; i < 1500; i++)
+        blocks.push(new Array(256).join("memory-pressure-" + i));
+
+    blocks = null;
 }
 
-function allocPressure() {
-  var a = [];
-  for (var i = 0; i < 30000; i++) a.push({ n: i });
-  for (var j = 0; j < 100; j++) a.push(new Float64Array(1024));
+function createObjects() {
+    var i;
+
+    for (i = 0; i < 512; i++) {
+        var object = { index: i, data: "ordinary-object-" + i };
+
+        plainRefs.push(new WeakRef(object));
+        plainRegistry.register(object, i);
+
+        object = null;
+    }
+
+    log("512 ordinary objects created.");
+
+    var host = document.createElement("div");
+    stage.appendChild(host);
+
+    var root = host.attachShadow({
+        mode: "open",
+        slotAssignment: "manual"
+    });
+
+    for (i = 0; i < 512; i++) {
+        var slot = document.createElement("slot");
+
+        root.appendChild(slot);
+
+        // Create the ManualSlotAssignment cache entry.
+        slot.assignedNodes();
+
+        domRefs.push(new WeakRef(slot));
+        domRegistry.register(slot, i);
+
+        root.removeChild(slot);
+        slot = null;
+    }
+
+    stage.removeChild(host);
+    host = null;
+    root = null;
+
+    log("512 DOM slots created and removed.");
 }
 
-function grabList(sheet) {
-  var outer = sheet.cssRules[0];
-  var wrOuter = new WeakRef(outer);
-  var l = outer.cssRules;
-  var wrList = new WeakRef(l);
-  return { list: l, wrOuter: wrOuter, wrList: wrList };
+function countAlive(refs) {
+    var alive = 0;
+    var dead = 0;
+
+    for (var i = 0; i < refs.length; i++) {
+        if (refs[i].deref())
+            alive++;
+        else
+            dead++;
+    }
+
+    return {
+        alive: alive,
+        dead: dead
+    };
 }
 
-function readParent(nested, label) {
-  log("[" + label + "] lendo parentRule...");
-  var p;
-  try { p = nested.parentRule; }
-  catch (e) { log("[" + label + "] CRASH ao ler parentRule: " + e); return; }
-  if (p === null) { log("[" + label + "] parentRule === null"); return; }
-  if (p === undefined) { log("[" + label + "] undefined"); return; }
-  log("[" + label + "] parentRule tipo: " + (p.constructor ? p.constructor.name : "?"));
-  var ct;
-  try { ct = p.cssText; } catch (e2) { log("[" + label + "] CRASH ao ler cssText: " + e2); return; }
-  log("[" + label + "] cssText = " + JSON.stringify(String(ct).slice(0, 60)));
+function runTest() {
+    out.textContent = "";
+    stage.innerHTML = "";
+
+    plainRefs = [];
+    domRefs = [];
+
+    plainFinalized = 0;
+    domFinalized = 0;
+
+    log("Creating objects...");
+    createObjects();
+
+    var round = 0;
+
+    function observe() {
+        round++;
+
+        gc();
+        pressure();
+
+        setTimeout(function() {
+            var plain = countAlive(plainRefs);
+            var dom = countAlive(domRefs);
+
+            log("Round " + round);
+            log("Plain: alive " + plain.alive +
+                " | dead " + plain.dead +
+                " | finalized " + plainFinalized);
+
+            log("DOM: alive " + dom.alive +
+                " | dead " + dom.dead +
+                " | finalized " + domFinalized);
+
+            if (round < 20) {
+                observe();
+            } else {
+                log("TEST COMPLETED");
+            }
+        }, 500);
+    }
+
+    observe();
 }
-
-function startRun() {
-  if (running) return;
-  running = true;
-  btnRun.disabled = true;
-  run().then(function () {
-    running = false;
-    btnRun.disabled = false;
-  });
-}
-
-async function run() {
-  var n = 1;
-  try {
-    n = (parseInt(localStorage.getItem("execucoes") || "0", 10) || 0) + 1;
-    localStorage.setItem("execucoes", String(n));
-  } catch (e) {}
-
-  out.textContent = "";
-  log("=== execucao " + n + " ===");
-
-  step("[1] criando regra");
-  var style = document.createElement("style");
-  document.head.appendChild(style);
-  var sheet = style.sheet;
-  sheet.insertRule(".outer { color: red; & .nested { color: blue; } }", 0);
-
-  step("[2] obtendo lista dentro de grabList e deleteRule(0)");
-  var h = grabList(sheet);
-  sheet.deleteRule(0);
-  await sleep(50);
-
-  /* Fase 1: espera o wrapper da externa morrer */
-  var outerDied = -1;
-  for (var r = 0; r < 40; r++) {
-    step("[fase1 round " + r + "] antes do gc()");
-    gc(); allocPressure(); await sleep(150);
-    if (h.wrOuter.deref() === undefined) { outerDied = r; break; }
-  }
-  if (outerDied < 0) { log("wrapper da externa nao morreu"); return; }
-  log("wrapper da externa MORREU na rodada " + outerDied);
-
-  /* Fase 2: obtem a aninhada e solta a lista (sem leitura antecipada) */
-  step("[fase2] obtendo nested");
-  var nested = h.list[0];
-  /* CONTROLE: a lista NAO e solta; o pai nao deve ser liberado */
-  log("[fase2] nested obtido; lista MANTIDA (controle)");
-
-  /* Fase 3: espera a lista morrer */
-  var listDied = -1;
-  for (var r2 = 0; r2 < 60; r2++) {
-    step("[fase3 round " + r2 + "] antes do gc()");
-    gc();
-    log("[fase3 round " + r2 + "] depois do gc()");
-    await sleep(150);
-    allocPressure();
-    await sleep(100);
-    if (h.wrList.deref() === undefined) { listDied = r2; break; }
-  }
-  if (listDied >= 0) log("lista MORREU na rodada " + listDied);
-  else log("lista ainda viva apos 60 rodadas");
-
-  step("[leitura-B] lendo parentRule");
-  readParent(nested, "leitura-B");
-  log("FIM");
-}
-
-/* Ao carregar: se sobrou log de uma queda, avisa */
-(function () {
-  var prev = null;
-  try { prev = localStorage.getItem("ultimoPasso"); } catch (e) {}
-  if (prev) {
-    out.textContent = "[sessao anterior terminou em: " + prev + "]\n" +
-                      "Clique em 'Ver log salvo' para o log completo.";
-  }
-})();
 </script>
+
 </body>
 </html>
