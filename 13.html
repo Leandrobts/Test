@@ -1,18 +1,349 @@
 <!DOCTYPE html>
-<html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>0bab5af - teste principal com gating de coleta (v8)</title>
+<style>
+  body { font-family: sans-serif; margin: 12px; }
+  button { font-size: 15px; margin: 3px 0; padding: 7px 9px; display: block; width: 100%; text-align: left; }
+  button:disabled { opacity: 0.5; }
+  pre { background: #eee; padding: 8px; white-space: pre-wrap; font-size: 13px; }
+  #status { color: #a00; font-weight: bold; }
+</style>
+</head>
 <body>
-    <button onclick="triggerUAF()">Trigger UAF (exit + remove)</button><br><br>
-    <div id="target_div" style="width:100px;height:100px;background:purple;"></div>
-    <script>
-      function triggerUAF() {
-            var div = document.getElementById("target_div");
-            if (!div) return;
-            div.requestFullscreen();
-            setTimeout(() => {
-                document.exitFullscreen().catch(() => {});
-                div.remove();
-            }, 15);
+<h3>0bab5af - teste principal com gating de coleta (v8)</h3>
+<p>Um teste por carregamento da página. Depois de cada teste, recarregue a página antes de rodar outro.</p>
+<div id="status"></div>
+<div id="buttons"></div>
+<h4>Resultado</h4>
+<pre id="output">Nenhum teste rodado nesta página.</pre>
+<h4>Histórico (salvo neste navegador)</h4>
+<pre id="history"></pre>
+
+<script>
+// ------------------------------------------------------------------
+// Persistência: registra o teste em andamento, para identificar crash
+// ------------------------------------------------------------------
+const store = {
+    get(key, fallback) {
+        try {
+            const raw = localStorage.getItem(key);
+            return raw === null ? fallback : JSON.parse(raw);
+        } catch (e) {
+            return fallback;
         }
-    </script>
+    },
+    set(key, value) {
+        try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { }
+    },
+    del(key) {
+        try { localStorage.removeItem(key); } catch (e) { }
+    }
+};
+
+// ------------------------------------------------------------------
+// gc(): função do usuário, sem alteração
+// ------------------------------------------------------------------
+function gc() {
+    function gcRec(n) {
+        if (n < 1)
+            return {};
+        var temp = { i: "ab" + i + (i / 100000) };
+        temp += "foo";
+        gcRec(n - 1);
+    }
+    for (var i = 0; i < 10000; i++)
+        gcRec(10);
+}
+
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+const MAX_ROUNDS = 25;     // rodadas máximas de coleta
+const ROUND_MS = 150;      // espaçamento entre rodadas de coleta
+
+// Intervalo inclusivo [a, b].
+function range(a, b) {
+    const out = [];
+    for (let i = a; i <= b; ++i)
+        out.push(i);
+    return out;
+}
+
+const GHOSTS_STD = range(2, 10).map(k => k * 10);   // 20, 30, ..., 100
+
+// Início previsto da janela de pumps (modelo do WeakHashMap, confirmado nas rodadas anteriores).
+function windowStart(g) {
+    if (g < 250) return g - 16;
+    if (g < 500) return 491 - g;
+    return 1517 - g;
+}
+
+// Canário morto = WeakRef sem alvo.
+function isDead(ref) {
+    return ref === null || ref.deref() === undefined;
+}
+
+// ------------------------------------------------------------------
+// Construção de um caso. Guarda os canários (primeiro e último fantasma).
+// ------------------------------------------------------------------
+function setup(ghosts, pumps, kind) {
+    const host = document.body.appendChild(document.createElement('div'));
+    const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
+
+    const targetSlot = shadowRoot.appendChild(document.createElement('slot'));
+    const otherSlot = shadowRoot.appendChild(document.createElement('slot'));
+    const childA = host.appendChild(document.createElement('span'));
+    const childB = host.appendChild(document.createElement('span'));
+    targetSlot.assign(childA);
+    otherSlot.assign(childB);
+
+    let first = null;
+    let last = null;
+    for (let i = 0; i < ghosts; ++i) {
+        const ghost = document.createElement('slot');
+        shadowRoot.appendChild(ghost).remove();
+        if (i === 0)
+            first = new WeakRef(ghost);
+        if (i === ghosts - 1)
+            last = new WeakRef(ghost);
+    }
+
+    const counter = { kind, ghosts, pumps, events: 0, armed: false };
+    targetSlot.addEventListener('slotchange', () => {
+        if (counter.armed)
+            counter.events++;
+    });
+    return { host, targetSlot, childA, counter, first, last };
+}
+
+// ------------------------------------------------------------------
+// Disparo: pumps e reatribuição ao mesmo nó (positivo: nó novo).
+// ------------------------------------------------------------------
+function trigger(c) {
+    const { host, targetSlot, childA, counter } = c;
+    for (let i = 0; i < counter.pumps; ++i)
+        targetSlot.assignedNodes();
+    const next = counter.kind === 'positive'
+        ? host.appendChild(document.createElement('span'))
+        : childA;
+    targetSlot.assign(next);
+}
+
+// ------------------------------------------------------------------
+// Execução: coleta com gating, disparo só dos casos com canários mortos.
+// ------------------------------------------------------------------
+async function runVariant(v) {
+    const t0 = performance.now();
+    const cases = [];
+
+    for (const g of v.gs)
+        for (const p of v.pumpsFor(g))
+            cases.push(setup(g, p, 'ghost'));
+    for (let i = 0; i < 5; ++i)
+        cases.push(setup(0, 0, 'positive'));
+
+    const ghostCases = cases.filter(c => c.counter.kind === 'ghost');
+
+    // Rodadas de coleta: para quando todos os canários dos casos com fantasmas morrerem.
+    let rounds = 0;
+    for (; rounds < MAX_ROUNDS; ++rounds) {
+        gc();
+        await sleep(ROUND_MS);
+        if (ghostCases.every(c => isDead(c.first) && isDead(c.last)))
+            break;
+    }
+    rounds = Math.min(rounds + 1, MAX_ROUNDS);
+
+    // Gating: só dispara casos cujos dois canários morreram.
+    const ready = cases.filter(c => c.counter.kind === 'positive' ||
+                                    (isDead(c.first) && isDead(c.last)));
+    const skipped = cases.filter(c => !ready.includes(c));
+    const readyGhost = ready.filter(c => c.counter.kind === 'ghost');
+
+    const firstDead = ghostCases.filter(c => isDead(c.first)).length;
+    const lastDead = ghostCases.filter(c => isDead(c.last)).length;
+
+    await tick();                          // entrega os slotchange do setup antes de armar
+    for (const c of ready)
+        c.counter.armed = true;
+
+    void document.body.offsetHeight;       // o host precisa de renderer para o teardown
+
+    for (const c of ready)
+        trigger(c);
+
+    await tick();                          // entrega os slotchange enfileirados
+
+    const positiveReady = ready.filter(c => c.counter.kind === 'positive');
+    const positiveOk = positiveReady.filter(c => c.counter.events === 1).length;
+    const readyFired = readyGhost.filter(c => c.counter.events > 0);
+
+    // Agrupa por g; cada p mostra + (evento), - (sem evento), x (pulado).
+    const groups = new Map();
+    for (const c of ghostCases) {
+        const key = c.counter.ghosts;
+        if (!groups.has(key))
+            groups.set(key, []);
+        groups.get(key).push(c);
+    }
+
+    const lines = [];
+    const candidates = [];
+    for (const [g, arr] of groups) {
+        arr.sort((a, b) => a.counter.pumps - b.counter.pumps);
+        const parts = arr.map(c => {
+            const isReady = ready.includes(c);
+            if (!isReady)
+                return `p${c.counter.pumps}x`;
+            const fired = c.counter.events > 0;
+            const s = windowStart(g);
+            const inW = c.counter.pumps >= s && c.counter.pumps <= s + 3;
+            if (inW && !fired)
+                candidates.push(`g=${g} p=${c.counter.pumps}: janela sem evento`);
+            if (!inW && fired)
+                candidates.push(`g=${g} p=${c.counter.pumps}: evento fora da janela`);
+            return `p${c.counter.pumps}${fired ? '+' : '-'}`;
+        });
+        lines.push(`  g=${g}: ${parts.join(' ')}`);
+    }
+
+    for (const c of cases)
+        c.host.remove();
+
+    return [
+        `Teste: ${v.label}`,
+        `Casos: ${cases.length}; tempo: ${Math.round(performance.now() - t0)} ms`,
+        `Rodadas de coleta usadas: ${rounds}/${MAX_ROUNDS} (espaçamento ${ROUND_MS} ms)`,
+        `Canários DOM mortos: primeiro ${firstDead}/${ghostCases.length}; último ${lastDead}/${ghostCases.length}`,
+        `Casos disparados (canários mortos): ${readyGhost.length}; pulados: ${skipped.length - positiveReady.length + (positiveReady.length ? 0 : 0)}`,
+        `Controle positivo (nó novo, esperado 1 cada): ${positiveOk}/${positiveReady.length}`,
+        `Casos disparados com slotchange espúrio: ${readyFired.length}`,
+        'Resultado por g; + = evento, - = sem evento, x = pulado (canário vivo):',
+        ...lines,
+        `Candidatas: ${candidates.length ? candidates.length : 'nenhuma'}`,
+        ...candidates.map(s => `  ${s}`),
+        candidates.length
+            ? 'Veredito: há candidatas; verifique crash e divergências de janela.'
+            : 'Veredito: nenhuma candidata.',
+    ].join('\n');
+}
+
+// ------------------------------------------------------------------
+// Variantes. Todas usam o gating.
+// ------------------------------------------------------------------
+const VARIANTS = [
+    {
+        id: 'main',
+        label: '1. Teste principal: g=20..100, banda g-18..g-11, com gating',
+        gs: GHOSTS_STD,
+        pumpsFor: g => range(g - 18, g - 11),
+    },
+    {
+        id: 'g300',
+        label: '2. g=300, janela prevista, com gating',
+        gs: [300],
+        pumpsFor: g => range(windowStart(g), windowStart(g) + 3),
+    },
+    {
+        id: 'g400',
+        label: '3. g=400, janela prevista, com gating',
+        gs: [400],
+        pumpsFor: g => range(windowStart(g), windowStart(g) + 3),
+    },
+    {
+        id: 'g600',
+        label: '4. g=600, janela prevista, com gating',
+        gs: [600],
+        pumpsFor: g => range(windowStart(g), windowStart(g) + 3),
+    },
+    {
+        id: 'g800',
+        label: '5. g=800, janela prevista, com gating',
+        gs: [800],
+        pumpsFor: g => range(windowStart(g), windowStart(g) + 3),
+    },
+    {
+        id: 'g1000',
+        label: '6. g=1000, janela prevista, com gating',
+        gs: [1000],
+        pumpsFor: g => range(windowStart(g), windowStart(g) + 3),
+    },
+    {
+        id: 'neg300',
+        label: '7. Controle negativo: g=300, p=270..300, com gating',
+        gs: [300],
+        pumpsFor: () => range(270, 300),
+    },
+];
+
+// ------------------------------------------------------------------
+// Interface
+// ------------------------------------------------------------------
+let usedThisLoad = false;
+
+function render() {
+    const box = document.getElementById('buttons');
+    box.replaceChildren();
+    for (const v of VARIANTS) {
+        const b = document.createElement('button');
+        b.textContent = v.label;
+        b.disabled = usedThisLoad;
+        b.onclick = () => runSelected(v);
+        box.appendChild(b);
+    }
+}
+
+function showHistory() {
+    const h = store.get('history', []);
+    document.getElementById('history').textContent = h.length
+        ? h.map(e => `[${e.at}] ${e.id}\n${e.text}`).join('\n\n----\n\n')
+        : '(vazio)';
+}
+
+async function runSelected(v) {
+    usedThisLoad = true;
+    render();
+    store.set('run', { id: v.id, label: v.label, startedAt: new Date().toISOString() });
+    const out = document.getElementById('output');
+    out.textContent = `Rodando: ${v.label} ...`;
+    await tick();
+
+    let text;
+    try {
+        text = await runVariant(v);
+    } catch (e) {
+        text = `Teste: ${v.label}\nErro JS: ${e && e.message}`;
+    }
+
+    store.del('run');
+    const history = store.get('history', []);
+    history.push({ id: v.id, at: new Date().toISOString(), text });
+    store.set('history', history.slice(-30));
+    out.textContent = text + '\n\nRecarregue a página para rodar outro teste.';
+    showHistory();
+}
+
+// ------------------------------------------------------------------
+// Carregamento: se a página morreu durante um teste, registra isso.
+// ------------------------------------------------------------------
+const pending = store.get('run', null);
+if (pending) {
+    const h = store.get('history', []);
+    h.push({
+        id: pending.id,
+        at: pending.startedAt,
+        text: `Teste: ${pending.label}\nNÃO TERMINOU: provável crash, travamento ou falta de memória.`,
+    });
+    store.set('history', h.slice(-30));
+    store.del('run');
+    document.getElementById('status').textContent =
+        `Atenção: o teste "${pending.label}" estava em execução quando a página foi encerrada.`;
+}
+
+render();
+showHistory();
+</script>
 </body>
 </html>
