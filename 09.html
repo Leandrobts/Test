@@ -2,30 +2,50 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>Teste commit 34f6384 — teardown da pagina</title>
+<title>Especificidade — cssText antes de parentRule</title>
 </head>
 <body>
 <div>
-  <button onclick="run('T0')">T0. CONTROLE: sem teardown</button>
-  <button onclick="run('T1')">T1. Teardown com document.open + document.write</button>
-  <button onclick="run('T2')">T2. Teardown esvaziando head e body</button>
+  <button id="btnRun" onclick="startRun()">Rodar (1 execucao)</button>
+  <button onclick="showSaved()">Ver log salvo</button>
+  <button onclick="clearSaved()">Limpar log salvo</button>
 </div>
-<p>A pagina pode ser substituida no meio do teste. O log e guardado em memoria e reimpresso no fim. Recarregue entre os botoes.</p>
+<p>O log e gravado no armazenamento local a cada linha. Se a pagina cair, recarregue e clique em "Ver log salvo". Nao clique duas vezes: o botao desativa durante a execucao.</p>
 <pre id="out"></pre>
 
 <script>
-var lines = [];
-function log(s) { lines.push(s); }
+var out = document.getElementById("out");
+var btnRun = document.getElementById("btnRun");
+var running = false;
 
-function esc(s) {
-  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+/* Grava sincronamente: sobrevive a queda da pagina */
+var KEY = "crashlog";
+function save(line) {
+  try {
+    var t = localStorage.getItem(KEY) || "";
+    localStorage.setItem(KEY, t + line + "\n");
+  } catch (e) { /* sem armazenamento: so exibe */ }
+}
+function log(s) {
+  save(s);
+  out.textContent += s + "\n";
 }
 
-function printLog(title) {
-  var body = "<pre>" + esc(title + "\n" + lines.join("\n")) + "</pre>";
-  document.open();
-  document.write("<!DOCTYPE html><html><head><meta charset='utf-8'></head><body>" + body + "</body></html>");
-  document.close();
+function showSaved() {
+  var t = null;
+  try { t = localStorage.getItem(KEY); } catch (e) {}
+  out.textContent = t ? "[log salvo]\n" + t : "(nenhum log salvo)";
+}
+
+function clearSaved() {
+  try { localStorage.removeItem(KEY); } catch (e) {}
+  out.textContent = "(log limpo)";
+}
+
+/* Marca o ultimo passo antes de cada operacao arriscada */
+function step(s) {
+  try { localStorage.setItem("ultimoPasso", s); } catch (e) {}
+  log(s);
 }
 
 function gc() {
@@ -42,84 +62,110 @@ function sleep(ms) {
   return new Promise(function (r) { setTimeout(r, ms); });
 }
 
-var ballast = [];
-function retainedPressure(count) {
-  for (var i = 0; i < count; i++)
-    ballast.push({ a: i, b: "x" + i, c: [i, i + 1] });
+function allocPressure() {
+  var a = [];
+  for (var i = 0; i < 30000; i++) a.push({ n: i });
+  for (var j = 0; j < 100; j++) a.push(new Float64Array(1024));
 }
 
-function classify(nested) {
+function grabList(sheet) {
+  var outer = sheet.cssRules[0];
+  var wrOuter = new WeakRef(outer);
+  var l = outer.cssRules;
+  var wrList = new WeakRef(l);
+  return { list: l, wrOuter: wrOuter, wrList: wrList };
+}
+
+function readParent(nested, label) {
+  log("[" + label + "] lendo parentRule...");
   var p;
   try { p = nested.parentRule; }
-  catch (e) { return "CRASH ao ler parentRule: " + e; }
-  if (p === null) return "PASS: parentRule === null";
-  if (p === undefined) return "undefined";
+  catch (e) { log("[" + label + "] CRASH ao ler parentRule: " + e); return; }
+  if (p === null) { log("[" + label + "] parentRule === null"); return; }
+  if (p === undefined) { log("[" + label + "] undefined"); return; }
+  log("[" + label + "] parentRule tipo: " + (p.constructor ? p.constructor.name : "?"));
   var ct;
-  try { ct = p.cssText; }
-  catch (e2) { return "CRASH ao ler cssText: " + e2; }
-  return "FAIL: parentRule vivo (" + (p.constructor ? p.constructor.name : "?") +
-         "), cssText = " + JSON.stringify(String(ct).slice(0, 60));
+  try { ct = p.cssText; } catch (e2) { log("[" + label + "] CRASH ao ler cssText: " + e2); return; }
+  log("[" + label + "] cssText = " + JSON.stringify(String(ct).slice(0, 60)));
 }
 
-function teardown(name) {
-  if (name === "T1") {
-    log("[teardown] document.open + document.write");
-    document.open();
-    document.write("<!DOCTYPE html><html><body>teardown</body></html>");
-    document.close();
-  } else if (name === "T2") {
-    log("[teardown] head.innerHTML='' e body.innerHTML=''");
-    document.head.innerHTML = "";
-    document.body.innerHTML = "";
-  }
+function startRun() {
+  if (running) return;
+  running = true;
+  btnRun.disabled = true;
+  run().then(function () {
+    running = false;
+    btnRun.disabled = false;
+  });
 }
 
-async function run(name) {
-  lines = [];
-  ballast = [];
-  log("=== " + name + " ===");
+async function run() {
+  var n = 1;
+  try {
+    n = (parseInt(localStorage.getItem("execucoes") || "0", 10) || 0) + 1;
+    localStorage.setItem("execucoes", String(n));
+  } catch (e) {}
 
+  out.textContent = "";
+  log("=== execucao " + n + " ===");
+
+  step("[1] criando regra");
   var style = document.createElement("style");
   document.head.appendChild(style);
   var sheet = style.sheet;
   sheet.insertRule(".outer { color: red; & .nested { color: blue; } }", 0);
-  log("[1] regra inserida");
 
-  var list = sheet.cssRules[0].cssRules;
-  var listWR = new WeakRef(list);
-  log("[2] lista obtida, length = " + list.length);
-
+  step("[2] obtendo lista dentro de grabList e deleteRule(0)");
+  var h = grabList(sheet);
   sheet.deleteRule(0);
-  log("[3] deleteRule(0)");
   await sleep(50);
 
-  gc(); await sleep(150);
-  log("[4] gc() 1. lista viva? " + (listWR.deref() !== undefined));
-
-  var nested = list[0];
-  list = null;
-  log("[5] nested obtido depois do gc1; lista solta");
-
-  teardown(name);
-  await sleep(100);
-
+  /* Fase 1: espera o wrapper da externa morrer */
+  var outerDied = -1;
   for (var r = 0; r < 40; r++) {
-    retainedPressure(100000);
-    gc();
-    await sleep(200);
-    if (listWR.deref() === undefined) {
-      log("lista MORREU na rodada " + r);
-      break;
-    }
+    step("[fase1 round " + r + "] antes do gc()");
+    gc(); allocPressure(); await sleep(150);
+    if (h.wrOuter.deref() === undefined) { outerDied = r; break; }
   }
-  if (listWR.deref() !== undefined) log("lista ainda viva apos 40 rodadas");
+  if (outerDied < 0) { log("wrapper da externa nao morreu"); return; }
+  log("wrapper da externa MORREU na rodada " + outerDied);
 
-  log("[7] lendo parentRule...");
-  log("RESULTADO: " + classify(nested));
+  /* Fase 2: obtem a aninhada e solta a lista (sem leitura antecipada) */
+  step("[fase2] obtendo nested");
+  var nested = h.list[0];
+  h.list = null;
+  log("[fase2] nested obtido; lista solta");
+
+  /* Fase 3: espera a lista morrer */
+  var listDied = -1;
+  for (var r2 = 0; r2 < 60; r2++) {
+    step("[fase3 round " + r2 + "] antes do gc()");
+    gc();
+    log("[fase3 round " + r2 + "] depois do gc()");
+    await sleep(150);
+    allocPressure();
+    await sleep(100);
+    if (h.wrList.deref() === undefined) { listDied = r2; break; }
+  }
+  if (listDied >= 0) log("lista MORREU na rodada " + listDied);
+  else log("lista ainda viva apos 60 rodadas");
+
+  step("[leitura-B0] lendo nested.cssText (nao passa pelo pai)");
+  try { log("[leitura-B0] cssText = " + JSON.stringify(String(nested.cssText).slice(0, 60))); } catch (e0) { log("[leitura-B0] CRASH em cssText: " + e0); }
+  step("[leitura-B] lendo parentRule");
+  readParent(nested, "leitura-B");
   log("FIM");
-
-  printLog("=== " + name + " ===");
 }
+
+/* Ao carregar: se sobrou log de uma queda, avisa */
+(function () {
+  var prev = null;
+  try { prev = localStorage.getItem("ultimoPasso"); } catch (e) {}
+  if (prev) {
+    out.textContent = "[sessao anterior terminou em: " + prev + "]\n" +
+                      "Clique em 'Ver log salvo' para o log completo.";
+  }
+})();
 </script>
 </body>
 </html>
