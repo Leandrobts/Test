@@ -2,16 +2,13 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>Teste commit 34f6384 — iframe</title>
+<title>DIAG — quanto tempo cada wrapper sobrevive ao gc()</title>
 </head>
 <body>
 <div>
-  <button onclick="run('orig')">0. REFERENCIA: documento principal (sem iframe)</button>
-  <button onclick="run('ifA')">A. Regra no iframe, remove iframe apos deleteRule (antes da coleta 1)</button>
-  <button onclick="run('ifB')">B. Regra no iframe, remove iframe apos coleta 1</button>
-  <button onclick="run('ifC')">C. Regra no iframe, remove iframe apos soltar a lista (antes da coleta 2)</button>
+  <button onclick="runAll()">Rodar as 4 sondas (60 rodadas cada)</button>
 </div>
-<p>Recarregue a pagina entre os botoes para que cada variacao rode isolada.</p>
+<p>Cada sonda cria um objeto, guarda so um WeakRef e pede 60 rodadas de gc() + alocacao. O log mostra em qual rodada morreu (ou se nao morreu).</p>
 <pre id="out"></pre>
 
 <script>
@@ -19,86 +16,84 @@ var out = document.getElementById("out");
 function log(s) { out.textContent += s + "\n"; }
 
 function gc() {
-    function gcRec(n) {
-        if (n < 1)
-            return {};
-        var temp = { i: "ab" + i + (i / 100000) };
-        temp += "foo";
-        gcRec(n - 1);
-    }
-    for (var i = 0; i < 10000; i++)
-        gcRec(10);
+  function gcRec(n) {
+    if (n < 1) return {};
+    var temp = { i: "ab" + i + (i / 100000) };
+    temp += "foo";
+    gcRec(n - 1);
+  }
+  for (var i = 0; i < 10000; i++) gcRec(10);
 }
 
-function wait(ms) {
-    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+function sleep(ms) {
+  return new Promise(function (r) { setTimeout(r, ms); });
 }
 
-async function run(name) {
-    out.textContent = "";
-    log("=== variacao: " + name + " ===");
+function allocPressure() {
+  var a = [];
+  for (var i = 0; i < 30000; i++) a.push({ n: i });
+  for (var j = 0; j < 100; j++) a.push(new Float64Array(1024));
+}
 
-    try {
-        /* Documento onde a regra vai morar: o principal ou um iframe */
-        var frame = null;
-        var doc = document;
-        if (name !== "orig") {
-            frame = document.createElement("iframe");
-            document.body.appendChild(frame);
-            doc = frame.contentDocument;
-        }
-
-        const style = doc.createElement("style");
-        doc.head.appendChild(style);
-        const sheet = style.sheet;
-
-        sheet.insertRule(".outer { color: red; & .nested { color: blue; } }", 0);
-        log("[1] regra inserida. cssRules.length = " + sheet.cssRules.length);
-
-        let nestedRules = sheet.cssRules[0].cssRules;
-        const wrList = new WeakRef(nestedRules);
-        log("[2] lista obtida. length = " + nestedRules.length);
-
-        sheet.deleteRule(0);
-        log("[3] deleteRule(0). cssRules.length = " + sheet.cssRules.length);
-
-        function removeFrame(stage) {
-            if (frame) {
-                frame.parentNode.removeChild(frame);
-                frame = null;
-                log("[iframe] removido " + stage);
-            }
-        }
-
-        if (name === "ifA") removeFrame("apos deleteRule");
-
-        gc();
-        log("[4] gc() 1. lista viva? " + (wrList.deref() !== undefined));
-
-        if (name === "ifB") removeFrame("apos coleta 1");
-
-        const nested = nestedRules[0];
-        nestedRules = null;
-        log("[5] nested obtido e lista solta");
-
-        if (name === "ifC") removeFrame("apos soltar a lista");
-
-        gc();
-        log("[6] gc() 2. lista morreu? " + (wrList.deref() === undefined));
-
-        log("[7] lendo parentRule...");
-        const p = nested.parentRule;
-        if (p === null) {
-            log("PASS");
-        } else {
-            let ct;
-            try { ct = p.cssText; } catch (e) { ct = "EXCECAO em cssText: " + e; }
-            log("FAIL: parentRule is " + (p && p.constructor ? p.constructor.name : p) +
-                " | cssText = " + JSON.stringify(String(ct).slice(0, 80)));
-        }
-    } catch (err) {
-        log("EXCECAO: " + err);
+/* Roda ate o WeakRef morrer. Cada sonda cria o objeto dentro de build()
+   para que nada fique no escopo de run(). */
+async function probe(label, build) {
+  var wr = build();
+  await sleep(50);
+  for (var r = 0; r < 60; r++) {
+    gc();
+    allocPressure();
+    await sleep(150);
+    if (wr.deref() === undefined) {
+      log(label + ": MORREU na rodada " + r);
+      return;
     }
+  }
+  log(label + ": ainda vivo apos 60 rodadas");
+}
+
+/* Sondas */
+function buildObjeto() {
+  return new WeakRef({ x: 1 });
+}
+
+function buildDiv() {
+  var d = document.createElement("div");
+  return new WeakRef(d);
+}
+
+function buildListaSemFilho() {
+  /* Regra sem nesting: a lista existe, mas nao ha filho segurado */
+  var el = document.createElement("style");
+  document.head.appendChild(el);
+  el.sheet.insertRule(".a { color: red; }", 0);
+  var wr = new WeakRef(el.sheet.cssRules[0].cssRules);
+  el.sheet.deleteRule(0);
+  document.head.removeChild(el);
+  return wr;
+}
+
+function buildListaComNested() {
+  /* Mesmo caso da ordem oficial, mas o nested NAO fica guardado:
+     a lista nasce e morre dentro desta funcao */
+  var el = document.createElement("style");
+  document.head.appendChild(el);
+  el.sheet.insertRule(".outer { color: red; & .nested { color: blue; } }", 0);
+  var l = el.sheet.cssRules[0].cssRules;
+  var wr = new WeakRef(l);
+  el.sheet.deleteRule(0);
+  document.head.removeChild(el);
+  return wr;
+}
+
+async function runAll() {
+  out.textContent = "";
+  log("=== sondas ===");
+  await probe("1. objeto JS comum", buildObjeto);
+  await probe("2. elemento DIV solto", buildDiv);
+  await probe("3. lista de regra sem filho", buildListaSemFilho);
+  await probe("4. lista de regra com nested (nested nao guardado)", buildListaComNested);
+  log("FIM");
 }
 </script>
 </body>
