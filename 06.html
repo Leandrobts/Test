@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>slotassign instrumentado</title>
+<title>slotassign v8</title>
 </head>
 <body>
 <pre id="log"></pre>
@@ -12,64 +12,95 @@
 (async function main () {
   'use strict';
 
+  // ---------- configuração ----------
+  const CTRL_N = 300;
+  const MAX_ROUNDS = 40;
+  const CKPT = 'slotassign_v8_ckpt';
+
+  // Controle positivo: eventos espúrios reportados na v4 (g=100, p=84..87).
+  // Se não reaparecerem, a pipeline não reproduz a condição da v4 e os negativos não valem.
+  const BATCHES = [{ g: 100, ps: [84, 85, 86, 87], tag: 'ctrl-v4' }];
+
+  // Varredura: começa em g-20 porque a v3 e a v4 viram eventos em p=g-16..g-13.
+  // A v6 e a v7 começavam em p=g e não cobriam essa região.
+  for (let g = 40; g <= 140; g += 10) {
+    const ps = [];
+    for (let p = Math.max(1, g - 20); p <= 3 * g; p++) ps.push(p);
+    BATCHES.push({ g, ps, tag: 'sweep' });
+  }
+
+  // ---------- log ----------
   const logEl = document.getElementById('log');
   const jsonEl = document.getElementById('json');
   const out = [];
   const T0 = performance.now();
   function log (msg) {
     out.push('[' + ((performance.now() - T0) / 1000).toFixed(2) + 's] ' + msg);
-    logEl.textContent = out.slice(-300).join('\n');
+    logEl.textContent = out.slice(-400).join('\n');
   }
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const flush = () => sleep(0);
-  const HAS_WEAKREF = typeof WeakRef === 'function';
   const median = arr => {
     if (!arr.length) return 0;
     const s = arr.slice().sort((a, b) => a - b);
     return s[s.length >> 1];
   };
+  const minOf = arr => (arr.length ? Math.min.apply(null, arr) : 0);
+  const maxOf = arr => (arr.length ? Math.max.apply(null, arr) : 0);
+  const isAnom = r => !!(r.err || r.problems.length || r.tSc !== 1 || r.oSc !== 0);
 
-  // Checkpoint: se a página cair, a próxima abertura mostra o último caso iniciado.
-  const CKPT = 'slotassign_instr_ckpt';
+  // Conta refs cujo alvo já foi coletado. deref() mantém o alvo vivo até o fim do job atual,
+  // por isso cada contagem é seguida de await flush() antes de qualquer gc() ou trigger.
+  function countDead (refs) {
+    let n = 0;
+    for (let i = 0; i < refs.length; i++) if (refs[i].deref() === undefined) n++;
+    return n;
+  }
+
+  // ---------- checkpoint ----------
   try {
     const prev = localStorage.getItem(CKPT);
     if (prev) log('AVISO: execução anterior não terminou. Último caso iniciado: ' + prev);
     localStorage.removeItem(CKPT);
   } catch (e) { log('localStorage indisponível: ' + e); }
-  function ckpt (obj) {
-    try { localStorage.setItem(CKPT, JSON.stringify(obj)); } catch (e) {}
+  function ckpt (o) {
+    try { localStorage.setItem(CKPT, JSON.stringify(o)); } catch (e) {}
   }
 
-  log('WeakRef disponível: ' + HAS_WEAKREF);
-
-  // Pressão de alocação para incentivar coleta de lixo (não força GC).
-  function pressure () {
-    const a = [];
-    for (let i = 0; i < 20000; i++) a.push({ n: i, s: 'x' + i });
-    for (let j = 0; j < 50; j++) a.push(new Float64Array(8192));
-    return a.length;
+  if (typeof WeakRef !== 'function') {
+    log('ABORTADO: WeakRef indisponível. Sem isso não há contagem de nulos.');
+    return;
   }
+  log('v8 iniciando. Lotes: ' + BATCHES.length);
 
-  // Confirma coleta dos fantasmas via WeakRef, com polling.
-  async function collectGhosts (refs) {
-    if (!HAS_WEAKREF) {
-      for (let r = 0; r < 10; r++) { pressure(); await sleep(80); }
-      return { alive: -1, rounds: 10 };
+  // ---------- GC: gc() original, restaurado ----------
+  function gc () {
+    function gcRec (n) {
+      if (n < 1) return {};
+      var temp = { i: 'ab' + i + (i / 100000) };
+      temp += 'foo';
+      gcRec(n - 1);
     }
-    let alive = refs.length, rounds = 0;
-    while (rounds < 25) {
-      pressure();
+    for (var i = 0; i < 10000; i++) gcRec(10);
+  }
+
+  async function collectAll (batchGhostRefs, ctrlRefs) {
+    let rounds = 0, ghostDead = 0, ctrlDead = 0;
+    while (rounds < MAX_ROUNDS) {
+      gc();
       await sleep(80);
       rounds++;
-      alive = 0;
-      for (let i = 0; i < refs.length; i++) if (refs[i].deref() !== undefined) alive++;
-      if (alive === 0) break;
+      ghostDead = countDead(batchGhostRefs);
+      ctrlDead = countDead(ctrlRefs);
+      await flush();
+      if (ghostDead === batchGhostRefs.length && ctrlDead === ctrlRefs.length) break;
     }
-    return { alive, rounds };
+    return { rounds, ghostDead, ctrlDead };
   }
 
-  function setup (g, p, refs) {
+  // ---------- casos ----------
+  function setup (g, p, tag, batchGhostRefs) {
     const host = document.body.appendChild(document.createElement('div'));
     const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
 
@@ -80,13 +111,19 @@
     targetSlot.assign(childA);
     otherSlot.assign(childB);
 
+    const gRefs = [];
     for (let i = 0; i < g; i++) {
       const ghost = shadowRoot.appendChild(document.createElement('slot'));
       ghost.remove();
-      if (HAS_WEAKREF) refs.push(new WeakRef(ghost));
+      const ref = new WeakRef(ghost);
+      gRefs.push(ref);
+      batchGhostRefs.push(ref);
     }
 
-    return { g, p, host, targetSlot, otherSlot, childA, childB, newSpan: null, tCount: 0, oCount: 0 };
+    return {
+      g, p, tag, host, targetSlot, otherSlot, childA, childB,
+      gRefs, newSpan: null, tCount: 0, oCount: 0
+    };
   }
 
   function attachCounters (c) {
@@ -94,7 +131,6 @@
     c.otherSlot.addEventListener('slotchange', () => { c.oCount++; });
   }
 
-  // Checagem de consistência após o trigger (fora da janela).
   function check (c) {
     const problems = [];
     const tn = c.targetSlot.assignedNodes() || [];
@@ -102,13 +138,20 @@
     const on = c.otherSlot.assignedNodes() || [];
     if (on.length !== 1 || on[0] !== c.childB) problems.push('otherNodes=' + on.length);
     if (c.childA.assignedSlot !== null) problems.push('childA_ainda_atribuido');
-    if (c.newSpan.assignedSlot !== c.targetSlot) problems.push('newSpan_slot_errado');
+    if (c.newSpan && c.newSpan.assignedSlot !== c.targetSlot) problems.push('newSpan_slot_errado');
     return problems;
   }
 
   async function runCase (c) {
-    const rec = { g: c.g, p: c.p, err: null, problems: [], dtPump: 0, dtAssign: 0, tSc: -1, oSc: -1, outlier: false };
-    ckpt({ g: c.g, p: c.p });
+    const rec = {
+      tag: c.tag, g: c.g, p: c.p, err: null, problems: [],
+      deadBefore: 0, deadAfter: 0, dtPump: 0, dtAssign: 0, tSc: -1, oSc: -1
+    };
+    ckpt({ tag: c.tag, g: c.g, p: c.p });
+
+    rec.deadBefore = countDead(c.gRefs);
+    await flush();
+
     try {
       let t = performance.now();
       for (let i = 0; i < c.p; i++) c.targetSlot.assignedNodes();
@@ -123,35 +166,36 @@
     } catch (e) {
       rec.err = ((e && e.name) || 'Error') + ': ' + ((e && e.message) || String(e));
     }
+
     await flush();
     rec.tSc = c.tCount;
     rec.oSc = c.oCount;
+    rec.deadAfter = countDead(c.gRefs);
+    await flush();
+
     try { c.host.remove(); } catch (e) { rec.err = rec.err || 'remove: ' + e; }
     return rec;
   }
 
-  function isAnom (r) {
-    return !!(r.err || r.problems.length || r.tSc !== 1 || r.oSc !== 0 || r.outlier);
-  }
-
-  // ---- Execução em lotes por g ----
-  const GS = [];
-  for (let g = 40; g <= 140; g += 10) GS.push(g);
+  // ---------- execução ----------
   const results = [];
+  const batches = [];
 
-  for (const g of GS) {
-    const refs = [];
-    const cases = [];
+  for (const B of BATCHES) {
+    const { g, ps, tag } = B;
+    const batchGhostRefs = [];
+    const ctrlRefs = [];
+    for (let i = 0; i < CTRL_N; i++) ctrlRefs.push(new WeakRef({ k: i }));
 
     let t = performance.now();
-    for (let p = g; p <= 3 * g; p++) cases.push(setup(g, p, refs));
+    const cases = [];
+    for (const p of ps) cases.push(setup(g, p, tag, batchGhostRefs));
     await flush();
     for (const c of cases) attachCounters(c);
     const tSetup = performance.now() - t;
 
     t = performance.now();
-    const gcInfo = await collectGhosts(refs);
-    await flush();
+    const gcInfo = await collectAll(batchGhostRefs, ctrlRefs);
     const tGc = performance.now() - t;
 
     t = performance.now();
@@ -159,49 +203,72 @@
     const tLayout = performance.now() - t;
 
     t = performance.now();
-    for (const c of cases) results.push(await runCase(c));
+    const br = [];
+    for (const c of cases) {
+      const r = await runCase(c);
+      br.push(r);
+      results.push(r);
+    }
     const tTrig = performance.now() - t;
 
-    const nErrLote = results.filter(r => r.g === g && r.err).length;
-    const nSc = results.filter(r => r.g === g && (r.tSc !== 1 || r.oSc !== 0)).length;
-    log(`g=${g} casos=${cases.length} setup=${tSetup.toFixed(0)}ms gc=${tGc.toFixed(0)}ms ` +
-        `fantasmas_vivos=${gcInfo.alive}/${refs.length} rodadas_gc=${gcInfo.rounds} ` +
-        `layout=${tLayout.toFixed(1)}ms trigger=${tTrig.toFixed(0)}ms ` +
-        `erros=${nErrLote} slotchange_anomalo=${nSc}`);
+    const dB = br.map(r => r.deadBefore);
+    const nAnom = br.filter(isAnom).length;
+    const nErr = br.filter(r => r.err).length;
+    const nCons = br.filter(r => r.problems.length).length;
+
+    batches.push({
+      tag, g, cases: cases.length, rounds: gcInfo.rounds,
+      ctrlDead: gcInfo.ctrlDead, ghostDead: gcInfo.ghostDead, ghostTotal: batchGhostRefs.length,
+      deadBefore: [minOf(dB), median(dB), maxOf(dB)],
+      tSetup: +tSetup.toFixed(1), tGc: +tGc.toFixed(1), tLayout: +tLayout.toFixed(1), tTrig: +tTrig.toFixed(1),
+      anomalies: nAnom, errors: nErr, inconsistent: nCons
+    });
+
+    log(`[${tag}] g=${g} casos=${cases.length} rodadas=${gcInfo.rounds} ` +
+        `ctrl_mortos=${gcInfo.ctrlDead}/${CTRL_N} fantasmas_mortos=${gcInfo.ghostDead}/${batchGhostRefs.length} ` +
+        `mortos_por_caso(min/med/max)=${minOf(dB)}/${median(dB)}/${maxOf(dB)} ` +
+        `setup=${tSetup.toFixed(0)}ms gc=${tGc.toFixed(0)}ms trigger=${tTrig.toFixed(0)}ms ` +
+        `erros=${nErr} inconsistentes=${nCons} anomalias=${nAnom}`);
   }
 
-  // ---- Outliers de dtAssign ----
-  const dts = results.map(r => r.dtAssign);
-  const med = median(dts);
-  const mad = median(dts.map(d => Math.abs(d - med)));
-  const thr = Math.max(med * 5, med + 3 * mad, 1);
-  for (const r of results) r.outlier = r.dtAssign > thr;
-
-  const anomalies = results.filter(isAnom);
-  const nErr = results.filter(r => r.err).length;
-  const nCons = results.filter(r => r.problems.length).length;
-  const nSc = results.filter(r => r.tSc !== 1 || r.oSc !== 0).length;
-  const nOut = results.filter(r => r.outlier).length;
-  log(`TOTAL casos=${results.length} erros=${nErr} inconsistentes=${nCons} ` +
-      `slotchange_anomalo=${nSc} outliers=${nOut} ` +
-      `dtAssign: mediana=${med.toFixed(3)}ms mad=${mad.toFixed(3)}ms limiar=${thr.toFixed(3)}ms`);
-
-  // ---- Anomalias por g, com correlação g/p ----
-  for (const g of GS) {
-    const list = results.filter(r => r.g === g && isAnom(r));
-    if (!list.length) { log(`g=${g}: sem anomalias`); continue; }
-    const desc = list.slice(0, 40).map(r =>
-      `p=${r.p}(p-g=${r.p - g})` +
-      (r.err ? ' ERR[' + r.err + ']' : '') +
-      (r.problems.length ? ' CONS[' + r.problems.join('|') + ']' : '') +
-      ((r.tSc !== 1) ? ' tSC=' + r.tSc : '') +
-      ((r.oSc !== 0) ? ' oSC=' + r.oSc : '') +
-      (r.outlier ? ' DT=' + r.dtAssign.toFixed(3) : '')
-    ).join('; ');
-    log(`g=${g}: ${list.length} anomalias -> ${desc}`);
+  // ---------- análise ----------
+  const anom = results.filter(isAnom);
+  const frac = r => (r.g ? r.deadBefore / r.g : 0);
+  const buckets = [
+    { name: 'nenhum morto (0%)', f: r => r.deadBefore === 0 },
+    { name: 'parcial (1-50%)', f: r => r.deadBefore > 0 && frac(r) <= 0.5 },
+    { name: 'maioria (51-99%)', f: r => frac(r) > 0.5 && r.deadBefore < r.g },
+    { name: 'todos (100%)', f: r => r.deadBefore === r.g }
+  ];
+  log('--- varredura: anomalias por fração de fantasmas mortos antes do trigger ---');
+  for (const b of buckets) {
+    const sel = results.filter(r => r.tag === 'sweep' && b.f(r));
+    log(`${b.name}: casos=${sel.length} anomalias=${sel.filter(isAnom).length}`);
   }
 
-  jsonEl.textContent = JSON.stringify(anomalies.slice(0, 2000), null, 1);
+  const pos = results.filter(r => r.tag === 'ctrl-v4');
+  const posAnom = pos.filter(isAnom);
+  log(`controle positivo v4 (g=100, p=84..87): anomalias=${posAnom.length}/${pos.length} ` +
+      `p=[${posAnom.map(r => r.p).join(',')}] mortos_antes=[${pos.map(r => r.deadBefore).join(',')}]`);
+
+  const sweep = results.filter(r => r.tag === 'sweep');
+  const sweepAnom = sweep.filter(isAnom);
+  const sweepWithNulls = sweep.filter(r => r.deadBefore > 0).length;
+  log(`varredura: casos=${sweep.length} anomalias=${sweepAnom.length} casos_com_nulos=${sweepWithNulls}`);
+
+  if (posAnom.length === 0) {
+    log('VEREDITO: controle positivo NAO reproduzido. Os negativos desta execucao nao dizem nada sobre o bug.');
+  } else if (sweepAnom.length === 0) {
+    log('VEREDITO: controle positivo reproduzido e varredura sem anomalia. Negativo apenas para os intervalos varridos.');
+  } else {
+    log('VEREDITO: anomalias na varredura. Ver JSON e checar se ocorrem em casos com nulos observados.');
+  }
+
+  jsonEl.textContent = JSON.stringify({
+    batches,
+    positiveControl: { casos: pos.length, anomalias: posAnom.length },
+    anomalies: anom.slice(0, 500)
+  }, null, 1);
 
   try { localStorage.removeItem(CKPT); } catch (e) {}
   log('FIM');
