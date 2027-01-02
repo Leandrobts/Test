@@ -1,34 +1,17 @@
 
 <!DOCTYPE html>
 <html>
-<head>
-<meta charset="utf-8">
-<title>ManualSlotAssignment - Original Sweep</title>
-<style>
-body {
-    background: white;
-    color: black;
-    font: 15px monospace;
-    padding: 12px;
-}
-#out {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-}
-</style>
-</head>
 <body>
-<pre id="out">Preparing...</pre>
-
+<pre id="out"></pre>
 <script>
-(function () {
-"use strict";
-
 var out = document.getElementById("out");
-
 function log(s) {
     out.textContent += s + "\n";
 }
+
+var CONTROL = location.hash === "#control";
+var GC_DELAY = 150;
+var MAX_GC_ROUNDS = 15;
 
 function gc() {
     function gcRec(n) {
@@ -38,33 +21,32 @@ function gc() {
         temp += "foo";
         gcRec(n - 1);
     }
-
     for (var i = 0; i < 10000; i++)
         gcRec(10);
 }
 
+function sleep(ms) {
+    return new Promise(function(resolve) {
+        setTimeout(resolve, ms);
+    });
+}
+
 function pressure() {
     var a = [];
-
     for (var i = 0; i < 10000; i++)
         a.push({ n: i });
 
     for (var j = 0; j < 100; j++)
         a.push(new Float64Array(1024));
-
-    return a.length;
-}
-
-function tick() {
-    return new Promise(function(resolve) {
-        setTimeout(resolve, 150);
-    });
 }
 
 function setup(ghosts, pumps) {
     var host = document.body.appendChild(
         document.createElement("div")
     );
+
+    host.style.cssText =
+        "display:block;width:100px;height:100px";
 
     var shadowRoot = host.attachShadow({
         mode: "open",
@@ -90,35 +72,49 @@ function setup(ghosts, pumps) {
     targetSlot.assign(childA);
     otherSlot.assign(childB);
 
-    var refs = [];
+    var weakGhosts = [];
 
     for (var i = 0; i < ghosts; i++) {
-        var ghost = document.createElement("slot");
+        var ghost = shadowRoot.appendChild(
+            document.createElement("slot")
+        );
 
-        refs.push(new WeakRef(ghost));
-
-        shadowRoot.appendChild(ghost).remove();
+        weakGhosts.push(new WeakRef(ghost));
+        ghost.remove();
     }
 
     return {
         host: host,
         targetSlot: targetSlot,
         pumps: pumps,
-        refs: refs,
-        ghosts: ghosts
+        weakGhosts: weakGhosts
     };
+}
+
+function countDead(cases) {
+    var dead = 0;
+    var total = 0;
+
+    for (var i = 0; i < cases.length; i++) {
+        var refs = cases[i].weakGhosts;
+
+        for (var j = 0; j < refs.length; j++) {
+            total++;
+            if (refs[j].deref() === undefined)
+                dead++;
+        }
+    }
+
+    return { dead: dead, total: total };
 }
 
 function trigger(testCase) {
     var host = testCase.host;
     var targetSlot = testCase.targetSlot;
-    var pumps = testCase.pumps;
 
-    // Original pump sequence.
-    for (var i = 0; i < pumps; i++)
+    for (var i = 0; i < testCase.pumps; i++)
         targetSlot.assignedNodes();
 
-    // Original reassignment and teardown sequence.
     targetSlot.assign(
         host.appendChild(document.createElement("span"))
     );
@@ -126,78 +122,107 @@ function trigger(testCase) {
     host.remove();
 }
 
-function countDead(refs) {
-    var dead = 0;
-
-    for (var i = 0; i < refs.length; i++) {
-        if (!refs[i].deref())
-            dead++;
-    }
-
-    return dead;
-}
-
 async function main() {
+    log("ManualSlotAssignment GC Timing v1");
+    log("Mode: " + (CONTROL ? "CONTROL" : "NORMAL"));
+    log("GC delay: " + GC_DELAY + " ms");
+    log("");
+
     var cases = [];
-    var allRefs = [];
-    var totalGhosts = 0;
 
     log("Building original sweep...");
 
-    // Preserve original loop order and ranges.
     for (var ghosts = 20; ghosts <= 100; ghosts += 10) {
         for (var pumps = ghosts; pumps <= ghosts * 3; pumps++) {
-            var testCase = setup(ghosts, pumps);
-
-            cases.push(testCase);
-
-            totalGhosts += ghosts;
-
-            for (var j = 0; j < testCase.refs.length; j++)
-                allRefs.push(testCase.refs[j]);
+            cases.push(setup(ghosts, pumps));
         }
     }
 
+    var totalGhosts = 0;
+
+    for (var i = 0; i < cases.length; i++)
+        totalGhosts += cases[i].weakGhosts.length;
+
     log("Cases: " + cases.length);
     log("Ghost slots: " + totalGhosts);
-    log("Starting GC...");
 
-    var dead = countDead(allRefs);
+    if (CONTROL) {
+        // Keep the hosts and slots alive for the control run.
+        log("Control references retained.");
+    }
 
-    for (var round = 1; round <= 30; round++) {
-        if (dead === totalGhosts)
-            break;
+    log("");
+    log("Starting GC phase...");
+
+    var status = countDead(cases);
+
+    for (var round = 1;
+         round <= MAX_GC_ROUNDS && status.dead < status.total;
+         round++) {
 
         gc();
         pressure();
 
-        await tick();
+        await sleep(GC_DELAY);
 
-        dead = countDead(allRefs);
-        log("GC " + round + ": " + dead + "/" + totalGhosts);
+        status = countDead(cases);
+
+        log(
+            "GC " + round + ": " +
+            status.dead + "/" + status.total
+        );
     }
 
-    log("Collected: " + dead + "/" + totalGhosts);
+    log("");
+    log("Collection: " + status.dead + "/" + status.total);
 
-    // Original single layout pass.
+    if (status.dead !== status.total) {
+        log("WARNING: not all ghost slots collected.");
+    }
+
+    // Release temporary stack activity and allow another GC opportunity.
+    gc();
+    pressure();
+    await sleep(GC_DELAY);
+
+    status = countDead(cases);
+
+    log("Final collection check: " +
+        status.dead + "/" + status.total);
+
+    log("Forcing layout...");
     document.body.offsetHeight;
 
-    log("Layout complete.");
+    log("Final timing pause: " + GC_DELAY + " ms");
+    await sleep(GC_DELAY);
+
+    log("");
     log("Starting synchronous trigger sweep...");
 
-    // No await, timer, or layout between cases.
-    for (var i = 0; i < cases.length; i++)
-        trigger(cases[i]);
+    var completed = 0;
+
+    for (var k = 0; k < cases.length; k++) {
+        trigger(cases[k]);
+        completed++;
+    }
 
     log("Sweep returned.");
-    log("Cases completed: " + cases.length);
-    log("All hosts removed.");
+    log("Cases completed: " + completed);
+
+    var removed = 0;
+
+    for (var n = 0; n < cases.length; n++) {
+        if (!cases[n].host.isConnected)
+            removed++;
+    }
+
+    log("Hosts removed: " + removed + "/" + cases.length);
+    log("Finished.");
 }
 
 main().catch(function(e) {
-    log("JS ERROR: " + e);
+    log("ERROR: " + e);
 });
-})();
 </script>
 </body>
 </html>
