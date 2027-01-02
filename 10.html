@@ -1,187 +1,243 @@
-
 <!DOCTYPE html>
-<html>
+<html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<title>ManualSlotAssignment PS4 Test</title>
-<style>
-body {
-    font-family: sans-serif;
-    background: white;
-    color: black;
-}
-#stage {
-    position: absolute;
-    left: 10px;
-    top: 100px;
-}
-.host {
-    display: block;
-    position: relative;
-    width: 600px;
-    height: 400px;
-    border: 1px solid black;
-}
-.light {
-    display: block;
-    width: 20px;
-    height: 20px;
-}
-</style>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>slotassign v7 - controle de GC</title>
 </head>
 <body>
-
-<button id="run" onclick="runTest()">Run test</button>
 <pre id="log"></pre>
-<div id="stage"></div>
-
+<pre id="json"></pre>
 <script>
-var output = document.getElementById("log");
-var stage = document.getElementById("stage");
+(async function main () {
+  'use strict';
 
-function log(s) {
-    output.textContent += s + "\n";
-}
+  const logEl = document.getElementById('log');
+  const jsonEl = document.getElementById('json');
+  const out = [];
+  const T0 = performance.now();
+  function log (msg) {
+    out.push('[' + ((performance.now() - T0) / 1000).toFixed(2) + 's] ' + msg);
+    logEl.textContent = out.slice(-400).join('\n');
+  }
 
-function gc() {
-    function gcRec(n) {
-        if (n < 1)
-            return {};
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const flush = () => sleep(0);
+  const median = arr => {
+    if (!arr.length) return 0;
+    const s = arr.slice().sort((a, b) => a - b);
+    return s[s.length >> 1];
+  };
+  const countAlive = refs => {
+    let n = 0;
+    for (let i = 0; i < refs.length; i++) if (refs[i].deref() !== undefined) n++;
+    return n;
+  };
 
-        var temp = {
-            i: "ab" + i + (i / 100000)
-        };
+  // Checkpoint: se a página cair, a próxima abertura mostra o último caso iniciado.
+  const CKPT = 'slotassign_v7_ckpt';
+  try {
+    const prev = localStorage.getItem(CKPT);
+    if (prev) log('AVISO: execução anterior não terminou. Último caso iniciado: ' + prev);
+    localStorage.removeItem(CKPT);
+  } catch (e) { log('localStorage indisponível: ' + e); }
+  function ckpt (o) {
+    try { localStorage.setItem(CKPT, JSON.stringify(o)); } catch (e) {}
+  }
 
-        temp += "foo";
-        gcRec(n - 1);
+  if (typeof WeakRef !== 'function') {
+    log('ABORTADO: WeakRef indisponível; sem isso não há como validar o GC.');
+    return;
+  }
+  log('WeakRef disponível. Iniciando v7.');
+
+  // Pressão de alocação crescente. Não força GC; apenas incentiva.
+  let sink = 0;
+  function pressure (n) {
+    const a = [];
+    for (let i = 0; i < n; i++) a.push({ n: i, s: 'x' + i });
+    const arrays = Math.ceil(n / 400);
+    for (let j = 0; j < arrays; j++) a.push(new Float64Array(8192));
+    sink = a.length;
+    return sink;
+  }
+
+  // Controle: objetos JS sem nenhuma referência, observados por WeakRef.
+  // Se não morrerem, o GC não está coletando nesse lote e o resultado é inválido.
+  function makeCtrl (n, refs) {
+    for (let i = 0; i < n; i++) refs.push(new WeakRef({ k: i }));
+  }
+
+  const MAX_ROUNDS = 40;
+  async function collectAll (gRefs, cRefs) {
+    let rounds = 0, gAlive = gRefs.length, cAlive = cRefs.length;
+    while (rounds < MAX_ROUNDS) {
+      pressure(Math.min(20000 + rounds * 4000, 120000));
+      await sleep(80);
+      rounds++;
+      cAlive = countAlive(cRefs);
+      gAlive = countAlive(gRefs);
+      if (cAlive === 0 && gAlive === 0) break;
+    }
+    return { rounds, gAlive, cAlive };
+  }
+
+  function setup (g, p, gRefs) {
+    const host = document.body.appendChild(document.createElement('div'));
+    const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
+
+    const targetSlot = shadowRoot.appendChild(document.createElement('slot'));
+    const otherSlot = shadowRoot.appendChild(document.createElement('slot'));
+    const childA = host.appendChild(document.createElement('span'));
+    const childB = host.appendChild(document.createElement('span'));
+    targetSlot.assign(childA);
+    otherSlot.assign(childB);
+
+    for (let i = 0; i < g; i++) {
+      const ghost = shadowRoot.appendChild(document.createElement('slot'));
+      ghost.remove();
+      gRefs.push(new WeakRef(ghost));
     }
 
-    for (var i = 0; i < 10000; i++)
-        gcRec(10);
-}
+    return { g, p, host, targetSlot, otherSlot, childA, childB, newSpan: null, tCount: 0, oCount: 0 };
+  }
 
-function pressure() {
-    var a = [];
+  // Contadores são anexados após o flush do setup, para contar só o trigger.
+  function attachCounters (c) {
+    c.targetSlot.addEventListener('slotchange', () => { c.tCount++; });
+    c.otherSlot.addEventListener('slotchange', () => { c.oCount++; });
+  }
 
-    for (var i = 0; i < 10000; i++)
-        a.push({ n: i });
+  function check (c) {
+    const problems = [];
+    const tn = c.targetSlot.assignedNodes() || [];
+    if (tn.length !== 1 || tn[0] !== c.newSpan) problems.push('targetNodes=' + tn.length);
+    const on = c.otherSlot.assignedNodes() || [];
+    if (on.length !== 1 || on[0] !== c.childB) problems.push('otherNodes=' + on.length);
+    if (c.childA.assignedSlot !== null) problems.push('childA_ainda_atribuido');
+    if (c.newSpan && c.newSpan.assignedSlot !== c.targetSlot) problems.push('newSpan_slot_errado');
+    return problems;
+  }
 
-    for (var j = 0; j < 100; j++)
-        a.push(new Float64Array(1024));
-}
-
-function checkCase(testCase, index) {
-    const { host, targetSlot } = testCase;
-
-    return {
-        index: index,
-        hostConnected: host.isConnected,
-        hostHasRenderer: host.getClientRects().length > 0,
-        slotConnected: targetSlot.isConnected,
-        assignedCount: targetSlot.assignedNodes().length
+  async function runCase (c, valid) {
+    const rec = {
+      g: c.g, p: c.p, valid, err: null, problems: [],
+      dtPump: 0, dtAssign: 0, tSc: -1, oSc: -1, outlier: false
     };
-}
-
-function setup(ghostCount, activeSlotCount) {
-    var host = document.createElement("div");
-    host.className = "host";
-    stage.appendChild(host);
-
-    var shadowRoot = host.attachShadow({
-        mode: "open",
-        slotAssignment: "manual"
-    });
-
-    var targetSlot = document.createElement("slot");
-    shadowRoot.appendChild(targetSlot);
-
-    var child = document.createElement("span");
-    child.className = "light";
-    host.appendChild(child);
-    targetSlot.assign(child);
-
-    var activeSlots = [];
-
-    for (var i = 0; i < activeSlotCount; i++) {
-        var active = document.createElement("slot");
-        shadowRoot.appendChild(active);
-        active.assignedNodes();
-        activeSlots.push(active);
-    }
-
-    for (var j = 0; j < ghostCount; j++) {
-        var ghost = document.createElement("slot");
-        shadowRoot.appendChild(ghost);
-        ghost.assignedNodes();
-        ghost.remove();
-        ghost = null;
-    }
-
-    return {
-        host: host,
-        targetSlot: targetSlot,
-        activeSlots: activeSlots
-    };
-}
-
-function runTest() {
-    output.textContent = "";
-    log("BUTTON CLICKED");
-
+    ckpt({ g: c.g, p: c.p, valid });
     try {
-        stage.textContent = "";
+      let t = performance.now();
+      for (let i = 0; i < c.p; i++) c.targetSlot.assignedNodes();
+      rec.dtPump = performance.now() - t;
 
-        log("Checking APIs...");
-        log("attachShadow: " + !!Element.prototype.attachShadow);
-        log("slot.assign: " + !!HTMLSlotElement.prototype.assign);
+      c.newSpan = c.host.appendChild(document.createElement('span'));
+      t = performance.now();
+      c.targetSlot.assign(c.newSpan);
+      rec.dtAssign = performance.now() - t;
 
-        if (!Element.prototype.attachShadow ||
-            !HTMLSlotElement.prototype.assign) {
-            log("Required API unavailable.");
-            return;
-        }
-
-        log("Creating test case...");
-
-        var testCase = setup(40, 520);
-
-        log("Setup complete.");
-
-        void testCase.host.offsetHeight;
-        void document.body.offsetHeight;
-
-        log("Host renderer: " +
-            (testCase.host.getClientRects().length > 0));
-
-        log("Running GC helper...");
-        gc();
-
-        log("Running memory pressure...");
-        pressure();
-
-        log("Triggering reassignment...");
-
-        var replacement = document.createElement("span");
-        replacement.className = "light";
-        testCase.host.appendChild(replacement);
-
-        testCase.targetSlot.assign(replacement);
-
-        log("Assignment returned.");
-
-        var result = checkCase(testCase, 0);
-
-        log("hostConnected: " + result.hostConnected);
-        log("hostHasRenderer: " + result.hostHasRenderer);
-        log("slotConnected: " + result.slotConnected);
-        log("assignedCount: " + result.assignedCount);
-
-        log("TEST COMPLETED");
+      rec.problems = check(c);
     } catch (e) {
-        log("EXCEPTION: " + e);
+      rec.err = ((e && e.name) || 'Error') + ': ' + ((e && e.message) || String(e));
     }
-}
-</script>
+    await flush();
+    rec.tSc = c.tCount;
+    rec.oSc = c.oCount;
+    try { c.host.remove(); } catch (e) { rec.err = rec.err || 'remove: ' + e; }
+    return rec;
+  }
 
+  const isAnom = r => !!(r.err || r.problems.length || r.tSc !== 1 || r.oSc !== 0);
+
+  // ---- Lotes ----
+  const GS = [];
+  for (let g = 40; g <= 140; g += 10) GS.push(g);
+  const CTRL_N = 300;
+  const results = [];
+  const batches = [];
+
+  for (const g of GS) {
+    const gRefs = [];
+    const cRefs = [];
+    makeCtrl(CTRL_N, cRefs);
+
+    let t = performance.now();
+    const cases = [];
+    for (let p = g; p <= 3 * g; p++) cases.push(setup(g, p, gRefs));
+    await flush();
+    for (const c of cases) attachCounters(c);
+    const tSetup = performance.now() - t;
+
+    t = performance.now();
+    const gc = await collectAll(gRefs, cRefs);
+    await flush();
+    const tGc = performance.now() - t;
+
+    const valid = gc.cAlive === 0 && gc.gAlive === 0;
+    // Controle morreu mas fantasmas não: o engine retém os nós, não é o JS da página.
+    const retention = gc.cAlive === 0 && gc.gAlive > 0;
+
+    t = performance.now();
+    document.body.offsetHeight;
+    const tLayout = performance.now() - t;
+
+    t = performance.now();
+    for (const c of cases) results.push(await runCase(c, valid));
+    const tTrig = performance.now() - t;
+
+    const batch = {
+      g, cases: cases.length, valid, retention,
+      ctrlAlive: gc.cAlive, ghostAlive: gc.gAlive, rounds: gc.rounds,
+      tSetup: +tSetup.toFixed(1), tGc: +tGc.toFixed(1), tLayout: +tLayout.toFixed(1), tTrig: +tTrig.toFixed(1)
+    };
+    batches.push(batch);
+
+    const nAnom = results.filter(r => r.g === g && isAnom(r)).length;
+    const nErr = results.filter(r => r.g === g && r.err).length;
+    log(`g=${g} valido=${valid} ctrl_vivos=${gc.cAlive}/${CTRL_N} fantasmas_vivos=${gc.gAlive}/${gRefs.length} ` +
+        `rodadas=${gc.rounds} retencao_engine=${retention} gc=${tGc.toFixed(0)}ms ` +
+        `setup=${tSetup.toFixed(0)}ms trigger=${tTrig.toFixed(0)}ms erros=${nErr} anomalias=${nAnom}`);
+  }
+
+  // ---- Outliers de dtAssign: só em lotes válidos, com piso de 2 ms (timer quantizado em 1 ms) ----
+  const vr = results.filter(r => r.valid);
+  const dts = vr.map(r => r.dtAssign);
+  const med = median(dts);
+  const mad = median(dts.map(d => Math.abs(d - med)));
+  const thr = Math.max(med * 5, med + 3 * mad, 2);
+  for (const r of vr) r.outlier = r.dtAssign > thr;
+
+  // ---- Resumo ----
+  const validBatches = batches.filter(b => b.valid).map(b => b.g);
+  const invalidBatches = batches.filter(b => !b.valid).map(b => b.g);
+  const retBatches = batches.filter(b => b.retention).map(b => b.g);
+  const anomValid = vr.filter(isAnom);
+  const anomInvalid = results.filter(r => !r.valid && isAnom(r));
+
+  log(`RESUMO lotes validos (g): [${validBatches.join(',')}]`);
+  log(`RESUMO lotes invalidos (g): [${invalidBatches.join(',')}]`);
+  log(`RESUMO retencao_engine (g): [${retBatches.join(',')}]`);
+  log(`RESUMO casos validos=${vr.length} anomalias_validas=${anomValid.length} ` +
+      `outliers_validos=${vr.filter(r => r.outlier).length} ` +
+      `dtAssign mediana=${med.toFixed(3)}ms mad=${mad.toFixed(3)}ms limiar=${thr.toFixed(3)}ms`);
+  log(`RESUMO casos invalidos=${results.length - vr.length} anomalias_invalidas=${anomInvalid.length} (nao conclusivas)`);
+
+  if (validBatches.length === 0) {
+    log('VEREDITO: nenhum lote valido. O GC nao coletou o controle; o teste nao e conclusivo.');
+  } else if (anomValid.length === 0) {
+    log('VEREDITO: nenhuma anomalia em lotes validos. Negativo sob GC confirmado, apenas para os lotes listados.');
+  } else {
+    log('VEREDITO: anomalias em lotes validos. Ver JSON.');
+  }
+
+  jsonEl.textContent = JSON.stringify({
+    batches,
+    anomaliesValid: anomValid.slice(0, 500),
+    anomaliesInvalidCount: anomInvalid.length
+  }, null, 1);
+
+  try { localStorage.removeItem(CKPT); } catch (e) {}
+  log('FIM');
+})();
+</script>
 </body>
 </html>
