@@ -1,235 +1,236 @@
+
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>ManualSlotAssignment UAF v6</title>
+<title>PS4 ManualSlotAssignment - Reentrancy Window</title>
 <style>
-body { font-family: Arial; margin: 12px; }
-button { padding: 9px; margin: 4px; }
-pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-#stage { min-height: 20px; }
+body {
+    background: #fff;
+    color: #111;
+    font: 16px monospace;
+    padding: 12px;
+}
+button, input {
+    font: inherit;
+    padding: 8px;
+    margin: 4px;
+}
+#out {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
 </style>
 </head>
 <body>
 
-<h3>ManualSlotAssignment UAF v6</h3>
+<h3>ManualSlotAssignment - Reentrancy Window</h3>
 
-<button onclick="runTest(32,96,'A')">Test A</button>
-<button onclick="runTest(64,160,'B')">Test B</button>
-<button onclick="runTest(96,128,'C')">Test C</button>
+<label>Pumps: </label>
+<input id="pumps" type="number" min="95" max="115" value="105">
+<button id="run">Run once</button>
 
-<pre id="out">Ready.</pre>
-<div id="stage"></div>
+<pre id="out"></pre>
 
 <script>
+(function () {
+"use strict";
+
 var out = document.getElementById("out");
-var stage = document.getElementById("stage");
-var running = false;
+var input = document.getElementById("pumps");
+var runButton = document.getElementById("run");
+
+var GHOSTS = 100;
+var MAX_GC_ROUNDS = 30;
+var GC_SLEEP = 150;
+
+var host;
+var root;
+var targetSlot;
+var otherSlot;
+var childA;
+var childB;
+var ghostRefs = [];
+var targetEvents = 0;
+var otherEvents = 0;
+var alreadyRun = false;
 
 function log(s) {
     out.textContent += s + "\n";
 }
 
+function tick() {
+    return new Promise(function(resolve) {
+        setTimeout(resolve, GC_SLEEP);
+    });
+}
+
 function gc() {
     function gcRec(n) {
-        if (n < 1) return {};
+        if (n < 1)
+            return {};
         var temp = { i: "ab" + i + (i / 100000) };
         temp += "foo";
         gcRec(n - 1);
     }
-    for (var i = 0; i < 10000; i++) gcRec(10);
-}
 
-function sleep(ms) {
-    return new Promise(function(r) { setTimeout(r, ms); });
+    for (var i = 0; i < 10000; i++)
+        gcRec(10);
 }
 
 function pressure() {
     var a = [];
-    for (var i = 0; i < 10000; i++) a.push({ n: i });
-    for (var j = 0; j < 100; j++) a.push(new Float64Array(1024));
+
+    for (var i = 0; i < 10000; i++)
+        a.push({ n: i });
+
+    for (var j = 0; j < 100; j++)
+        a.push(new Float64Array(1024));
+
+    return a.length;
 }
 
-function countDead(refs) {
-    var alive = 0;
+function countDead() {
     var dead = 0;
-    for (var i = 0; i < refs.length; i++) {
-        if (refs[i].deref()) alive++;
-        else dead++;
+
+    for (var i = 0; i < ghostRefs.length; i++) {
+        if (!ghostRefs[i].deref())
+            dead++;
     }
-    return { alive: alive, dead: dead };
+
+    return dead;
 }
 
-// Faixa de pumps em torno da janela prevista (p ~ g - 14),
-// mais dois controles fora dela, onde não se espera evento.
-function pumpPlan(g) {
-    var plan = [];
-    for (var p = g - 20; p <= g - 8; p++) plan.push({ pumps: p, control: false });
-    plan.push({ pumps: g - 60, control: true });
-    plan.push({ pumps: g + 20, control: true });
-    return plan;
-}
-
-// Cria um caso: host com shadow manual, target, actives e ghosts.
-// Não chama assignedNodes() em actives nem em ghosts (evita operação extra no limiar).
-function setupCase(activeCount, ghostCount, plan) {
-    var host = document.createElement("div");
+function setup() {
+    host = document.createElement("div");
     host.style.cssText =
-        "display:block;position:relative;width:300px;height:80px;" +
-        "overflow:hidden;border:1px solid #888;";
-    stage.appendChild(host);
+        "display:block; position:relative; width:100px; height:100px;";
 
-    var root = host.attachShadow({
-        mode: "open",
-        slotAssignment: "manual"
-    });
+    document.body.appendChild(host);
 
-    var targetSlot = document.createElement("slot");
+    root = host.attachShadow({ mode: "open", slotAssignment: "manual" });
+
+    targetSlot = document.createElement("slot");
+    targetSlot.id = "target";
+
+    otherSlot = document.createElement("slot");
+    otherSlot.id = "other";
+
     root.appendChild(targetSlot);
+    root.appendChild(otherSlot);
 
-    var targetNode = document.createElement("div");
-    targetNode.textContent = "target";
-    host.appendChild(targetNode);
-    targetSlot.assign(targetNode);
+    childA = document.createElement("div");
+    childA.textContent = "A";
 
-    for (var a = 0; a < activeCount; a++) {
-        var active = document.createElement("slot");
-        var node = document.createElement("div");
-        node.textContent = "active-" + a;
-        root.appendChild(active);
-        host.appendChild(node);
-        active.assign(node);
-    }
+    childB = document.createElement("div");
+    childB.textContent = "B";
 
-    var ghostRefs = [];
-    for (var g = 0; g < ghostCount; g++) {
-        var ghost = document.createElement("slot");
-        root.appendChild(ghost);
-        ghostRefs.push(new WeakRef(ghost));
-        root.removeChild(ghost);
-        ghost = null;
-    }
+    host.appendChild(childA);
+    host.appendChild(childB);
 
-    var c = {
-        host: host,
-        targetSlot: targetSlot,
-        targetNode: targetNode,
-        pumps: plan.pumps,
-        control: plan.control,
-        ghostRefs: ghostRefs,
-        events: 0,
-        armed: false
-    };
+    targetSlot.assign(childA);
+    otherSlot.assign(childB);
 
     targetSlot.addEventListener("slotchange", function() {
-        if (c.armed) c.events++;
+        targetEvents++;
     });
 
-    return c;
-}
+    otherSlot.addEventListener("slotchange", function() {
+        otherEvents++;
+    });
 
-// Disparo: pumps no contador e reatribuição ao mesmo nó.
-function triggerCase(c) {
-    for (var i = 0; i < c.pumps; i++)
-        c.targetSlot.assignedNodes();
-    c.targetSlot.assign(c.targetNode);
-}
+    for (var i = 0; i < GHOSTS; i++) {
+        var ghost = document.createElement("slot");
+        ghost.id = "ghost-" + i;
 
-async function runTest(activeCount, ghostCount, label) {
-    if (running) return;
-    running = true;
+        ghostRefs.push(new WeakRef(ghost));
 
-    out.textContent = "";
-    stage.innerHTML = "";
-
-    log("TEST " + label);
-    log("Active slots: " + activeCount);
-    log("Ghost slots: " + ghostCount);
-
-    if (typeof WeakRef !== "function" ||
-        typeof FinalizationRegistry !== "function" ||
-        !Element.prototype.attachShadow ||
-        !HTMLSlotElement.prototype.assign) {
-        log("Required API unavailable.");
-        running = false;
-        return;
+        root.appendChild(ghost);
+        ghost.remove();
     }
 
-    var plan = pumpPlan(ghostCount);
-    var cases = [];
+    // Ensure the host and its composed tree have renderers.
+    document.body.offsetHeight;
+}
 
-    log("Creating " + plan.length + " cases...");
-    for (var k = 0; k < plan.length; k++)
-        cases.push(setupCase(activeCount, ghostCount, plan[k]));
-    log("Setup complete.");
+async function collectGhosts() {
+    var dead = countDead();
 
-    void stage.offsetHeight;   // layout: os hosts precisam de renderer para o teardown
+    for (var round = 1; round <= MAX_GC_ROUNDS; round++) {
+        if (dead === GHOSTS)
+            break;
 
-    var allRefs = [];
-    for (var m = 0; m < cases.length; m++)
-        for (var r0 = 0; r0 < cases[m].ghostRefs.length; r0++)
-            allRefs.push(cases[m].ghostRefs[r0]);
-
-    log("Waiting for ghost collection (" + allRefs.length + " refs)...");
-
-    var round = 0;
-    var collected = false;
-    while (round < 40) {
-        round++;
         gc();
         pressure();
-        await sleep(500);
 
-        var st = countDead(allRefs);
-        log("Round " + round + " | alive: " + st.alive + " | dead: " + st.dead);
+        await tick();
 
-        if (st.dead === allRefs.length) {
-            collected = true;
-            break;
-        }
+        dead = countDead();
+        log("GC " + round + ": " + dead + "/" + GHOSTS);
     }
 
-    if (!collected) {
-        log("GC limit reached; trigger skipped.");
-        running = false;
+    log("Collection: " + dead + "/" + GHOSTS);
+}
+
+function trigger(pumps) {
+    // Keep this sequence synchronous.
+    for (var i = 0; i < pumps; i++)
+        targetSlot.assignedNodes();
+
+    var replacement = document.createElement("span");
+    replacement.textContent = "replacement";
+
+    // Reassignment invokes slotManualAssignmentDidChange().
+    // Its renderer teardown happens synchronously inside assign().
+    targetSlot.assign(replacement);
+
+    // This line runs only after assign() returns.
+    host.remove();
+}
+
+async function run() {
+    if (alreadyRun)
+        return;
+
+    var pumps = Number(input.value);
+
+    if (!Number.isInteger(pumps) || pumps < 95 || pumps > 115) {
+        log("Invalid pumps. Use 95 to 115.");
         return;
     }
 
-    log("All ghost slots collected.");
-    await sleep(1000);         // intervalo de ociosidade após a coleta completa
-    log("Arming counters...");
+    alreadyRun = true;
+    runButton.disabled = true;
+    input.disabled = true;
 
-    for (var n = 0; n < cases.length; n++)
-        cases[n].armed = true;
+    log("Ghost slots: " + GHOSTS);
+    log("Pumps: " + pumps);
+    log("Preparing one host...");
 
-    log("Triggering " + cases.length + " cases...");
-    for (var t = 0; t < cases.length; t++) {
-        var c = cases[t];
-        // Última linha visível antes de um crash: qual caso estava em execução.
-        log("Trigger " + (t + 1) + "/" + cases.length +
-            " pumps=" + c.pumps + (c.control ? " (controle)" : ""));
-        triggerCase(c);
-    }
-    log("All triggers returned.");
+    setup();
 
-    await sleep(500);
+    log("Setup complete.");
+    log("Host renderer: " + !!host.getBoundingClientRect().width);
+    log("Collecting ghosts...");
 
-    var fired = [];
-    for (var q = 0; q < cases.length; q++)
-        if (cases[q].events > 0) fired.push(cases[q]);
+    await collectGhosts();
 
-    log("Casos com slotchange: " + fired.length + "/" + cases.length);
-    for (var f = 0; f < fired.length; f++) {
-        log("  pumps=" + fired[f].pumps + " events=" + fired[f].events +
-            (fired[f].control ? " (controle)" : ""));
-    }
-    log("TEST COMPLETED");
+    log("Starting trigger.");
+    trigger(pumps);
 
-    for (var z = 0; z < cases.length; z++)
-        cases[z].host.remove();
-
-    running = false;
+    log("Assignment returned.");
+    log("Host connected: " + host.isConnected);
+    log("Target slotchange events: " + targetEvents);
+    log("Other slotchange events: " + otherEvents);
+    log("Trigger complete.");
+    log("Reload the page to test another pump value.");
 }
+
+runButton.addEventListener("click", run);
+
+log("Ready. One execution per page load.");
+log("Range: 95-115 pumps.");
+})();
 </script>
 
 </body>
