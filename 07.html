@@ -2,18 +2,22 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<title>0bab5af - bateria de testes (v5)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>0bab5af - bateria v9</title>
 <style>
   body { font-family: sans-serif; margin: 12px; }
   button { font-size: 16px; margin: 4px 0; padding: 8px 10px; display: block; width: 100%; text-align: left; }
   button:disabled { opacity: 0.5; }
   pre { background: #eee; padding: 8px; white-space: pre-wrap; font-size: 13px; }
   #status { color: #a00; font-weight: bold; }
+  #mode { font-weight: bold; }
 </style>
 </head>
 <body>
-<h3>0bab5af - bateria de testes (v5): tabela grande</h3>
-<p>Um teste por carregamento da página. Depois de cada teste, recarregue a página antes de rodar outro.</p>
+<h3>0bab5af - bateria v9</h3>
+<p id="mode"></p>
+<p>Um teste por carregamento da página. Depois de cada teste, recarregue a página antes de rodar outro.
+Para o controle sem coleta, abra a página com <code>#control</code> no endereço.</p>
 <div id="status"></div>
 <div id="buttons"></div>
 <h4>Resultado</h4>
@@ -22,6 +26,15 @@
 <pre id="history"></pre>
 
 <script>
+// ------------------------------------------------------------------
+// Modo: sem #control = GC (receita do poc.html);
+//       com #control = fantasmas retidos por referência forte (nada é coletado).
+// ------------------------------------------------------------------
+const CONTROL = location.hash === '#control';
+document.getElementById('mode').textContent = CONTROL
+    ? 'Modo atual: CONTROLE (#control). Os fantasmas ficam retidos: nenhum é coletado.'
+    : 'Modo atual: GC (receita do poc.html). Para o controle sem coleta, use #control.';
+
 // ------------------------------------------------------------------
 // Persistência: registra o teste em andamento, para identificar crash
 // ------------------------------------------------------------------
@@ -57,7 +70,18 @@ function gc() {
         gcRec(10);
 }
 
+// ------------------------------------------------------------------
+// pressure(): mesma receita do poc.html
+// ------------------------------------------------------------------
+function pressure() {
+    var a = [];
+    for (var i = 0; i < 10000; i++) a.push({ n: i });
+    for (var j = 0; j < 100; j++) a.push(new Float64Array(1024));
+    return a.length;
+}
+
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // Intervalo inclusivo [a, b].
 function range(a, b) {
@@ -67,10 +91,28 @@ function range(a, b) {
     return out;
 }
 
+// Quantos WeakRefs já apontam para objetos coletados.
+// deref() mantém o alvo vivo até o fim do job atual: por isso sempre há await antes do próximo gc().
+function countDead(refs) {
+    let n = 0;
+    for (const r of refs)
+        if (r.deref() === undefined)
+            n++;
+    return n;
+}
+
+function median(arr) {
+    if (!arr.length) return 0;
+    const s = arr.slice().sort((a, b) => a - b);
+    return s[s.length >> 1];
+}
+const minOf = arr => (arr.length ? Math.min.apply(null, arr) : 0);
+const maxOf = arr => (arr.length ? Math.max.apply(null, arr) : 0);
+
 // ------------------------------------------------------------------
-// Construção de um caso
+// Construção de um caso (igual à v4/v5, com WeakRef em todos os fantasmas)
 // ------------------------------------------------------------------
-function setup(ghosts, pumps, kind, canaries, listen) {
+function setup(ghosts, pumps, kind, ctx) {
     const host = document.body.appendChild(document.createElement('div'));
     const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
 
@@ -81,29 +123,28 @@ function setup(ghosts, pumps, kind, canaries, listen) {
     targetSlot.assign(childA);
     otherSlot.assign(childB);
 
-    // Fantasmas: slots inseridos e removidos (entram em m_slots, sem referência de JS).
+    // Fantasmas: entram em m_slots e saem da árvore; sem referência de JS.
+    const refs = [];
     for (let i = 0; i < ghosts; ++i) {
         const ghost = document.createElement('slot');
         shadowRoot.appendChild(ghost).remove();
-        if (canaries && i === 0)
-            canaries.first.push(new WeakRef(ghost));
-        if (canaries && i === ghosts - 1)
-            canaries.last.push(new WeakRef(ghost));
+        refs.push(new WeakRef(ghost));
+        if (CONTROL)
+            ctx.keep.push(ghost);          // controle: retém forte, nada é coletado
     }
 
     const counter = { kind, ghosts, pumps, events: 0, armed: false };
-    if (listen) {
-        targetSlot.addEventListener('slotchange', () => {
-            if (counter.armed)
-                counter.events++;
-        });
-    }
-    return { host, targetSlot, childA, counter };
+    targetSlot.addEventListener('slotchange', () => {
+        if (counter.armed)
+            counter.events++;
+    });
+    return { host, targetSlot, childA, counter, refs, deadBefore: 0 };
 }
 
 // ------------------------------------------------------------------
-// Disparo: avança o contador do WeakHashMap e reatribui ao mesmo nó.
-// 'positive' usa nó novo (controle de contagem).
+// Disparo: pumps via assignedNodes() e reatribuição.
+// ghost: mesmo nó (qualquer slotchange é espúrio).
+// positive: nó novo (controle do oráculo: esperado 1 evento).
 // ------------------------------------------------------------------
 function trigger(c) {
     const { targetSlot, childA, host, counter } = c;
@@ -116,116 +157,143 @@ function trigger(c) {
 }
 
 // ------------------------------------------------------------------
+// Coleta: gc() + pressure() + sleep(150), parando quando todos os WeakRefs morrem
+// ------------------------------------------------------------------
+async function collectGhosts(allRefs, maxRounds) {
+    let rounds = 0;
+    let dead = 0;
+    while (rounds < maxRounds) {
+        await tick();                      // encerra o job: o deref não protege o gc() seguinte
+        gc();
+        pressure();
+        await sleep(150);
+        rounds++;
+        dead = countDead(allRefs);
+        if (dead === allRefs.length)
+            break;
+    }
+    return { rounds, dead, total: allRefs.length };
+}
+
+// ------------------------------------------------------------------
 // Execução de uma variante
 // ------------------------------------------------------------------
 async function runVariant(v) {
     const t0 = performance.now();
-    const canaries = v.canaries ? { first: [], last: [] } : null;
+    const ctx = { keep: [] };
     const cases = [];
 
     for (const g of v.ghostSizes)
         for (const p of v.pumpsFor(g))
-            cases.push(setup(g, p, 'ghost', canaries, v.listen));
-    for (let i = 0; i < v.controls.positive; ++i)
-        cases.push(setup(0, 0, 'positive', null, v.listen));
+            cases.push(setup(g, p, 'ghost', ctx));
+    for (let i = 0; i < 5; ++i)
+        cases.push(setup(0, 0, 'positive', ctx));
 
-    let collectedFirst = 0;
-    let collectedLast = 0;
+    const allRefs = [];
+    for (const c of cases)
+        for (const r of c.refs)
+            allRefs.push(r);
 
-    if (v.useGC && canaries) {
-        for (let round = 0; round < 20; ++round) {
-            await tick();
-            gc();
-            collectedFirst = canaries.first.filter(r => !r.deref()).length;
-            collectedLast = canaries.last.filter(r => !r.deref()).length;
-            if (collectedFirst === canaries.first.length && collectedLast === canaries.last.length)
-                break;
-        }
-    }
-    await tick();                          // entrega os slotchange do setup antes de armar
+    const gcInfo = await collectGhosts(allRefs, 30);
+
+    // Contagem por caso, antes do trigger.
+    for (const c of cases)
+        c.deadBefore = countDead(c.refs);
+    await tick();
+
     for (const c of cases)
         c.counter.armed = true;
-
     void document.body.offsetHeight;       // o host precisa de renderer para o teardown
 
     for (const c of cases)
         trigger(c);
-
     await tick();                          // entrega os slotchange enfileirados
 
     const ghostCases = cases.filter(c => c.counter.kind === 'ghost');
-    const positiveCases = cases.filter(c => c.counter.kind === 'positive');
-    const ghostFired = ghostCases.filter(c => c.counter.events > 0);
-    const positiveOk = positiveCases.filter(c => c.counter.events === 1);
+    const posCases = cases.filter(c => c.counter.kind === 'positive');
+    const fired = ghostCases.filter(c => c.counter.events > 0);
+    const posOk = posCases.filter(c => c.counter.events === 1);
+    const dbs = ghostCases.map(c => c.deadBefore);
+    const incomplete = ghostCases.filter(c => c.deadBefore !== c.counter.ghosts).length;
 
     const byG = new Map();
-    for (const c of ghostFired) {
+    for (const c of fired) {
         if (!byG.has(c.counter.ghosts))
             byG.set(c.counter.ghosts, []);
         byG.get(c.counter.ghosts).push(c.counter.pumps);
     }
-    const windowLines = [...byG].map(([g, ps]) => `  g=${g}: p=${ps.join(',')}`);
 
+    let veredito;
+    if (posOk.length !== posCases.length)
+        veredito = 'INVÁLIDO: o controle positivo (nó novo) falhou; o oráculo não está confiável nesta execução.';
+    else if (CONTROL)
+        veredito = fired.length
+            ? 'EVENTO SEM COLETA: o efeito não depende do GC; a harness precisa de revisão.'
+            : 'Controle sem coleta: nenhum evento (esperado).';
+    else if (incomplete > 0)
+        veredito = `GC INCOMPLETO em ${incomplete} casos: resultado não conclusivo para esses casos.`
+            + (fired.length ? ' Eventos observados: ver janela.' : '');
+    else
+        veredito = fired.length
+            ? 'EVENTO ESPÚRIO observado com GC completo.'
+            : 'Sem evento espúrio com GC completo.';
+
+    ctx.keep.length = 0;
     for (const c of cases)
         c.host.remove();
 
     const lines = [
         `Teste: ${v.label}`,
-        `Casos: ${cases.length}; tempo: ${Math.round(performance.now() - t0)} ms`,
+        `Modo: ${CONTROL ? 'CONTROLE (fantasmas retidos, sem coleta)' : 'GC (receita do poc.html)'}`,
+        `Casos: ${cases.length} (com fantasmas: ${ghostCases.length}); tempo: ${Math.round(performance.now() - t0)} ms`,
+        `GC: rodadas=${gcInfo.rounds}; fantasmas mortos=${gcInfo.dead}/${gcInfo.total}`,
+        `Fantasmas mortos antes do trigger, por caso (min/med/max): ${minOf(dbs)}/${median(dbs)}/${maxOf(dbs)}`,
+        `Casos com GC incompleto: ${incomplete}`,
+        `Controle positivo (nó novo, esperado 1 cada): ${posOk.length}/${posCases.length}`,
+        `Casos com slotchange espúrio: ${fired.length}/${ghostCases.length}`,
+        `Esperado: ${v.expected}`,
+        'Janela observada (g: p que dispararam):',
+        ...(byG.size ? [...byG].map(([g, ps]) => `  g=${g}: p=${ps.join(',')}`) : ['  nenhuma']),
+        `Veredito: ${veredito}`,
     ];
-    if (canaries) {
-        lines.push(`Canários primeiro fantasma: ${collectedFirst}/${canaries.first.length}`);
-        lines.push(`Canários último fantasma: ${collectedLast}/${canaries.last.length}`);
-    }
-    if (positiveCases.length)
-        lines.push(`Controle positivo (nó novo, esperado 1 cada): ${positiveOk.length}/${positiveCases.length}`);
-    lines.push(`Casos com fantasmas: ${ghostCases.length}; com slotchange espúrio: ${ghostFired.length}`);
-    lines.push('Janela observada (g: pumps que dispararam):');
-    lines.push(...(windowLines.length ? windowLines : ['  nenhuma']));
-    lines.push(ghostFired.length
-        ? 'Veredito: EVENTO ESPÚRIO observado nos casos com fantasmas.'
-        : 'Veredito: nenhum evento espúrio nos casos com fantasmas.');
     return lines.join('\n');
 }
 
 // ------------------------------------------------------------------
 // Variantes: um botão para cada uma.
-// Modelo para g >= ~500 (limpeza no setup zera o contador):
-//   janela em p ≈ 1517 - g (4 valores consecutivos).
+// Janela por tamanho: p ≈ g-15 (v3/v4). Janela pelo limite de 512: p ≈ 511-(g+19).
 // ------------------------------------------------------------------
 const VARIANTS = [
-    {
-        id: 'g800',
-        label: '1. g=800, p=705..730 (esperado: eventos em p≈717..720)',
-        ghostSizes: [800],
-        pumpsFor: () => range(705, 730),
-        useGC: true, canaries: true, listen: true,
-        controls: { positive: 5 },
-    },
-    {
-        id: 'neg800',
-        label: '2. Controle negativo: g=800, p=690..704 (esperado: nenhum evento)',
-        ghostSizes: [800],
-        pumpsFor: () => range(690, 704),
-        useGC: true, canaries: true, listen: true,
-        controls: { positive: 5 },
-    },
-    {
-        id: 'g1000',
-        label: '3. g=1000, p=505..530 (esperado: eventos em p≈517..520)',
-        ghostSizes: [1000],
-        pumpsFor: () => range(505, 530),
-        useGC: true, canaries: true, listen: true,
-        controls: { positive: 5 },
-    },
-    {
-        id: 'neg1000',
-        label: '4. Controle negativo: g=1000, p=530..545 (esperado: nenhum evento)',
-        ghostSizes: [1000],
-        pumpsFor: () => range(530, 545),
-        useGC: true, canaries: true, listen: true,
-        controls: { positive: 5 },
-    },
+    { id: 'w100', label: '1. g=100, p=80..90 (esperado: eventos em p=84..87)',
+      ghostSizes: [100], pumpsFor: () => range(80, 90),
+      expected: 'p=84..87 (janela por tamanho, v4)' },
+    { id: 'w100b', label: '2. g=100, p=380..400 (previsão do limite de 512: p≈391..394)',
+      ghostSizes: [100], pumpsFor: () => range(380, 400),
+      expected: 'p≈391..394 (previsão, nunca testada)' },
+    { id: 'g300', label: '3. g=300, p=180..200 (esperado: eventos em p≈191..194)',
+      ghostSizes: [300], pumpsFor: () => range(180, 200),
+      expected: 'p≈191..194 (v4)' },
+    { id: 'neg300', label: '4. Controle negativo: g=300, p=270..300 (esperado: nenhum)',
+      ghostSizes: [300], pumpsFor: () => range(270, 300),
+      expected: 'nenhum evento (v4)' },
+    { id: 'g400', label: '5. g=400, p=80..100 (esperado: eventos em p≈91..94)',
+      ghostSizes: [400], pumpsFor: () => range(80, 100),
+      expected: 'p≈91..94 (v4)' },
+    { id: 'g600', label: '6. g=600, p=905..930 (esperado: eventos em p≈917..920)',
+      ghostSizes: [600], pumpsFor: () => range(905, 930),
+      expected: 'p≈917..920 (v4)' },
+    { id: 'g800', label: '7. g=800, p=705..730 (esperado: eventos em p≈717..720)',
+      ghostSizes: [800], pumpsFor: () => range(705, 730),
+      expected: 'p≈717..720 (v5)' },
+    { id: 'neg800', label: '8. Controle negativo: g=800, p=690..704 (esperado: nenhum)',
+      ghostSizes: [800], pumpsFor: () => range(690, 704),
+      expected: 'nenhum evento (v5)' },
+    { id: 'g1000', label: '9. g=1000, p=505..530 (esperado: eventos em p≈517..520)',
+      ghostSizes: [1000], pumpsFor: () => range(505, 530),
+      expected: 'p≈517..520 (v5)' },
+    { id: 'neg1000', label: '10. Controle negativo: g=1000, p=530..545 (esperado: nenhum)',
+      ghostSizes: [1000], pumpsFor: () => range(530, 545),
+      expected: 'nenhum evento (v5)' },
 ];
 
 // ------------------------------------------------------------------
@@ -255,7 +323,8 @@ function showHistory() {
 async function runSelected(v) {
     usedThisLoad = true;
     render();
-    store.set('run', { id: v.id, label: v.label, startedAt: new Date().toISOString() });
+    const runId = v.id + (CONTROL ? ' #control' : '');
+    store.set('run', { id: runId, label: v.label, startedAt: new Date().toISOString() });
     const out = document.getElementById('output');
     out.textContent = `Rodando: ${v.label} ...`;
     await tick();                          // deixa a tela atualizar antes do trabalho pesado
@@ -269,7 +338,7 @@ async function runSelected(v) {
 
     store.del('run');
     const history = store.get('history', []);
-    history.push({ id: v.id, at: new Date().toISOString(), text });
+    history.push({ id: runId, at: new Date().toISOString(), text });
     store.set('history', history.slice(-20));
     out.textContent = text + '\n\nRecarregue a página para rodar outro teste.';
     showHistory();
