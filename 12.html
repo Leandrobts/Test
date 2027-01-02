@@ -1,20 +1,53 @@
-
 <!DOCTYPE html>
-<html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>0bab5af - g=100, pumps densos + alloc pós-trigger</title>
+<style>
+  body { font-family: sans-serif; margin: 12px; background: #111; color: #eee; }
+  button { font-size: 16px; margin: 4px 0; padding: 10px 12px; display: block; width: 100%; text-align: left; }
+  button:disabled { opacity: 0.5; }
+  pre { background: #1a1a1a; color: #ddd; padding: 10px; white-space: pre-wrap; font-size: 13px; border-radius: 6px; max-height: 75vh; overflow: auto; }
+  h3, h4 { margin: 8px 0; }
+</style>
+</head>
 <body>
-
-<h3>ManualSlotAssignment UAF </h3>
-<button onclick="runTest()">RUN</button>
-<pre id="out">Ready.</pre>
+<h3>0bab5af – g=100 | pumps densos + alloc pós-trigger</h3>
+<p>Baseado no seu teste paralelo. Uma sessão por carregamento. Se cair, tire foto antes de recarregar.</p>
+<button id="run">Rodar 20 repetições</button>
+<h4>Resultado</h4>
+<pre id="output">Nenhum teste rodado nesta página.</pre>
 
 <script>
-var out = document.getElementById("out");
-var running = false;
+// ------------------------------------------------------------------
+// Configuração
+// ------------------------------------------------------------------
+const CONFIG = {
+    g: 100,
+    // Faixa densa em torno de \~2*g (threshold típico do amortized cleanup)
+    // + alguns valores acima e abaixo para margem
+    pumps: [
+        160, 170, 180, 190, 195, 198, 200, 202, 205, 210,
+        220, 230, 240, 250, 260, 280, 300
+    ],
+    positive: 2,          // controles
+    repeats: 20,
+    maxGcRounds: 30,
+    gcSleepMs: 150,
+    // Alocação pós-trigger para tentar reutilizar memória do bucket array
+    postAlloc: {
+        enabled: true,
+        rounds: 3,
+        objects: 4000,
+        typedArrays: 60,
+        arraySize: 2048
+    }
+};
 
-function log(s) {
-    out.textContent += s + "\n";
-}
-
+// ------------------------------------------------------------------
+// GC (seu código, mantido)
+// ------------------------------------------------------------------
 function gc() {
     function gcRec(n) {
         if (n < 1) return {};
@@ -22,191 +55,271 @@ function gc() {
         temp += "foo";
         gcRec(n - 1);
     }
-    for (var i = 0; i < 10000; i++) gcRec(10);
-}
-
-function sleep(ms) {
-    return new Promise(function(r) {
-        setTimeout(r, ms);
-    });
+    for (var i = 0; i < 10000; i++)
+        gcRec(10);
 }
 
 function pressure() {
     var a = [];
-    for (var i = 0; i < 30000; i++) a.push({ n: i });
+    for (var i = 0; i < 10000; i++) a.push({ n: i });
     for (var j = 0; j < 100; j++) a.push(new Float64Array(1024));
+    return a.length;
 }
 
-function setup(ghosts, pumps, index) {
-    var host = document.body.appendChild(
-        document.createElement("div")
-    );
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-    var shadowRoot = host.attachShadow({
-        mode: "open",
-        slotAssignment: "manual"
-    });
+function countDead(refs) {
+    let n = 0;
+    for (const r of refs)
+        if (r.deref() === undefined) n++;
+    return n;
+}
 
-    var targetSlot = shadowRoot.appendChild(
-        document.createElement("slot")
-    );
+// ------------------------------------------------------------------
+// Alocação agressiva pós-trigger (tenta ocupar memória liberada)
+// ------------------------------------------------------------------
+function aggressiveAlloc() {
+    if (!CONFIG.postAlloc.enabled) return;
+    const cfg = CONFIG.postAlloc;
+    for (let r = 0; r < cfg.rounds; r++) {
+        const junk = [];
+        for (let i = 0; i < cfg.objects; i++) {
+            junk.push({
+                a: i,
+                b: { c: i * 3, d: 'x'.repeat(16) },
+                e: [i, i + 1, i + 2]
+            });
+        }
+        for (let j = 0; j < cfg.typedArrays; j++) {
+            junk.push(new Float64Array(cfg.arraySize));
+            junk.push(new Uint32Array(cfg.arraySize / 2));
+        }
+        // Mantém vivo por um instante e depois solta
+        void junk.length;
+    }
+}
 
-    var otherSlot = shadowRoot.appendChild(
-        document.createElement("slot")
-    );
+// ------------------------------------------------------------------
+// Casos
+// ------------------------------------------------------------------
+function setupCase(ghosts, pumps, kind) {
+    const host = document.body.appendChild(document.createElement('div'));
+    // fora da tela para não poluir
+    host.style.cssText = 'position:absolute;left:-9999px;top:0;width:1px;height:1px;overflow:hidden;';
 
-    var childA = host.appendChild(
-        document.createElement("span")
-    );
+    const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
 
-    var childB = host.appendChild(
-        document.createElement("span")
-    );
-
+    const targetSlot = shadowRoot.appendChild(document.createElement('slot'));
+    const otherSlot  = shadowRoot.appendChild(document.createElement('slot'));
+    const childA = host.appendChild(document.createElement('span'));
+    const childB = host.appendChild(document.createElement('span'));
     targetSlot.assign(childA);
     otherSlot.assign(childB);
 
-    var refs = [];
-
-    for (var i = 0; i < ghosts; i++) {
-        var ghost = shadowRoot.appendChild(
-            document.createElement("slot")
-        );
-
+    const refs = [];
+    for (let i = 0; i < ghosts; i++) {
+        const ghost = document.createElement('slot');
+        shadowRoot.appendChild(ghost).remove();
         refs.push(new WeakRef(ghost));
-        ghost.remove();
-        ghost = null;
     }
 
-    return {
-        index: index,
-        host: host,
-        targetSlot: targetSlot,
-        pumps: pumps,
-        ghosts: ghosts,
-        refs: refs
+    const c = {
+        kind, ghosts, pumps, host, targetSlot, otherSlot, childA, refs,
+        expectedNode: null, deadBefore: 0, tEvents: 0, oEvents: 0,
+        armed: false, problems: [], err: null
     };
+
+    targetSlot.addEventListener('slotchange', () => { if (c.armed) c.tEvents++; });
+    otherSlot.addEventListener('slotchange',  () => { if (c.armed) c.oEvents++; });
+    return c;
 }
 
-function countDead(refs) {
-    var dead = 0;
+function triggerCase(c) {
+    // pumps → avança o contador de operações do WeakHashMap
+    for (let i = 0; i < c.pumps; i++)
+        c.targetSlot.assignedNodes();
 
-    for (var i = 0; i < refs.length; i++) {
-        if (!refs[i].deref())
-            dead++;
-    }
+    c.expectedNode = c.kind === 'positive'
+        ? c.host.appendChild(document.createElement('span'))
+        : c.childA;
 
-    return dead;
+    // Reassign → tearDown → possível reentrância + rehash
+    c.targetSlot.assign(c.expectedNode);
+
+    // Alocação imediata para tentar pegar a memória liberada pelo rehash
+    aggressiveAlloc();
 }
 
-function trigger(testCase) {
-    var host = testCase.host;
-    var targetSlot = testCase.targetSlot;
-
-    for (var i = 0; i < testCase.pumps; i++)
-        targetSlot.assignedNodes();
-
-    targetSlot.assign(
-        host.appendChild(document.createElement("span"))
-    );
-
-    host.remove();
-}
-
-async function runTest() {
-    if (running)
-        return;
-
-    running = true;
-    out.textContent = "";
-
-    if (typeof WeakRef !== "function" ||
-        !Element.prototype.attachShadow ||
-        !HTMLSlotElement.prototype.assign) {
-        log("Required APIs unavailable.");
-        running = false;
-        return;
-    }
-
-    var cases = [];
-    var totalGhosts = 0;
-    var index = 0;
-
-    log("Building original test matrix...");
-
-    try {
-        for (var ghosts = 20; ghosts <= 100; ghosts += 10) {
-            for (var pumps = ghosts; pumps <= ghosts * 3; pumps++) {
-                cases.push(setup(ghosts, pumps, index++));
-                totalGhosts += ghosts;
-            }
-        }
-    } catch (e) {
-        log("Setup exception: " + e);
-        running = false;
-        return;
-    }
-
-    log("Cases: " + cases.length);
-    log("Ghost slots: " + totalGhosts);
-    log("GC phase starting...");
-
-    // GC before layout, matching the original test order.
-    var round = 0;
-    var allCollected = false;
-
-    while (round < 25) {
-        round++;
-
+// ------------------------------------------------------------------
+// Coleta de ghosts
+// ------------------------------------------------------------------
+async function collectAll(allRefs) {
+    const total = allRefs.length;
+    let dead = countDead(allRefs);
+    let rounds = 0;
+    while (dead < total && rounds < CONFIG.maxGcRounds) {
+        await tick();
         gc();
         pressure();
-
-        await sleep(150);
-
-        var deadTotal = 0;
-
-        for (var i = 0; i < cases.length; i++)
-            deadTotal += countDead(cases[i].refs);
-
-        log("GC round " + round +
-            " | dead " + deadTotal +
-            "/" + totalGhosts);
-
-        if (deadTotal === totalGhosts) {
-            allCollected = true;
-            break;
-        }
+        await sleep(CONFIG.gcSleepMs);
+        rounds++;
+        dead = countDead(allRefs);
     }
-
-    log("Collection confirmed: " + allCollected);
-
-    // Allow WeakRef observations to finish before layout.
-    await sleep(0);
-
-    log("Forcing layout...");
-    document.body.offsetHeight;
-
-    log("Layout completed.");
-    log("Starting all 1089 triggers...");
-
-    for (var j = 0; j < cases.length; j++) {
-        try {
-            trigger(cases[j]);
-        } catch (e) {
-            log("Exception at case " + j + ": " + e);
-            break;
-        }
-
-        if ((j + 1) % 100 === 0)
-            log("Triggers completed: " + (j + 1));
-    }
-
-    log("Trigger sweep finished.");
-    log("TEST COMPLETED");
-
-    running = false;
+    return { rounds, dead, total };
 }
-</script>
 
+// ------------------------------------------------------------------
+// Uma repetição
+// ------------------------------------------------------------------
+async function runOnce(runIdx) {
+    const cases = [];
+    for (const p of CONFIG.pumps)
+        cases.push(setupCase(CONFIG.g, p, 'ghost'));
+    for (let i = 0; i < CONFIG.positive; i++)
+        cases.push(setupCase(0, 0, 'positive'));
+
+    const allRefs = [];
+    for (const c of cases)
+        for (const r of c.refs)
+            allRefs.push(r);
+
+    const gcInfo = await collectAll(allRefs);
+    for (const c of cases)
+        c.deadBefore = countDead(c.refs);
+
+    await tick();   // entrega slotchange de setup
+
+    for (const c of cases)
+        c.armed = true;
+
+    // Força renderer nos hosts
+    void document.body.offsetHeight;
+    void document.body.offsetWidth;
+
+    for (const c of cases) {
+        try {
+            triggerCase(c);
+        } catch (e) {
+            c.err = (e && e.message) || String(e);
+        }
+    }
+
+    await tick();   // entrega slotchange enfileirados
+
+    // Verificação pós-trigger
+    for (const c of cases) {
+        try {
+            const nodes = c.targetSlot.assignedNodes() || [];
+            if (nodes.length !== 1 || nodes[0] !== c.expectedNode)
+                c.problems.push('targetNodes=' + nodes.length);
+        } catch (e) {
+            c.err = c.err || ((e && e.message) || String(e));
+        }
+    }
+
+    const recs = cases.map(c => ({
+        kind: c.kind, p: c.pumps, ghosts: c.ghosts, deadBefore: c.deadBefore,
+        tEvents: c.tEvents, oEvents: c.oEvents, problems: c.problems, err: c.err
+    }));
+
+    for (const c of cases)
+        c.host.remove();
+
+    // Mais uma rodada de alocação depois de remover tudo
+    aggressiveAlloc();
+
+    return { runIdx, recs, gcInfo, devs: evaluate(recs) };
+}
+
+// ------------------------------------------------------------------
+function evaluate(recs) {
+    const dev = [];
+    for (const r of recs) {
+        const tag = r.kind === 'ghost' ? 'p=' + r.p : 'controle';
+        if (r.err)
+            dev.push(tag + ': erro ' + r.err);
+        if (r.tEvents !== 1)
+            dev.push(tag + ': tEvents=' + r.tEvents + ' (esperado 1)');
+        if (r.kind === 'ghost') {
+            if (r.oEvents !== 0)
+                dev.push(tag + ': oEvents=' + r.oEvents + ' (esperado 0)');
+            if (r.deadBefore !== r.ghosts)
+                dev.push(tag + ': GC incompleto ' + r.deadBefore + '/' + r.ghosts);
+        }
+        for (const p of r.problems)
+            dev.push(tag + ': ' + p);
+    }
+    return dev;
+}
+
+function runLine(res) {
+    const ghostPart = res.recs
+        .filter(r => r.kind === 'ghost')
+        .map(r => 'p' + r.p + '=' + r.tEvents + '/' + r.oEvents)
+        .join(' ');
+    const ctlPart = res.recs
+        .filter(r => r.kind === 'positive')
+        .map(r => r.tEvents)
+        .join(',');
+    return 'run ' + res.runIdx + ': ' + ghostPart +
+        ' | controles=' + ctlPart +
+        ' | GC ' + res.gcInfo.rounds + ' rodadas, mortos ' +
+        res.gcInfo.dead + '/' + res.gcInfo.total +
+        ' | desvios: ' + res.devs.length;
+}
+
+// ------------------------------------------------------------------
+let used = false;
+
+document.getElementById('run').onclick = async () => {
+    if (used) return;
+    used = true;
+    const btn = document.getElementById('run');
+    btn.disabled = true;
+
+    const out = document.getElementById('output');
+    const lines = [
+        'Vetor: g=' + CONFIG.g +
+        ', p=[' + CONFIG.pumps.join(',') + ']' +
+        ', controles=' + CONFIG.positive +
+        ', repetições=' + CONFIG.repeats,
+        'Post-alloc: ' + (CONFIG.postAlloc.enabled ? 'ON' : 'OFF') +
+        ' | Formato: p=tEvents/oEvents (esperado 1/0)'
+    ];
+    out.textContent = lines.join('\n') + '\n(rodando...)';
+
+    let clean = 0;
+    let totalDev = 0;
+    const devSamples = [];
+
+    try {
+        for (let r = 1; r <= CONFIG.repeats; r++) {
+            const res = await runOnce(r);
+            lines.push(runLine(res));
+            if (res.devs.length === 0) clean++;
+            totalDev += res.devs.length;
+            for (const d of res.devs)
+                if (devSamples.length < 40)
+                    devSamples.push('run ' + r + ': ' + d);
+            out.textContent = lines.join('\n');
+        }
+        lines.push('');
+        lines.push('Resumo: ' + clean + '/' + CONFIG.repeats +
+            ' repetições sem desvio; desvios totais: ' + totalDev);
+        if (devSamples.length) {
+            lines.push('Desvios:');
+            lines.push(...devSamples);
+        } else {
+            lines.push('Nenhum desvio do padrão.');
+        }
+        lines.push('FIM');
+    } catch (e) {
+        lines.push('ERRO JS: ' + ((e && e.message) || e));
+    }
+
+    out.textContent = lines.join('\n') + '\n\nRecarregue a página para outra sessão.';
+};
+</script>
 </body>
 </html>
