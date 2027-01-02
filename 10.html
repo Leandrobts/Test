@@ -3,86 +3,73 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>slotassign v7 - controle de GC</title>
+<title>0bab5af - vetor único (g=100, p=84..87) com GC</title>
+<style>
+  body { font-family: sans-serif; margin: 12px; }
+  button { font-size: 16px; margin: 4px 0; padding: 8px 10px; display: block; width: 100%; text-align: left; }
+  button:disabled { opacity: 0.5; }
+  pre { background: #eee; padding: 8px; white-space: pre-wrap; font-size: 13px; }
+</style>
 </head>
 <body>
-<pre id="log"></pre>
-<pre id="json"></pre>
+<h3>0bab5af - vetor único: g=100, p=84..87, com GC</h3>
+<p>Uma sessão por carregamento. Sem persistência: se a página cair, tire foto da tela antes de recarregar.</p>
+<button id="run">Rodar 20 repetições</button>
+<h4>Resultado</h4>
+<pre id="output">Nenhum teste rodado nesta página.</pre>
+
 <script>
-(async function main () {
-  'use strict';
+// ------------------------------------------------------------------
+// Configuração: um único vetor
+// ------------------------------------------------------------------
+const CONFIG = {
+    g: 100,
+    pumps: [84, 85, 86, 87],
+    positive: 2,
+    repeats: 20,
+    maxGcRounds: 30,
+    gcSleepMs: 150
+};
 
-  const logEl = document.getElementById('log');
-  const jsonEl = document.getElementById('json');
-  const out = [];
-  const T0 = performance.now();
-  function log (msg) {
-    out.push('[' + ((performance.now() - T0) / 1000).toFixed(2) + 's] ' + msg);
-    logEl.textContent = out.slice(-400).join('\n');
-  }
-
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
-  const flush = () => sleep(0);
-  const median = arr => {
-    if (!arr.length) return 0;
-    const s = arr.slice().sort((a, b) => a - b);
-    return s[s.length >> 1];
-  };
-  const countAlive = refs => {
-    let n = 0;
-    for (let i = 0; i < refs.length; i++) if (refs[i].deref() !== undefined) n++;
-    return n;
-  };
-
-  // Checkpoint: se a página cair, a próxima abertura mostra o último caso iniciado.
-  const CKPT = 'slotassign_v7_ckpt';
-  try {
-    const prev = localStorage.getItem(CKPT);
-    if (prev) log('AVISO: execução anterior não terminou. Último caso iniciado: ' + prev);
-    localStorage.removeItem(CKPT);
-  } catch (e) { log('localStorage indisponível: ' + e); }
-  function ckpt (o) {
-    try { localStorage.setItem(CKPT, JSON.stringify(o)); } catch (e) {}
-  }
-
-  if (typeof WeakRef !== 'function') {
-    log('ABORTADO: WeakRef indisponível; sem isso não há como validar o GC.');
-    return;
-  }
-  log('WeakRef disponível. Iniciando v7.');
-
-  // Pressão de alocação crescente. Não força GC; apenas incentiva.
-  let sink = 0;
-  function pressure (n) {
-    const a = [];
-    for (let i = 0; i < n; i++) a.push({ n: i, s: 'x' + i });
-    const arrays = Math.ceil(n / 400);
-    for (let j = 0; j < arrays; j++) a.push(new Float64Array(8192));
-    sink = a.length;
-    return sink;
-  }
-
-  // Controle: objetos JS sem nenhuma referência, observados por WeakRef.
-  // Se não morrerem, o GC não está coletando nesse lote e o resultado é inválido.
-  function makeCtrl (n, refs) {
-    for (let i = 0; i < n; i++) refs.push(new WeakRef({ k: i }));
-  }
-
-  const MAX_ROUNDS = 40;
-  async function collectAll (gRefs, cRefs) {
-    let rounds = 0, gAlive = gRefs.length, cAlive = cRefs.length;
-    while (rounds < MAX_ROUNDS) {
-      pressure(Math.min(20000 + rounds * 4000, 120000));
-      await sleep(80);
-      rounds++;
-      cAlive = countAlive(cRefs);
-      gAlive = countAlive(gRefs);
-      if (cAlive === 0 && gAlive === 0) break;
+// ------------------------------------------------------------------
+// GC: gc() e pressure() do poc.html, sem alteração
+// ------------------------------------------------------------------
+function gc() {
+    function gcRec(n) {
+        if (n < 1)
+            return {};
+        var temp = { i: "ab" + i + (i / 100000) };
+        temp += "foo";
+        gcRec(n - 1);
     }
-    return { rounds, gAlive, cAlive };
-  }
+    for (var i = 0; i < 10000; i++)
+        gcRec(10);
+}
 
-  function setup (g, p, gRefs) {
+function pressure() {
+    var a = [];
+    for (var i = 0; i < 10000; i++) a.push({ n: i });
+    for (var j = 0; j < 100; j++) a.push(new Float64Array(1024));
+    return a.length;
+}
+
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// Conta WeakRefs cujo alvo já foi coletado.
+// deref() mantém o alvo vivo até o fim do job atual: por isso há await antes de cada gc().
+function countDead(refs) {
+    let n = 0;
+    for (const r of refs)
+        if (r.deref() === undefined)
+            n++;
+    return n;
+}
+
+// ------------------------------------------------------------------
+// Casos
+// ------------------------------------------------------------------
+function setupCase(ghosts, pumps, kind) {
     const host = document.body.appendChild(document.createElement('div'));
     const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
 
@@ -93,151 +80,197 @@
     targetSlot.assign(childA);
     otherSlot.assign(childB);
 
-    for (let i = 0; i < g; i++) {
-      const ghost = shadowRoot.appendChild(document.createElement('slot'));
-      ghost.remove();
-      gRefs.push(new WeakRef(ghost));
+    // Fantasmas: entram em m_slots e saem da árvore; sem referência forte.
+    const refs = [];
+    for (let i = 0; i < ghosts; i++) {
+        const ghost = document.createElement('slot');
+        shadowRoot.appendChild(ghost).remove();
+        refs.push(new WeakRef(ghost));
     }
 
-    return { g, p, host, targetSlot, otherSlot, childA, childB, newSpan: null, tCount: 0, oCount: 0 };
-  }
-
-  // Contadores são anexados após o flush do setup, para contar só o trigger.
-  function attachCounters (c) {
-    c.targetSlot.addEventListener('slotchange', () => { c.tCount++; });
-    c.otherSlot.addEventListener('slotchange', () => { c.oCount++; });
-  }
-
-  function check (c) {
-    const problems = [];
-    const tn = c.targetSlot.assignedNodes() || [];
-    if (tn.length !== 1 || tn[0] !== c.newSpan) problems.push('targetNodes=' + tn.length);
-    const on = c.otherSlot.assignedNodes() || [];
-    if (on.length !== 1 || on[0] !== c.childB) problems.push('otherNodes=' + on.length);
-    if (c.childA.assignedSlot !== null) problems.push('childA_ainda_atribuido');
-    if (c.newSpan && c.newSpan.assignedSlot !== c.targetSlot) problems.push('newSpan_slot_errado');
-    return problems;
-  }
-
-  async function runCase (c, valid) {
-    const rec = {
-      g: c.g, p: c.p, valid, err: null, problems: [],
-      dtPump: 0, dtAssign: 0, tSc: -1, oSc: -1, outlier: false
+    const c = {
+        kind, ghosts, pumps, host, targetSlot, otherSlot, childA, refs,
+        expectedNode: null, deadBefore: 0, tEvents: 0, oEvents: 0,
+        armed: false, problems: [], err: null
     };
-    ckpt({ g: c.g, p: c.p, valid });
-    try {
-      let t = performance.now();
-      for (let i = 0; i < c.p; i++) c.targetSlot.assignedNodes();
-      rec.dtPump = performance.now() - t;
+    targetSlot.addEventListener('slotchange', () => { if (c.armed) c.tEvents++; });
+    otherSlot.addEventListener('slotchange', () => { if (c.armed) c.oEvents++; });
+    return c;
+}
 
-      c.newSpan = c.host.appendChild(document.createElement('span'));
-      t = performance.now();
-      c.targetSlot.assign(c.newSpan);
-      rec.dtAssign = performance.now() - t;
+// Disparo: pumps via assignedNodes(), depois reatribuição.
+// ghost: mesmo nó (qualquer evento no targetSlot é o sinal).
+// positive: nó novo (controle do oráculo, esperado 1 evento).
+function triggerCase(c) {
+    for (let i = 0; i < c.pumps; i++)
+        c.targetSlot.assignedNodes();
+    c.expectedNode = c.kind === 'positive'
+        ? c.host.appendChild(document.createElement('span'))
+        : c.childA;
+    c.targetSlot.assign(c.expectedNode);
+}
 
-      rec.problems = check(c);
-    } catch (e) {
-      rec.err = ((e && e.name) || 'Error') + ': ' + ((e && e.message) || String(e));
+// ------------------------------------------------------------------
+// Coleta: para assim que todos os WeakRefs morrerem.
+// Se já estiverem mortos antes do primeiro round, não executa nenhum gc().
+// ------------------------------------------------------------------
+async function collectAll(allRefs) {
+    const total = allRefs.length;
+    let dead = countDead(allRefs);
+    let rounds = 0;
+    while (dead < total && rounds < CONFIG.maxGcRounds) {
+        await tick();                   // encerra o job: o deref acima não protege o gc() seguinte
+        gc();
+        pressure();
+        await sleep(CONFIG.gcSleepMs);
+        rounds++;
+        dead = countDead(allRefs);
     }
-    await flush();
-    rec.tSc = c.tCount;
-    rec.oSc = c.oCount;
-    try { c.host.remove(); } catch (e) { rec.err = rec.err || 'remove: ' + e; }
-    return rec;
-  }
+    return { rounds, dead, total };
+}
 
-  const isAnom = r => !!(r.err || r.problems.length || r.tSc !== 1 || r.oSc !== 0);
-
-  // ---- Lotes ----
-  const GS = [];
-  for (let g = 40; g <= 140; g += 10) GS.push(g);
-  const CTRL_N = 300;
-  const results = [];
-  const batches = [];
-
-  for (const g of GS) {
-    const gRefs = [];
-    const cRefs = [];
-    makeCtrl(CTRL_N, cRefs);
-
-    let t = performance.now();
+// ------------------------------------------------------------------
+// Uma repetição
+// ------------------------------------------------------------------
+async function runOnce(runIdx) {
     const cases = [];
-    for (let p = g; p <= 3 * g; p++) cases.push(setup(g, p, gRefs));
-    await flush();
-    for (const c of cases) attachCounters(c);
-    const tSetup = performance.now() - t;
+    for (const p of CONFIG.pumps)
+        cases.push(setupCase(CONFIG.g, p, 'ghost'));
+    for (let i = 0; i < CONFIG.positive; i++)
+        cases.push(setupCase(0, 0, 'positive'));
 
-    t = performance.now();
-    const gc = await collectAll(gRefs, cRefs);
-    await flush();
-    const tGc = performance.now() - t;
+    const allRefs = [];
+    for (const c of cases)
+        for (const r of c.refs)
+            allRefs.push(r);
 
-    const valid = gc.cAlive === 0 && gc.gAlive === 0;
-    // Controle morreu mas fantasmas não: o engine retém os nós, não é o JS da página.
-    const retention = gc.cAlive === 0 && gc.gAlive > 0;
+    const gcInfo = await collectAll(allRefs);
+    for (const c of cases)
+        c.deadBefore = countDead(c.refs);
+    await tick();                       // entrega os slotchange do setup antes de armar
 
-    t = performance.now();
-    document.body.offsetHeight;
-    const tLayout = performance.now() - t;
+    for (const c of cases)
+        c.armed = true;
+    void document.body.offsetHeight;    // o host precisa de renderer para o teardown
 
-    t = performance.now();
-    for (const c of cases) results.push(await runCase(c, valid));
-    const tTrig = performance.now() - t;
+    for (const c of cases) {
+        try {
+            triggerCase(c);
+        } catch (e) {
+            c.err = (e && e.message) || String(e);
+        }
+    }
+    await tick();                       // entrega os slotchange enfileirados
 
-    const batch = {
-      g, cases: cases.length, valid, retention,
-      ctrlAlive: gc.cAlive, ghostAlive: gc.gAlive, rounds: gc.rounds,
-      tSetup: +tSetup.toFixed(1), tGc: +tGc.toFixed(1), tLayout: +tLayout.toFixed(1), tTrig: +tTrig.toFixed(1)
-    };
-    batches.push(batch);
+    for (const c of cases) {
+        try {
+            const nodes = c.targetSlot.assignedNodes() || [];
+            if (nodes.length !== 1 || nodes[0] !== c.expectedNode)
+                c.problems.push('targetNodes=' + nodes.length);
+        } catch (e) {
+            c.err = c.err || ((e && e.message) || String(e));
+        }
+    }
 
-    const nAnom = results.filter(r => r.g === g && isAnom(r)).length;
-    const nErr = results.filter(r => r.g === g && r.err).length;
-    log(`g=${g} valido=${valid} ctrl_vivos=${gc.cAlive}/${CTRL_N} fantasmas_vivos=${gc.gAlive}/${gRefs.length} ` +
-        `rodadas=${gc.rounds} retencao_engine=${retention} gc=${tGc.toFixed(0)}ms ` +
-        `setup=${tSetup.toFixed(0)}ms trigger=${tTrig.toFixed(0)}ms erros=${nErr} anomalias=${nAnom}`);
-  }
+    const recs = cases.map(c => ({
+        kind: c.kind, p: c.pumps, ghosts: c.ghosts, deadBefore: c.deadBefore,
+        tEvents: c.tEvents, oEvents: c.oEvents, problems: c.problems, err: c.err
+    }));
+    for (const c of cases)
+        c.host.remove();
 
-  // ---- Outliers de dtAssign: só em lotes válidos, com piso de 2 ms (timer quantizado em 1 ms) ----
-  const vr = results.filter(r => r.valid);
-  const dts = vr.map(r => r.dtAssign);
-  const med = median(dts);
-  const mad = median(dts.map(d => Math.abs(d - med)));
-  const thr = Math.max(med * 5, med + 3 * mad, 2);
-  for (const r of vr) r.outlier = r.dtAssign > thr;
+    return { runIdx, recs, gcInfo, devs: evaluate(recs) };
+}
 
-  // ---- Resumo ----
-  const validBatches = batches.filter(b => b.valid).map(b => b.g);
-  const invalidBatches = batches.filter(b => !b.valid).map(b => b.g);
-  const retBatches = batches.filter(b => b.retention).map(b => b.g);
-  const anomValid = vr.filter(isAnom);
-  const anomInvalid = results.filter(r => !r.valid && isAnom(r));
+// Padrão esperado: cada caso com fantasmas dá 1 evento no targetSlot e 0 no otherSlot;
+// cada controle dá 1 evento; todos os fantasmas morrem antes do trigger.
+function evaluate(recs) {
+    const dev = [];
+    for (const r of recs) {
+        const tag = r.kind === 'ghost' ? 'p=' + r.p : 'controle';
+        if (r.err)
+            dev.push(tag + ': erro ' + r.err);
+        if (r.tEvents !== 1)
+            dev.push(tag + ': tEvents=' + r.tEvents + ' (esperado 1)');
+        if (r.kind === 'ghost') {
+            if (r.oEvents !== 0)
+                dev.push(tag + ': oEvents=' + r.oEvents + ' (esperado 0)');
+            if (r.deadBefore !== r.ghosts)
+                dev.push(tag + ': GC incompleto ' + r.deadBefore + '/' + r.ghosts);
+        }
+        for (const p of r.problems)
+            dev.push(tag + ': ' + p);
+    }
+    return dev;
+}
 
-  log(`RESUMO lotes validos (g): [${validBatches.join(',')}]`);
-  log(`RESUMO lotes invalidos (g): [${invalidBatches.join(',')}]`);
-  log(`RESUMO retencao_engine (g): [${retBatches.join(',')}]`);
-  log(`RESUMO casos validos=${vr.length} anomalias_validas=${anomValid.length} ` +
-      `outliers_validos=${vr.filter(r => r.outlier).length} ` +
-      `dtAssign mediana=${med.toFixed(3)}ms mad=${mad.toFixed(3)}ms limiar=${thr.toFixed(3)}ms`);
-  log(`RESUMO casos invalidos=${results.length - vr.length} anomalias_invalidas=${anomInvalid.length} (nao conclusivas)`);
+function runLine(res) {
+    const ghostPart = res.recs
+        .filter(r => r.kind === 'ghost')
+        .map(r => 'p' + r.p + '=' + r.tEvents + '/' + r.oEvents)
+        .join(' ');
+    const ctlPart = res.recs
+        .filter(r => r.kind === 'positive')
+        .map(r => r.tEvents)
+        .join(',');
+    return 'run ' + res.runIdx + ': ' + ghostPart +
+        ' | controles=' + ctlPart +
+        ' | GC ' + res.gcInfo.rounds + ' rodadas, mortos ' +
+        res.gcInfo.dead + '/' + res.gcInfo.total +
+        ' | desvios: ' + res.devs.length;
+}
 
-  if (validBatches.length === 0) {
-    log('VEREDITO: nenhum lote valido. O GC nao coletou o controle; o teste nao e conclusivo.');
-  } else if (anomValid.length === 0) {
-    log('VEREDITO: nenhuma anomalia em lotes validos. Negativo sob GC confirmado, apenas para os lotes listados.');
-  } else {
-    log('VEREDITO: anomalias em lotes validos. Ver JSON.');
-  }
+// ------------------------------------------------------------------
+// Interface
+// ------------------------------------------------------------------
+let used = false;
 
-  jsonEl.textContent = JSON.stringify({
-    batches,
-    anomaliesValid: anomValid.slice(0, 500),
-    anomaliesInvalidCount: anomInvalid.length
-  }, null, 1);
+document.getElementById('run').onclick = async () => {
+    if (used)
+        return;
+    used = true;
+    const btn = document.getElementById('run');
+    btn.disabled = true;
 
-  try { localStorage.removeItem(CKPT); } catch (e) {}
-  log('FIM');
-})();
+    const out = document.getElementById('output');
+    const lines = [
+        'Vetor: g=' + CONFIG.g + ', p=' + CONFIG.pumps.join(',') +
+        ', controles=' + CONFIG.positive + ', repetições=' + CONFIG.repeats,
+        'Formato por caso: p=tEvents/oEvents (esperado 1/0). Controles: tEvents (esperado 1).'
+    ];
+    out.textContent = lines.join('\n') + '\n(rodando...)';
+
+    let clean = 0;
+    let totalDev = 0;
+    const devSamples = [];
+    try {
+        for (let r = 1; r <= CONFIG.repeats; r++) {
+            const res = await runOnce(r);
+            lines.push(runLine(res));
+            if (res.devs.length === 0)
+                clean++;
+            totalDev += res.devs.length;
+            for (const d of res.devs)
+                if (devSamples.length < 30)
+                    devSamples.push('run ' + r + ': ' + d);
+            out.textContent = lines.join('\n');
+        }
+        lines.push('');
+        lines.push('Resumo: ' + clean + '/' + CONFIG.repeats +
+            ' repetições sem desvio; desvios totais: ' + totalDev);
+        if (devSamples.length) {
+            lines.push('Desvios:');
+            lines.push(...devSamples);
+        } else {
+            lines.push('Nenhum desvio do padrão.');
+        }
+        lines.push('FIM');
+    } catch (e) {
+        lines.push('ERRO JS: ' + ((e && e.message) || e));
+    }
+
+    out.textContent = lines.join('\n') + '\n\nRecarregue a página para outra sessão.';
+};
 </script>
 </body>
 </html>
