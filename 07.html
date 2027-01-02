@@ -1,201 +1,299 @@
 <!DOCTYPE html>
+<html lang="pt-BR">
+<head>
 <meta charset="utf-8">
-<title>ManualSlotAssignment UAF — Instrumented V8</title>
+<title>0bab5af - bateria de testes (v5)</title>
 <style>
-  body { font: 13px monospace; margin: 12px; }
-  pre  { white-space: pre-wrap; }
-  #stage { position: absolute; left: -9999px; }
+  body { font-family: sans-serif; margin: 12px; }
+  button { font-size: 16px; margin: 4px 0; padding: 8px 10px; display: block; width: 100%; text-align: left; }
+  button:disabled { opacity: 0.5; }
+  pre { background: #eee; padding: 8px; white-space: pre-wrap; font-size: 13px; }
+  #status { color: #a00; font-weight: bold; }
 </style>
+</head>
 <body>
-<button id="run">RUN INSTRUMENTED TEST</button>
-<pre id="log">Ready.</pre>
-<div id="stage"></div>
+<h3>0bab5af - bateria de testes (v5): tabela grande</h3>
+<p>Um teste por carregamento da página. Depois de cada teste, recarregue a página antes de rodar outro.</p>
+<div id="status"></div>
+<div id="buttons"></div>
+<h4>Resultado</h4>
+<pre id="output">Nenhum teste rodado nesta página.</pre>
+<h4>Histórico (salvo neste navegador)</h4>
+<pre id="history"></pre>
 
 <script>
-const $log = document.getElementById('log');
-function log(s) { $log.textContent += s + '\n'; }
-
-/* ---------- GC helpers ---------- */
-function jsGc() {
-  function rec(n) {
-    if (n < 1) return {};
-    let t = { i: 'ab' + i + (i / 100000) };
-    t += 'foo';
-    rec(n - 1);
-  }
-  for (let i = 0; i < 10000; i++) rec(10);
-}
-function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
-function pressure() {
-  const a = [];
-  for (let i = 0; i < 10000; i++) a.push({ n: i });
-  for (let j = 0; j < 100; j++) a.push(new Float64Array(1024));
-}
-async function fullgc(delay = 120) {
-  jsGc(); pressure();
-  await sleep(delay);
-}
-
-/* ---------- Instrumentation state ---------- */
-const ghostRefs = [];   // WeakRefs to every ghost slot created
-
-/* ---------- Setup ---------- */
-function setup(ghosts, pumps, idx) {
-  const host = document.createElement('div');
-  host.style.cssText =
-    'display:block;position:relative;width:300px;height:35px;';
-  document.getElementById('stage').appendChild(host);
-
-  const shadowRoot = host.attachShadow({
-    mode: 'open',
-    slotAssignment: 'manual'
-  });
-
-  const targetSlot = shadowRoot.appendChild(document.createElement('slot'));
-  const otherSlot  = shadowRoot.appendChild(document.createElement('slot'));
-  const childA     = host.appendChild(document.createElement('span'));
-  const childB     = host.appendChild(document.createElement('span'));
-
-  childA.textContent = 'A-' + idx;
-  childB.textContent = 'B-' + idx;
-  targetSlot.assign(childA);
-  otherSlot.assign(childB);
-
-  /* Ghost slots: add+remove = 1 set() + 1 remove() on m_slots per ghost. */
-  for (let i = 0; i < ghosts; ++i) {
-    const g = document.createElement('slot');
-    shadowRoot.appendChild(g);   // didAddSlot   -> m_slots.set()
-    ghostRefs.push(new WeakRef(g));
-    g.remove();                  // didRemoveSlot-> m_slots.remove()
-  }
-
-  return { idx, ghosts, pumps, host, shadowRoot,
-           targetSlot, otherSlot, childA, childB };
-}
-
-function countDead(refs) {
-  let dead = 0;
-  for (const r of refs) if (!r.deref()) dead++;
-  return dead;
-}
-
-/* ---------- Trigger with per-case verification ---------- */
-function trigger(c) {
-  const t0 = performance.now();
-
-  /* Pump — kept for parity with the original; noted that this does NOT
-     advance WeakHashMap's op counter (assignedNodes is cached and
-     assignedNodesForSlot uses find(), not set/remove). */
-  for (let i = 0; i < c.pumps; ++i) c.targetSlot.assignedNodes();
-
-  /* The real mutation that can re-enter slotManualAssignmentDidChange
-     and hold a raw reference into m_slots. */
-  const replacement = document.createElement('span');
-  replacement.textContent = 'repl-' + c.idx;
-  c.host.appendChild(replacement);
-  c.targetSlot.assign(replacement);
-
-  /* Post-trigger consistency — best proxy for silent UAF corruption
-     on a release build without ASan. */
-  const after      = c.targetSlot.assignedNodes();
-  const otherAfter = c.otherSlot.assignedNodes();
-  const afterOk    = (after.length === 1 && after[0] === replacement);
-  const otherOk    = (otherAfter.length === 1 && otherAfter[0] === c.childB);
-
-  c.host.remove();
-
-  return {
-    dt: performance.now() - t0,
-    afterOk, afterLen: after.length,
-    otherOk, otherLen: otherAfter.length
-  };
-}
-
-/* ---------- Main ---------- */
-async function runTest() {
-  $log.textContent = '';
-  ghostRefs.length = 0;
-  document.getElementById('stage').innerHTML = '';
-
-  if (typeof WeakRef !== 'function' ||
-      !Element.prototype.attachShadow ||
-      !HTMLSlotElement.prototype.assign) {
-    log('ABORT: required APIs unavailable.');
-    return;
-  }
-
-  /* PHASE 1 — build all cases */
-  const tS0 = performance.now();
-  const cases = [];
-  let idx = 0;
-  for (let ghosts = 40; ghosts <= 140; ghosts += 10)
-    for (let pumps = ghosts; pumps <= ghosts * 3; ++pumps)
-      cases.push(setup(ghosts, pumps, idx++));
-  log(`[setup] ${cases.length} cases | ${ghostRefs.length} ghosts | ` +
-      `${(performance.now() - tS0).toFixed(1)}ms`);
-
-  /* PHASE 2 — collect ghosts (counter is untouched by GC) */
-  log('[gc]');
-  let allCollected = false;
-  for (let r = 1; r <= 20; ++r) {
-    await fullgc(100);
-    const dead = countDead(ghostRefs);
-    log(`  round ${r}: dead ${dead}/${ghostRefs.length}`);
-    if (dead === ghostRefs.length) { allCollected = true; break; }
-  }
-  log(`[gc] allCollected=${allCollected}`);
-
-  /* PHASE 3 — single layout so every host has a renderer */
-  document.body.offsetHeight;
-  log('[layout] forced');
-
-  /* PHASE 4 — trigger sweep */
-  log('[trigger]');
-  const timings = [];
-  let corrupt = 0, otherCorrupt = 0, thrown = 0;
-
-  for (const c of cases) {
-    try {
-      const r = trigger(c);
-      timings.push(r.dt);
-      if (!r.afterOk) {
-        corrupt++;
-        log(`  CORRUPT case=${c.idx} ghosts=${c.ghosts} pumps=${c.pumps} ` +
-            `assignedNodes.length=${r.afterLen} (expected 1)`);
-      }
-      if (!r.otherOk) {
-        otherCorrupt++;
-        log(`  CORRUPT-other case=${c.idx} length=${r.otherLen} (expected 1)`);
-      }
-    } catch (e) {
-      thrown++;
-      log(`  THROW case=${c.idx} ghosts=${c.ghosts} pumps=${c.pumps}: ${e}`);
+// ------------------------------------------------------------------
+// Persistência: registra o teste em andamento, para identificar crash
+// ------------------------------------------------------------------
+const store = {
+    get(key, fallback) {
+        try {
+            const raw = localStorage.getItem(key);
+            return raw === null ? fallback : JSON.parse(raw);
+        } catch (e) {
+            return fallback;
+        }
+    },
+    set(key, value) {
+        try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { }
+    },
+    del(key) {
+        try { localStorage.removeItem(key); } catch (e) { }
     }
-  }
+};
 
-  /* Timing outlier as indirect evidence of a rehash during a trigger */
-  const sorted = [...timings].sort((a, b) => a - b);
-  const median = sorted[sorted.length >> 1] || 0;
-  const worst  = sorted[sorted.length - 1] || 0;
-  const ratio  = worst / (median || 1);
-
-  log(`[trigger] corrupted=${corrupt} otherCorrupted=${otherCorrupt} thrown=${thrown}`);
-  log(`  timing median=${median.toFixed(2)}ms worst=${worst.toFixed(2)}ms ratio=${ratio.toFixed(2)}x`);
-
-  if (corrupt || otherCorrupt || thrown) {
-    log('[RESULT] ANOMALY DETECTED — build likely affected and instrument observable.');
-  } else if (ratio > 5) {
-    log('[RESULT] No direct corruption, but timing outlier suggests a rehash fired during ' +
-        'at least one trigger. Confirm with ASan/debug build.');
-  } else {
-    log('[RESULT] No JS-visible anomaly. On PS4/WebKit release without ASan, this is ' +
-        'EXPECTED even when the UAF is present.');
-  }
-
-  log('=== COMPLETE ===');
+// ------------------------------------------------------------------
+// gc(): função do usuário, sem alteração
+// ------------------------------------------------------------------
+function gc() {
+    function gcRec(n) {
+        if (n < 1)
+            return {};
+        var temp = { i: "ab" + i + (i / 100000) };
+        temp += "foo";
+        gcRec(n - 1);
+    }
+    for (var i = 0; i < 10000; i++)
+        gcRec(10);
 }
 
-document.getElementById('run').onclick = () =>
-  runTest().catch(e => log('FATAL: ' + (e && e.stack || e)));
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+
+// Intervalo inclusivo [a, b].
+function range(a, b) {
+    const out = [];
+    for (let i = a; i <= b; ++i)
+        out.push(i);
+    return out;
+}
+
+// ------------------------------------------------------------------
+// Construção de um caso
+// ------------------------------------------------------------------
+function setup(ghosts, pumps, kind, canaries, listen) {
+    const host = document.body.appendChild(document.createElement('div'));
+    const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
+
+    const targetSlot = shadowRoot.appendChild(document.createElement('slot'));
+    const otherSlot = shadowRoot.appendChild(document.createElement('slot'));
+    const childA = host.appendChild(document.createElement('span'));
+    const childB = host.appendChild(document.createElement('span'));
+    targetSlot.assign(childA);
+    otherSlot.assign(childB);
+
+    // Fantasmas: slots inseridos e removidos (entram em m_slots, sem referência de JS).
+    for (let i = 0; i < ghosts; ++i) {
+        const ghost = document.createElement('slot');
+        shadowRoot.appendChild(ghost).remove();
+        if (canaries && i === 0)
+            canaries.first.push(new WeakRef(ghost));
+        if (canaries && i === ghosts - 1)
+            canaries.last.push(new WeakRef(ghost));
+    }
+
+    const counter = { kind, ghosts, pumps, events: 0, armed: false };
+    if (listen) {
+        targetSlot.addEventListener('slotchange', () => {
+            if (counter.armed)
+                counter.events++;
+        });
+    }
+    return { host, targetSlot, childA, counter };
+}
+
+// ------------------------------------------------------------------
+// Disparo: avança o contador do WeakHashMap e reatribui ao mesmo nó.
+// 'positive' usa nó novo (controle de contagem).
+// ------------------------------------------------------------------
+function trigger(c) {
+    const { targetSlot, childA, host, counter } = c;
+    for (let i = 0; i < counter.pumps; ++i)
+        targetSlot.assignedNodes();
+    const next = counter.kind === 'positive'
+        ? host.appendChild(document.createElement('span'))
+        : childA;
+    targetSlot.assign(next);
+}
+
+// ------------------------------------------------------------------
+// Execução de uma variante
+// ------------------------------------------------------------------
+async function runVariant(v) {
+    const t0 = performance.now();
+    const canaries = v.canaries ? { first: [], last: [] } : null;
+    const cases = [];
+
+    for (const g of v.ghostSizes)
+        for (const p of v.pumpsFor(g))
+            cases.push(setup(g, p, 'ghost', canaries, v.listen));
+    for (let i = 0; i < v.controls.positive; ++i)
+        cases.push(setup(0, 0, 'positive', null, v.listen));
+
+    let collectedFirst = 0;
+    let collectedLast = 0;
+
+    if (v.useGC && canaries) {
+        for (let round = 0; round < 20; ++round) {
+            await tick();
+            gc();
+            collectedFirst = canaries.first.filter(r => !r.deref()).length;
+            collectedLast = canaries.last.filter(r => !r.deref()).length;
+            if (collectedFirst === canaries.first.length && collectedLast === canaries.last.length)
+                break;
+        }
+    }
+    await tick();                          // entrega os slotchange do setup antes de armar
+    for (const c of cases)
+        c.counter.armed = true;
+
+    void document.body.offsetHeight;       // o host precisa de renderer para o teardown
+
+    for (const c of cases)
+        trigger(c);
+
+    await tick();                          // entrega os slotchange enfileirados
+
+    const ghostCases = cases.filter(c => c.counter.kind === 'ghost');
+    const positiveCases = cases.filter(c => c.counter.kind === 'positive');
+    const ghostFired = ghostCases.filter(c => c.counter.events > 0);
+    const positiveOk = positiveCases.filter(c => c.counter.events === 1);
+
+    const byG = new Map();
+    for (const c of ghostFired) {
+        if (!byG.has(c.counter.ghosts))
+            byG.set(c.counter.ghosts, []);
+        byG.get(c.counter.ghosts).push(c.counter.pumps);
+    }
+    const windowLines = [...byG].map(([g, ps]) => `  g=${g}: p=${ps.join(',')}`);
+
+    for (const c of cases)
+        c.host.remove();
+
+    const lines = [
+        `Teste: ${v.label}`,
+        `Casos: ${cases.length}; tempo: ${Math.round(performance.now() - t0)} ms`,
+    ];
+    if (canaries) {
+        lines.push(`Canários primeiro fantasma: ${collectedFirst}/${canaries.first.length}`);
+        lines.push(`Canários último fantasma: ${collectedLast}/${canaries.last.length}`);
+    }
+    if (positiveCases.length)
+        lines.push(`Controle positivo (nó novo, esperado 1 cada): ${positiveOk.length}/${positiveCases.length}`);
+    lines.push(`Casos com fantasmas: ${ghostCases.length}; com slotchange espúrio: ${ghostFired.length}`);
+    lines.push('Janela observada (g: pumps que dispararam):');
+    lines.push(...(windowLines.length ? windowLines : ['  nenhuma']));
+    lines.push(ghostFired.length
+        ? 'Veredito: EVENTO ESPÚRIO observado nos casos com fantasmas.'
+        : 'Veredito: nenhum evento espúrio nos casos com fantasmas.');
+    return lines.join('\n');
+}
+
+// ------------------------------------------------------------------
+// Variantes: um botão para cada uma.
+// Modelo para g >= ~500 (limpeza no setup zera o contador):
+//   janela em p ≈ 1517 - g (4 valores consecutivos).
+// ------------------------------------------------------------------
+const VARIANTS = [
+    {
+        id: 'g800',
+        label: '1. g=800, p=705..730 (esperado: eventos em p≈717..720)',
+        ghostSizes: [800],
+        pumpsFor: () => range(705, 730),
+        useGC: true, canaries: true, listen: true,
+        controls: { positive: 5 },
+    },
+    {
+        id: 'neg800',
+        label: '2. Controle negativo: g=800, p=690..704 (esperado: nenhum evento)',
+        ghostSizes: [800],
+        pumpsFor: () => range(690, 704),
+        useGC: true, canaries: true, listen: true,
+        controls: { positive: 5 },
+    },
+    {
+        id: 'g1000',
+        label: '3. g=1000, p=505..530 (esperado: eventos em p≈517..520)',
+        ghostSizes: [1000],
+        pumpsFor: () => range(505, 530),
+        useGC: true, canaries: true, listen: true,
+        controls: { positive: 5 },
+    },
+    {
+        id: 'neg1000',
+        label: '4. Controle negativo: g=1000, p=530..545 (esperado: nenhum evento)',
+        ghostSizes: [1000],
+        pumpsFor: () => range(530, 545),
+        useGC: true, canaries: true, listen: true,
+        controls: { positive: 5 },
+    },
+];
+
+// ------------------------------------------------------------------
+// Interface
+// ------------------------------------------------------------------
+let usedThisLoad = false;
+
+function render() {
+    const box = document.getElementById('buttons');
+    box.replaceChildren();
+    for (const v of VARIANTS) {
+        const b = document.createElement('button');
+        b.textContent = v.label;
+        b.disabled = usedThisLoad;
+        b.onclick = () => runSelected(v);
+        box.appendChild(b);
+    }
+}
+
+function showHistory() {
+    const h = store.get('history', []);
+    document.getElementById('history').textContent = h.length
+        ? h.map(e => `[${e.at}] ${e.id}\n${e.text}`).join('\n\n----\n\n')
+        : '(vazio)';
+}
+
+async function runSelected(v) {
+    usedThisLoad = true;
+    render();
+    store.set('run', { id: v.id, label: v.label, startedAt: new Date().toISOString() });
+    const out = document.getElementById('output');
+    out.textContent = `Rodando: ${v.label} ...`;
+    await tick();                          // deixa a tela atualizar antes do trabalho pesado
+
+    let text;
+    try {
+        text = await runVariant(v);
+    } catch (e) {
+        text = `Teste: ${v.label}\nErro JS: ${e && e.message}`;
+    }
+
+    store.del('run');
+    const history = store.get('history', []);
+    history.push({ id: v.id, at: new Date().toISOString(), text });
+    store.set('history', history.slice(-20));
+    out.textContent = text + '\n\nRecarregue a página para rodar outro teste.';
+    showHistory();
+}
+
+// ------------------------------------------------------------------
+// Carregamento: se a página morreu durante um teste, registra isso.
+// ------------------------------------------------------------------
+const pending = store.get('run', null);
+if (pending) {
+    const h = store.get('history', []);
+    h.push({
+        id: pending.id,
+        at: pending.startedAt,
+        text: `Teste: ${pending.label}\nNÃO TERMINOU: provável crash, travamento ou falta de memória.`,
+    });
+    store.set('history', h.slice(-20));
+    store.del('run');
+    document.getElementById('status').textContent =
+        `Atenção: o teste "${pending.label}" estava em execução quando a página foi encerrada.`;
+}
+
+render();
+showHistory();
 </script>
 </body>
+</html>
