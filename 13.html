@@ -3,6 +3,7 @@
 <html>
 <body>
 <pre id="out"></pre>
+
 <script>
 var out = document.getElementById("out");
 
@@ -40,7 +41,14 @@ function pressure() {
         a.push(new Float64Array(1024));
 }
 
-function setup(ghosts, pumps) {
+async function main() {
+    var ACTIVE = 128;
+    var GHOSTS = 512;
+
+    log("ManualSlotAssignment v5 + Reentrancy");
+    log("Active slots: " + ACTIVE);
+    log("Ghost slots: " + GHOSTS);
+
     var host = document.body.appendChild(
         document.createElement("div")
     );
@@ -48,146 +56,120 @@ function setup(ghosts, pumps) {
     host.style.cssText =
         "display:block;width:100px;height:100px";
 
-    var shadowRoot = host.attachShadow({
+    var root = host.attachShadow({
         mode: "open",
         slotAssignment: "manual"
     });
 
-    var targetSlot = shadowRoot.appendChild(
-        document.createElement("slot")
-    );
+    var activeSlots = [];
+    var activeNodes = [];
 
-    var otherSlot = shadowRoot.appendChild(
-        document.createElement("slot")
-    );
+    var weakRefs = [];
+    var finalized = 0;
 
-    var childA = host.appendChild(
-        document.createElement("span")
-    );
+    var registry = new FinalizationRegistry(function() {
+        finalized++;
+    });
 
-    var childB = host.appendChild(
-        document.createElement("span")
-    );
+    log("Creating active slots...");
 
-    targetSlot.assign(childA);
-    otherSlot.assign(childB);
-
-    var ghostRefs = [];
-
-    for (var i = 0; i < ghosts; i++) {
-        var ghost = shadowRoot.appendChild(
+    for (var i = 0; i < ACTIVE; i++) {
+        var slot = root.appendChild(
             document.createElement("slot")
         );
 
-        ghostRefs.push(new WeakRef(ghost));
-        ghost.remove();
+        var node = host.appendChild(
+            document.createElement("span")
+        );
+
+        slot.assign(node);
+
+        activeSlots.push(slot);
+        activeNodes.push(node);
     }
 
-    return {
-        host: host,
-        targetSlot: targetSlot,
-        pumps: pumps,
-        ghostRefs: ghostRefs
-    };
-}
+    var targetSlot = activeSlots[0];
 
-function countGhosts(cases) {
+    log("Creating ghost slots...");
+
+    for (var j = 0; j < GHOSTS; j++) {
+        var ghost = root.appendChild(
+            document.createElement("slot")
+        );
+
+        // Populate the slot's ManualSlotAssignment entry.
+        ghost.assignedNodes();
+
+        weakRefs.push(new WeakRef(ghost));
+        registry.register(ghost, j);
+
+        ghost.remove();
+        ghost = null;
+    }
+
+    log("Setup complete.");
+    log("Host connected: " + host.isConnected);
+    log("Host renderer: " + !!host.getBoundingClientRect().width);
+
+    log("Running GC helper...");
+
     var dead = 0;
-    var alive = 0;
+    var alive = GHOSTS;
 
-    for (var i = 0; i < cases.length; i++) {
-        var refs = cases[i].ghostRefs;
+    for (var round = 1; round <= 40; round++) {
+        gc();
+        pressure();
+        await sleep(500);
 
-        for (var j = 0; j < refs.length; j++) {
-            if (refs[j].deref() === undefined)
+        dead = 0;
+        alive = 0;
+
+        for (var k = 0; k < weakRefs.length; k++) {
+            if (weakRefs[k].deref() === undefined)
                 dead++;
             else
                 alive++;
         }
-    }
-
-    return { dead: dead, alive: alive };
-}
-
-function trigger(testCase) {
-    var host = testCase.host;
-    var targetSlot = testCase.targetSlot;
-
-    for (var i = 0; i < testCase.pumps; i++)
-        targetSlot.assignedNodes();
-
-    targetSlot.assign(
-        host.appendChild(document.createElement("span"))
-    );
-
-    host.remove();
-}
-
-async function main() {
-    log("ManualSlotAssignment - Multi GC + Trigger");
-    log("Preparing cases...");
-
-    var cases = [];
-    var totalGhosts = 0;
-
-    for (var ghosts = 20; ghosts <= 100; ghosts += 10) {
-        for (var pumps = ghosts; pumps <= ghosts * 3; pumps++) {
-            cases.push(setup(ghosts, pumps));
-            totalGhosts += ghosts;
-        }
-    }
-
-    log("Cases: " + cases.length);
-    log("Ghost slots: " + totalGhosts);
-
-    var result = { dead: 0, alive: totalGhosts };
-
-    for (var round = 1; round <= 15; round++) {
-        gc();
-        pressure();
-        await sleep(150);
-
-        result = countGhosts(cases);
 
         log("GC round " + round +
-            " | dead " + result.dead +
-            "/" + totalGhosts +
-            " | alive " + result.alive);
+            " | dead " + dead + "/" + GHOSTS +
+            " | alive " + alive);
 
-        if (result.dead === totalGhosts)
+        if (dead === GHOSTS)
             break;
     }
 
-    log("GC phase completed.");
+    // Let the current WeakRef dereference job finish.
+    await sleep(0);
 
-    // Release diagnostic WeakRef arrays before triggering.
-    for (var i = 0; i < cases.length; i++)
-        cases[i].ghostRefs = null;
+    log("Collection confirmed: " + (dead === GHOSTS));
+    log("Finalized: " + finalized);
 
-    log("Forcing layout...");
-    document.body.offsetHeight;
+    // Drop diagnostic references before the trigger.
+    weakRefs = null;
+    registry = null;
 
-    log("Starting synchronous trigger sweep...");
+    log("Host connected before trigger: " + host.isConnected);
+    log("Target connected before trigger: " +
+        targetSlot.isConnected);
 
-    var completed = 0;
+    log("Starting reentrant trigger...");
 
-    for (var k = 0; k < cases.length; k++) {
-        trigger(cases[k]);
-        completed++;
-    }
+    // Preserve the original assigned child and add a replacement.
+    var replacement = host.appendChild(
+        document.createElement("span")
+    );
 
-    log("Sweep returned.");
-    log("Cases completed: " + completed);
+    targetSlot.assign(replacement);
 
-    var removed = 0;
+    log("Assignment returned.");
 
-    for (var n = 0; n < cases.length; n++) {
-        if (!cases[n].host.isConnected)
-            removed++;
-    }
+    // Force composed-tree teardown while the host is connected.
+    host.remove();
 
-    log("Hosts removed: " + removed + "/" + cases.length);
-    log("Finished.");
+    log("Host removed: " + !host.isConnected);
+    log("Trigger returned.");
+    log("TEST COMPLETED");
 }
 
 main().catch(function(e) {
