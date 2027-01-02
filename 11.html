@@ -1,199 +1,445 @@
+
 <!DOCTYPE html>
-<html>
+<html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<title>Manual Slot UAF Test (PS4)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>0bab5af - sequência corrigida</title>
 <style>
-  body { font-family: system-ui, sans-serif; margin: 16px; background: #111; color: #eee; }
-  #log { white-space: pre-wrap; font-family: monospace; font-size: 13px; line-height: 1.4; max-height: 70vh; overflow: auto; background: #1a1a1a; padding: 12px; border-radius: 6px; }
-  button { margin: 8px 8px 8px 0; padding: 10px 16px; font-size: 15px; cursor: pointer; }
-  .ok { color: #6f6; }
-  .info { color: #8cf; }
-  .warn { color: #fc6; }
+body { font-family: sans-serif; margin: 12px; }
+button {
+    font-size: 16px;
+    margin: 4px 0;
+    padding: 8px 10px;
+    display: block;
+    width: 100%;
+    text-align: left;
+}
+button:disabled { opacity: 0.5; }
+pre {
+    background: #eee;
+    padding: 8px;
+    white-space: pre-wrap;
+    font-size: 13px;
+}
 </style>
 </head>
 <body>
-  <h2>Manual Slot Assignment UAF Test</h2>
-  <p>Setup → GC pressure → layout → triggers. Sem GCController.</p>
-  <button id="btnRun">Rodar teste</button>
-  <button id="btnClear">Limpar log</button>
-  <div id="log"></div>
+
+<h3>0bab5af - sequência corrigida</h3>
+<p>Uma sessão por carregamento. Se a página cair, registre o resultado antes de reiniciar.</p>
+
+<button id="run">Rodar 20 repetições</button>
+
+<h4>Resultado</h4>
+<pre id="output">Nenhum teste rodado.</pre>
 
 <script>
-(function () {
-  const logEl = document.getElementById('log');
-  function log(msg, cls) {
-    const line = document.createElement('div');
-    if (cls) line.className = cls;
-    line.textContent = msg;
-    logEl.appendChild(line);
-    logEl.scrollTop = logEl.scrollHeight;
-  }
+const CONFIG = {
+    g: 100,
+    pumps: [84, 85, 86, 87],
+    positive: 2,
+    repeats: 20,
+    maxGcRounds: 30,
+    gcSleepMs: 150
+};
 
-  function sleep(ms) {
-    return new Promise(r => setTimeout(r, ms));
-  }
+// GC original
+function gc() {
+    function gcRec(n) {
+        if (n < 1)
+            return {};
 
-  // Pressão de GC mais agressiva (várias técnicas)
-  function gcPressure() {
-    // 1) Objetos + strings recursivos
-    function gcRec(n, i) {
-      if (n < 1) return {};
-      let temp = { i: 'ab' + i + (i / 100000) };
-      temp += 'foo';
-      return gcRec(n - 1, i);
+        var temp = { i: "ab" + i + (i / 100000) };
+        temp += "foo";
+        gcRec(n - 1);
     }
-    for (let i = 0; i < 8000; i++) gcRec(8, i);
 
-    // 2) Arrays + typed arrays
-    const a = [];
-    for (let i = 0; i < 8000; i++) a.push({ n: i, s: 'x'.repeat(20) });
-    for (let j = 0; j < 80; j++) a.push(new Float64Array(2048));
-    for (let k = 0; k < 40; k++) a.push(new Uint8Array(4096));
+    for (var i = 0; i < 10000; i++)
+        gcRec(10);
+}
 
-    // 3) Mais objetos temporários
-    let junk = [];
-    for (let i = 0; i < 5000; i++) {
-      junk.push({ a: i, b: { c: i * 2 }, d: 'str' + i });
+function pressure() {
+    var a = [];
+
+    for (var i = 0; i < 10000; i++)
+        a.push({ n: i });
+
+    for (var j = 0; j < 100; j++)
+        a.push(new Float64Array(1024));
+
+    return a.length;
+}
+
+const tick = () =>
+    new Promise(resolve => setTimeout(resolve, 0));
+
+const sleep = ms =>
+    new Promise(resolve => setTimeout(resolve, ms));
+
+function countDead(refs) {
+    let n = 0;
+
+    for (const r of refs) {
+        if (r.deref() === undefined)
+            n++;
     }
-    junk = null;
-  }
 
-  async function runGCRounds(rounds, delayMs) {
-    log(`GC pressure: ${rounds} rodadas, delay ${delayMs}ms...`, 'info');
-    for (let r = 0; r < rounds; r++) {
-      gcPressure();
-      await sleep(delayMs);
-    }
-    // Uma última pressão extra
-    gcPressure();
-    await sleep(delayMs);
-  }
+    return n;
+}
 
-  function forceLayout() {
-    // Força layout de várias formas
-    void document.body.offsetHeight;
-    void document.body.offsetWidth;
-    void document.documentElement.scrollHeight;
-    const all = document.querySelectorAll('div, span, slot');
-    for (let i = 0; i < Math.min(all.length, 50); i++) {
-      void all[i].getBoundingClientRect();
-    }
-  }
+// --------------------------------------------------
+// Criação dos casos
+// --------------------------------------------------
 
-  function setup(ghosts, pumps) {
-    const host = document.body.appendChild(document.createElement('div'));
-    // Esconde para não poluir o layout
-    host.style.cssText = 'position:absolute;left:-9999px;top:0;width:1px;height:1px;overflow:hidden;';
+function setupCase(ghosts, pumps, kind) {
+    const host = document.body.appendChild(
+        document.createElement('div')
+    );
 
-    const shadowRoot = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
+    const shadowRoot = host.attachShadow({
+        mode: 'open',
+        slotAssignment: 'manual'
+    });
 
-    const targetSlot = shadowRoot.appendChild(document.createElement('slot'));
-    const otherSlot = shadowRoot.appendChild(document.createElement('slot'));
-    const childA = host.appendChild(document.createElement('span'));
-    const childB = host.appendChild(document.createElement('span'));
-    childA.textContent = 'A';
-    childB.textContent = 'B';
+    const targetSlot = shadowRoot.appendChild(
+        document.createElement('slot')
+    );
+
+    const otherSlot = shadowRoot.appendChild(
+        document.createElement('slot')
+    );
+
+    const childA = host.appendChild(
+        document.createElement('span')
+    );
+
+    const childB = host.appendChild(
+        document.createElement('span')
+    );
 
     targetSlot.assign(childA);
     otherSlot.assign(childB);
 
-    // Ghost slots: inseridos e removidos (sem referência JS)
-    for (let i = 0; i < ghosts; ++i) {
-      const g = document.createElement('slot');
-      shadowRoot.appendChild(g);
-      g.remove();
+    const refs = [];
+
+    for (let i = 0; i < ghosts; i++) {
+        const ghost = document.createElement('slot');
+
+        shadowRoot.appendChild(ghost);
+        ghost.remove();
+
+        refs.push(new WeakRef(ghost));
     }
 
-    return { host, targetSlot, otherSlot, pumps, ghosts };
-  }
+    const c = {
+        kind,
+        ghosts,
+        pumps,
+        host,
+        targetSlot,
+        otherSlot,
+        childA,
+        refs,
+        expectedNode: null,
+        deadBefore: 0,
+        tEvents: 0,
+        oEvents: 0,
+        armed: false,
+        problems: [],
+        err: null
+    };
 
-  function trigger(testCase) {
-    const { host, targetSlot, pumps } = testCase;
+    targetSlot.addEventListener('slotchange', () => {
+        if (c.armed)
+            c.tEvents++;
+    });
 
-    // Avança o contador de operações do WeakHashMap
-    for (let i = 0; i < pumps; ++i) {
-      targetSlot.assignedNodes();
+    otherSlot.addEventListener('slotchange', () => {
+        if (c.armed)
+            c.oEvents++;
+    });
+
+    return c;
+}
+
+// --------------------------------------------------
+// Disparo corrigido
+// --------------------------------------------------
+
+function triggerCase(c) {
+    for (let i = 0; i < c.pumps; i++)
+        c.targetSlot.assignedNodes();
+
+    // Nó novo em TODOS os casos.
+    c.expectedNode = c.host.appendChild(
+        document.createElement('span')
+    );
+
+    // Mudança real de atribuição.
+    c.targetSlot.assign(c.expectedNode);
+
+    // Remoção imediata do host.
+    c.host.remove();
+}
+
+// --------------------------------------------------
+// Coleta
+// --------------------------------------------------
+
+async function collectAll(allRefs) {
+    const total = allRefs.length;
+
+    let dead = countDead(allRefs);
+    let rounds = 0;
+
+    while (
+        dead < total &&
+        rounds < CONFIG.maxGcRounds
+    ) {
+        await tick();
+
+        gc();
+        pressure();
+
+        await sleep(CONFIG.gcSleepMs);
+
+        rounds++;
+        dead = countDead(allRefs);
     }
 
-    // Reassign → tearDown → possível reentrada + rehash
-    const newChild = host.appendChild(document.createElement('span'));
-    newChild.textContent = 'N';
-    targetSlot.assign(newChild);
+    return {
+        rounds,
+        dead,
+        total
+    };
+}
 
-    // Remove o host (força mais teardown)
-    host.remove();
-  }
+// --------------------------------------------------
+// Uma repetição
+// --------------------------------------------------
 
-  async function runTest() {
-    logEl.textContent = '';
-    log('=== Início do teste ===', 'info');
-
-    // Verifica suporte básico
-    try {
-      const t = document.createElement('div');
-      const sr = t.attachShadow({ mode: 'open', slotAssignment: 'manual' });
-      if (sr.slotAssignment !== 'manual') {
-        log('AVISO: slotAssignment manual pode não estar ativo como esperado.', 'warn');
-      } else {
-        log('slotAssignment: manual OK', 'ok');
-      }
-    } catch (e) {
-      log('Erro ao testar shadow/manual: ' + e, 'warn');
-    }
-
-    // ---- Fase 1: Setup de vários casos ----
-    // Faixa mais ampla que a PoC original
+async function runOnce(runIdx) {
     const cases = [];
-    const ghostSteps = [20, 30, 40, 50, 60, 80, 100, 120, 150];
-    log('Criando casos (ghosts x pumps)...', 'info');
 
-    for (const ghosts of ghostSteps) {
-      // pumps em torno de 1x a 4x o número de ghosts
-      for (let pumps = Math.floor(ghosts * 0.8); pumps <= ghosts * 4; pumps += Math.max(2, Math.floor(ghosts / 10))) {
-        cases.push(setup(ghosts, pumps));
-      }
-    }
-    log(`Casos criados: ${cases.length}`, 'ok');
-
-    // ---- Fase 2: GC pressure (várias rodadas) ----
-    // Ajuste esses números se necessário no PS4
-    await runGCRounds(6, 180);
-    await runGCRounds(4, 120);
-
-    // ---- Fase 3: Forçar layout uma vez ----
-    log('Forçando layout...', 'info');
-    forceLayout();
-    await sleep(50);
-    forceLayout();
-
-    // ---- Fase 4: Triggers ----
-    log('Executando triggers...', 'info');
-    let done = 0;
-    for (const testCase of cases) {
-      try {
-        trigger(testCase);
-        done++;
-      } catch (e) {
-        log('Exceção no trigger: ' + e, 'warn');
-      }
-      // Pequeno yield de vez em quando para não travar demais
-      if (done % 40 === 0) {
-        await sleep(10);
-        forceLayout();
-      }
+    for (const p of CONFIG.pumps) {
+        cases.push(
+            setupCase(CONFIG.g, p, 'ghost')
+        );
     }
 
-    log(`Triggers concluídos: \( {done}/ \){cases.length}`, 'ok');
-    log('Se não crashou, tente aumentar rodadas de GC ou faixa de pumps.', 'info');
-    log('=== Fim ===', 'info');
-  }
+    for (let i = 0; i < CONFIG.positive; i++) {
+        cases.push(
+            setupCase(0, 0, 'positive')
+        );
+    }
 
-  document.getElementById('btnRun').onclick = () => {
-    runTest().catch(e => log('Erro geral: ' + e, 'warn'));
-  };
-  document.getElementById('btnClear').onclick = () => { logEl.textContent = ''; };
-})();
+    const allRefs = [];
+
+    for (const c of cases) {
+        for (const r of c.refs)
+            allRefs.push(r);
+    }
+
+    const gcInfo = await collectAll(allRefs);
+
+    for (const c of cases)
+        c.deadBefore = countDead(c.refs);
+
+    await tick();
+
+    for (const c of cases)
+        c.armed = true;
+
+    // Garante layout antes do disparo.
+    void document.body.offsetHeight;
+
+    // Todos os casos tentam a sequência.
+    for (const c of cases) {
+        try {
+            triggerCase(c);
+        } catch (e) {
+            c.err = (e && e.message) || String(e);
+        }
+    }
+
+    await tick();
+
+    // Verificação posterior.
+    for (const c of cases) {
+        try {
+            const nodes = c.targetSlot.assignedNodes() || [];
+
+            if (
+                nodes.length !== 1 ||
+                nodes[0] !== c.expectedNode
+            ) {
+                c.problems.push(
+                    'targetNodes=' + nodes.length
+                );
+            }
+        } catch (e) {
+            c.err = c.err ||
+                ((e && e.message) || String(e));
+        }
+    }
+
+    const recs = cases.map(c => ({
+        kind: c.kind,
+        p: c.pumps,
+        ghosts: c.ghosts,
+        deadBefore: c.deadBefore,
+        tEvents: c.tEvents,
+        oEvents: c.oEvents,
+        problems: c.problems,
+        err: c.err
+    }));
+
+    return {
+        runIdx,
+        recs,
+        gcInfo,
+        devs: evaluate(recs)
+    };
+}
+
+// --------------------------------------------------
+// Avaliação
+// --------------------------------------------------
+
+function evaluate(recs) {
+    const dev = [];
+
+    for (const r of recs) {
+        const tag = r.kind === 'ghost'
+            ? 'p=' + r.p
+            : 'controle';
+
+        if (r.err)
+            dev.push(tag + ': erro ' + r.err);
+
+        if (r.kind === 'ghost' &&
+            r.deadBefore !== r.ghosts) {
+            dev.push(
+                tag + ': GC incompleto ' +
+                r.deadBefore + '/' + r.ghosts
+            );
+        }
+
+        for (const p of r.problems)
+            dev.push(tag + ': ' + p);
+    }
+
+    return dev;
+}
+
+function runLine(res) {
+    const ghostPart = res.recs
+        .filter(r => r.kind === 'ghost')
+        .map(r =>
+            'p' + r.p + '=' +
+            r.tEvents + '/' + r.oEvents
+        )
+        .join(' ');
+
+    const ctlPart = res.recs
+        .filter(r => r.kind === 'positive')
+        .map(r => r.tEvents)
+        .join(',');
+
+    return (
+        'run ' + res.runIdx + ': ' +
+        ghostPart +
+        ' | controles=' + ctlPart +
+        ' | GC ' + res.gcInfo.rounds +
+        ' rodadas, mortos ' +
+        res.gcInfo.dead + '/' +
+        res.gcInfo.total +
+        ' | desvios: ' + res.devs.length
+    );
+}
+
+// --------------------------------------------------
+// Interface
+// --------------------------------------------------
+
+let used = false;
+
+document.getElementById('run').onclick = async () => {
+    if (used)
+        return;
+
+    used = true;
+
+    const btn = document.getElementById('run');
+    const out = document.getElementById('output');
+
+    btn.disabled = true;
+
+    const lines = [
+        'Vetor: g=' + CONFIG.g +
+        ', pumps=' + CONFIG.pumps.join(',') +
+        ', controles=' + CONFIG.positive +
+        ', repetições=' + CONFIG.repeats,
+
+        'Sequência: assignedNodes -> assign(nó novo) -> host.remove()'
+    ];
+
+    out.textContent = lines.join('\n') +
+        '\n(rodando...)';
+
+    let clean = 0;
+    let totalDev = 0;
+    const devSamples = [];
+
+    try {
+        for (let r = 1; r <= CONFIG.repeats; r++) {
+            const res = await runOnce(r);
+
+            lines.push(runLine(res));
+
+            if (res.devs.length === 0)
+                clean++;
+
+            totalDev += res.devs.length;
+
+            for (const d of res.devs) {
+                if (devSamples.length < 30)
+                    devSamples.push(
+                        'run ' + r + ': ' + d
+                    );
+            }
+
+            out.textContent = lines.join('\n');
+        }
+
+        lines.push('');
+        lines.push(
+            'Resumo: ' + clean + '/' +
+            CONFIG.repeats +
+            ' repetições sem desvio; desvios totais: ' +
+            totalDev
+        );
+
+        if (devSamples.length) {
+            lines.push('Desvios:');
+            lines.push(...devSamples);
+        } else {
+            lines.push('Nenhum desvio registrado.');
+        }
+
+        lines.push('FIM');
+
+    } catch (e) {
+        lines.push(
+            'ERRO JS: ' +
+            ((e && e.message) || e)
+        );
+    }
+
+    out.textContent = lines.join('\n') +
+        '\n\nRecarregue a página para outra sessão.';
+};
 </script>
 </body>
 </html>
